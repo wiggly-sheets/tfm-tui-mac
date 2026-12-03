@@ -1,8 +1,34 @@
-<h1 align="center">
-  <img src="assets/icons/tfm.svg" width="192" alt="tfm logo"><br>
-  tfm (terminal file manager)<br>
-  <img src="https://img.shields.io/badge/status-stable-brightgreen?style=flat-square" alt="stable"> <a href="https://wiggly-sheets.github.io/tfm-tui-mac/"><img src="https://img.shields.io/badge/website-tfm--tui-mac-blue?style=flat-square&logo=githubpages&logoColor=white" alt="website"></a>
-</h1>
+<div align="center">
+
+  <img src="assets/icons/tfm.svg" width="128" alt="tfm logo" />
+
+  <h1>tfm</h1>
+
+  <p><strong>Your files, in the terminal, both mouse and keyboard.</strong></p>
+
+  <p>
+    A terminal file manager with Finder-style columns, a preview pane,<br />
+    tabs, dual panes and full mouse support. One binary on macOS and Linux.
+  </p>
+
+  <p>
+    <a href="https://github.com/wiggly-sheets/tfm-tui-mac/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/wiggly-sheets/tfm-tui-mac/ci.yml?branch=main&label=build" alt="Build status" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/wiggly-sheets/tfm-tui-mac?color=blue" alt="License" /></a>
+    <a href="https://github.com/wiggly-sheets/tfm-tui-mac/releases/latest"><img src="https://img.shields.io/github/v/release/wiggly-sheets/tfm-tui-mac?label=latest&color=red" alt="Latest release" /></a>
+    <a href="https://wiggly-sheets.github.io/tfm-tui-mac/"><img src="https://img.shields.io/badge/website-tfm--tui--mac-blue?style=flat-square&logo=githubpages&logoColor=white" alt="Website" /></a>
+  </p>
+
+  <p>
+    <a href="https://github.com/wiggly-sheets/tfm-tui-mac/releases/latest"><strong>Download</strong></a>
+    &nbsp;·&nbsp;
+    <a href="#install">Install guide</a>
+    &nbsp;·&nbsp;
+    <a href="#build-targets">Build from source</a>
+    &nbsp;·&nbsp;
+    <a href="https://wiggly-sheets.github.io/tfm-tui-mac/">Documentation</a>
+  </p>
+
+</div>
 
 ![tfm](screenshot.png)
 
@@ -109,6 +135,16 @@ builds draw icons out of the box. A source install without `devDependencies` has
 no addon and falls back to glyphs.
 
 ## Install
+
+### Install with Homebrew
+
+```bash
+brew install wiggly-sheets/tap/tfm
+```
+
+tfm is a command-line tool, so it installs as a Homebrew formula rather than a cask.
+
+### Install with the install script
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wiggly-sheets/tfm-tui-mac/main/install.sh | bash
