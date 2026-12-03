@@ -1011,8 +1011,11 @@ describe("human-friendly statuses and labels", () => {
     mkdirSync(destDir, { recursive: true });
     h.ops.setClipboard("copy", [{ path: src, isDir: false }]);
     h.ops.pasteSmart(destDir);
+    const done = () =>
+      h.calls.some((c) => c.startsWith("undo:paste 1 item:1:")) &&
+      h.calls.includes("notify:copy:success:Copied 1 item to ~/label-dest · ctrl+z to undo");
     const deadline = Date.now() + 2000;
-    while (!h.calls.some((c) => c.startsWith("undo:")) && Date.now() < deadline) await Bun.sleep(10);
+    while (!done() && Date.now() < deadline) await Bun.sleep(10);
     expect(h.calls.some((c) => c.startsWith("undo:paste 1 item:1:"))).toBe(true);
     expect(h.calls).toContain("notify:copy:success:Copied 1 item to ~/label-dest · ctrl+z to undo");
   });
