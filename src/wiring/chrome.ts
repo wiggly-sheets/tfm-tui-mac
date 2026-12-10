@@ -9,13 +9,8 @@ import { createCliRenderer } from "@opentui/core";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { startGpmInput } from "../fs/gpm";
-import { readdir } from "node:fs/promises";
 import { spawnSafe } from "../fs/spawn-safe";
-import { loadSystemPlaces } from "../fs/places";
-import { buildMountArgs, buildUnmountArgs, gvfsRoot, takeGioPrompt, type GioPrompt } from "../fs/network";
-import { diskutilBin, diskutilUnmountArgv, isDarwin } from "../fs/darwin";
 import { spawnOpenTarget } from "../fs/open-url";
-import { makeNetworkActions, type GioResult, darwinNetworkMounts, watchDarwinVolumes } from "../fs/netmount";
 import { makeMenu, MENU_W } from "../ui/ui-menu";
 import { makeChrome } from "../ui/ui-chrome";
 import { makeToolbar, toolbarItemIds, crumbItemIds } from "../ui/ui-toolbar";
@@ -24,28 +19,30 @@ import { makeToolbarEditor } from "../ui/ui-toolbar-editor";
 import { sanitizeToolbar } from "../app/toolbar-items";
 import type { Command } from "../lib/command";
 import { getMap, makeLeafRegistry, type PaneId, viewModeFor } from "../app/panes";
-import { leafRectsOf } from "../app/layout";
-import { buildAppContainer, buildTitle, setPathbarPosition } from "../ui/ui-boot-layout";
+import { leafRectsOf, paneIdOf } from "../app/layout";
+import { buildAppContainer, buildTitle } from "../ui/ui-boot-layout";
 import { makeIconSlider } from "../ui/icon-slider";
 import { imageProtocolFor } from "../ui/ui-slots";
 import { warmEmbeddedIcons } from "../ui/icons";
 import type { NodeLike } from "../lib/node-like";
-import { clearToastRepositioners, makeNotify } from "../ui/notify";
+import { makeNotify } from "../ui/notify";
 import { rasterSigOf } from "../ui/tty";
 import { makeSidebarAnim, makeTopbarAnim } from "../ui/ui-sidebar-anim";
 import { makeSidebarHover } from "../ui/ui-sidebar-hover";
 import type { SidebarHoverDirection } from "../config/config-schema";
 import type { EaseKey, SlideDir } from "../ui/ui-grid-anim";
 import { makeRecentOpen } from "../fs/recent-open";
+import { loadedSystemPlaces } from "../fs/places";
 import { classifyPath } from "../fs/executable";
 import { makeEnsureSudo } from "../fs/elevate";
 import { upsertRecentXbel } from "../fs/recent";
 import { appForFile, makeLaunchAppAsRoot, makeOpenAsRoot } from "../fs/apps";
 import { makeDialogs } from "../ui/ui-dialogs";
-import { debounced, destroyChildren, errMessage } from "../lib/uiutil";
+import { destroyChildren } from "../lib/uiutil";
 import { dlog } from "../app/log";
 import type { CoreWiring } from "./core";
 import type { FileopsWiring, GridWiring, NavWiring } from "./types";
+import { wireNetwork } from "./network";
 import type { RethemeWiring } from "./settings";
 
 export const wireChrome = async (deps: {
@@ -106,21 +103,21 @@ export const wireChrome = async (deps: {
     setPointer,
   });
 
-  // --- Network locations: "+ → connect" calls land here. The impls are
-  // assigned further down (they need notify); the wrappers only defer, and
-  // nothing invokes them before the wiring returns (TDZ seam rule). ---
-  let connectServerImpl: (raw?: string) => Promise<void> = async () => {};
-  let disconnectServerImpl: (mountPath: string, uri?: string) => Promise<void> = async () => {};
-  const connectServer = (raw?: string): void => {
-    void connectServerImpl(raw);
-  };
-  const disconnectServer = (mountPath: string, uri?: string): void => {
-    void disconnectServerImpl(mountPath, uri);
-  };
+  // --- Network locations: "+ → Connect to Server…" lands here. The whole
+  // gvfs / `open`+diskutil machinery, and the /Volumes watcher, live in
+  // ./network; prompt, nav and notify are injected. notify is declared further
+  // down (TDZ seam rule) — the arrow is only read while a mount runs. ---
+  const network = wireNetwork({
+    getPrompt: deps.getPrompt,
+    notify: (m, t, l) => notify(m, t, l),
+    nav,
+    home,
+    cwd: () => state.cwd,
+  });
 
   // --- Sidebar row hover nudge (per-row icon lift for every place/pin/device
   // row). The impl is assigned below (it reads chrome.placesHost); the wrapper
-  // only defers — same TDZ seam as the network impls above. ---
+  // only defers — same TDZ seam as the network wiring above. ---
   let hoverRowImpl: (key: string, hovered: boolean) => void = () => {};
 
   // --- Places sidebar + tab strip — widget lives in ./ui-chrome ---
@@ -141,6 +138,7 @@ export const wireChrome = async (deps: {
       showDevices: core.config.ui.sidebarShowDevices,
       showNetwork: core.config.ui.sidebarShowNetwork,
     }),
+    systemPlaces: () => loadedSystemPlaces(),
     // [ui] sidebar-section-titles: name each group in place of the dividers
     sectionTitles: () => core.config.ui.sidebarSectionTitles,
     // tab chip shrink reads the live pane width — the layout tree's own rects,
@@ -148,7 +146,7 @@ export const wireChrome = async (deps: {
     // deferred: the renderer const below is the TDZ seam, same as menu's termW.
     availW: (pane) => {
       const main = renderer.terminalWidth - core.geometry.sidebarEff - core.geometry.previewEff;
-      const id = pane === 1 ? "p1" : "p0";
+      const id = paneIdOf(pane);
       if (!core.panes.leafIds().includes(id)) return main;
       const rects = leafRectsOf(core.panes.tree, { x: 0, y: 0, w: main, h: 1 });
       return Math.max(0, rects.get(id)?.w ?? main);
@@ -174,29 +172,28 @@ export const wireChrome = async (deps: {
     moveInto: (dest, items) => getFileops().fileops.moveInto(dest, items),
     kbActive: () => getKeyRouter().sidebarActive(),
     kbIdx: () => getKeyRouter().placeIdx(),
-    tabs: (pane) => getMap(nav.tabModels, pane === 1 ? "p1" : "p0"),
-    focusPane: (pane) => getGrid().focusPane(pane === 1 ? "p1" : "p0"),
+    tabs: (pane) => getMap(nav.tabModels, paneIdOf(pane)),
+    focusPane: (pane) => getGrid().focusPane(paneIdOf(pane)),
     // the tab-chip ✕ / middle-click path bypasses the keybind wrapper, so the
     // last-tab guard lives here too (a silent quit is irreversible)
     closeTab: (pane, i) => {
-      const m = getMap(nav.tabModels, pane === 1 ? "p1" : "p0");
+      const m = getMap(nav.tabModels, paneIdOf(pane));
       if (m.list.length === 1) {
         getFileops().yesNo.confirm("Close the last tab and quit?", "Quit", nav.quitApp, true);
         return;
       }
       m.closeTab(i);
     },
-    switchTab: (pane, i) => getMap(nav.tabModels, pane === 1 ? "p1" : "p0").switchTab(i),
-    newTab: (pane, dir) => getMap(nav.tabModels, pane === 1 ? "p1" : "p0").newTab(dir),
+    switchTab: (pane, i) => getMap(nav.tabModels, paneIdOf(pane)).switchTab(i),
+    newTab: (pane, dir) => getMap(nav.tabModels, paneIdOf(pane)).newTab(dir),
     // toolbars are built after the chrome ctx (TDZ seam) — keep the arrow
-    hoverBtn: (pane, id, icon, onMouseDown) =>
-      getMap(toolbars, pane === 1 ? "p1" : "p0").hoverBtn(id, icon, onMouseDown),
+    hoverBtn: (pane, id, icon, onMouseDown) => getMap(toolbars, paneIdOf(pane)).hoverBtn(id, icon, onMouseDown),
     stripSelectable,
     drainIconQueue,
     makeIconSlot,
     setIconState,
     stateCwd: () => state.cwd,
-    connectServer,
+    connectServer: network.connectServer,
     hoverRow: (key, hovered) => hoverRowImpl(key, hovered),
     setPointer,
     resizePress: (x) => deps.resizePress?.(x) ?? false,
@@ -231,9 +228,6 @@ export const wireChrome = async (deps: {
   // --- Toolbars — widget lives in ./ui-toolbar (nav buttons, crumbs, inline
   // path edit, sort/search buttons). ONE PER PANE, each with its own id prefix
   // so the nodes can coexist in the renderable registry. ---
-  // [ui] pathbar-position: wiring/panes bakes the column child order from this
-  // seam (it builds the columns, this wiring owns the config).
-  setPathbarPosition(() => core.config.ui.pathbarPosition);
   const makePaneToolbar = (id: PaneId) =>
     makeToolbar({
       prefix: `tfm-${id}-`,
@@ -343,7 +337,7 @@ export const wireChrome = async (deps: {
       const ui = core.config.ui;
       const keys = Object.keys(patch) as (keyof typeof patch)[];
       if (!keys.some((k) => patch[k] !== ui[k])) return; // saturated / already there
-      deps.getRetheme().applyConfig({ ...core.config, ui: { ...ui, ...patch } });
+      deps.getRetheme().commitUi(patch);
     },
     commit: () => deps.getRetheme().scheduleSaveConfig(),
   });
@@ -359,8 +353,7 @@ export const wireChrome = async (deps: {
   const toolbarEditor = makeToolbarEditor({
     ui: () => core.config.ui,
     applyToolbar: (next) => {
-      deps.getRetheme().applyConfig({ ...core.config, ui: { ...core.config.ui, toolbar: next } });
-      deps.getRetheme().scheduleSaveConfig();
+      deps.getRetheme().commitUi({ toolbar: next });
     },
     byId,
     rootAdd: (node) => renderer.root.add(node),
@@ -468,7 +461,7 @@ export const wireChrome = async (deps: {
   // trashops, settings, dnd72) take `notify` directly; the sticky transfer
   // progress toast lives in the same stack via notifySticky, so every
   // survivor reflows uniformly and two toasts never share a slot. ---
-  const { notify, notifySticky } = makeNotify({
+  const notifyHandle = makeNotify({
     rootAdd: (node) => renderer.root.add(node),
     remove: (node) => {
       const n = node as NodeLike;
@@ -487,6 +480,8 @@ export const wireChrome = async (deps: {
     drainIconQueue: core.slots.drainIconQueue,
     stripSelectable: core.lookup.stripSelectable,
     durationMs: () => core.config.ui.toastDurationMs,
+    // the real clock at the boundary; tests inject a virtual Scheduler instead
+    sched: globalThis,
   });
 
   // --- Escalation primitive for the adaptive open: password gate (cached
@@ -494,6 +489,7 @@ export const wireChrome = async (deps: {
   // preserved (-E keeps Wayland / display sockets, so GUI editors work).
   // One gate per wire scope, like wireFileops. Built before makeRecentOpen
   // so the open can take it directly. ---
+  const { notify, notifySticky } = notifyHandle;
   const ensureSudoChrome = makeEnsureSudo({ getPrompt: deps.getPrompt, notify });
   const openAsRoot = makeOpenAsRoot({
     ensureSudo: ensureSudoChrome,
@@ -548,237 +544,6 @@ export const wireChrome = async (deps: {
     setPointer,
   });
 
-  // --- Network location actions (impls for the deferred wrappers above):
-  // Linux: connect through gvfs, driving credential prompts through the
-  // shared text overlay, then refresh places and navigate the FUSE path.
-  // `gio` is spawned argv-array (never shelled) with stdin/stdout pipes the
-  // app scripts, so gio's own terminal prompt never touches the TUI.
-  // Darwin: `open <uri>` hands auth to Finder and the volume lands under
-  // /Volumes (polled on a longer budget — Finder auth takes seconds);
-  // disconnect is `diskutil unmount` on the resolved mount path. ---
-  const GIO_TIMEOUT_MS = 120_000;
-
-  const runGio = async (args: string[], interactive: boolean): Promise<GioResult> => {
-    // separate closure so the narrowed Subprocess subtype survives the
-    // try/catch below (an explicit Bun.Subprocess annotation widens stdout/
-    // stdin back to number|stream unions and nothing typechecks afterwards)
-    const spawnGioProc = (a: string[], i: boolean) =>
-      Bun.spawn(["gio", ...a], {
-        stdin: i ? "pipe" : "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-        // LC_ALL=C pins the prompt labels to English (User/Password/Domain) so
-        // takeGioPrompt's matcher is deterministic under any user locale
-        env: { ...process.env, LC_ALL: "C", LANG: "C" },
-      });
-    let proc: ReturnType<typeof spawnGioProc>;
-    try {
-      proc = spawnGioProc(args, interactive);
-    } catch (err) {
-      // missing gio binary: Bun throws ENOENT synchronously — degrade to a
-      // failure result (connect/disconnect already toast GioResult failures)
-      // instead of an unhandled rejection out of the fire-and-forget wrapper
-      return { code: 127, stdout: "", stderr: errMessage(err) };
-    }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let timedOut = false;
-    let cancelled = false;
-    const arm = (): void => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        timedOut = true;
-        try {
-          proc.kill();
-        } catch {}
-        // the credential prompt may be mid-open above a dead proc — settle
-        // it as cancel so answerPrompt's await resolves instead of hanging
-        try {
-          deps.getPrompt().close();
-        } catch {}
-      }, GIO_TIMEOUT_MS);
-    };
-    arm();
-    let buf = "";
-    let stderr = "";
-
-    const answerPrompt = async (p: GioPrompt): Promise<void> => {
-      if (p.message) {
-        // last line is the specific ask ("Enter user and password for …");
-        // the first is a generic "Authentication Required"
-        const line = p.message.split("\n").filter(Boolean).pop();
-        if (line) nav.setStatusMsg(line.slice(0, 120));
-      }
-      let answer: string | null = null;
-      try {
-        answer = await deps.getPrompt().open({
-          title: p.title,
-          ...(p.default ? { initial: p.default } : {}),
-          ...(p.kind === "choice" ? { placeholder: "Number" } : {}),
-          okLabel: p.kind === "choice" ? "Send" : "OK",
-          password: p.password,
-        });
-      } catch {
-        // renderer teardown while the credential prompt was up: treat the
-        // rejection like a cancel — the proc is already dead underneath us
-        answer = null;
-      }
-      if (answer === null) {
-        cancelled = true;
-        try {
-          proc.kill();
-        } catch {}
-        return;
-      }
-      try {
-        if (proc.stdin) {
-          proc.stdin.write(`${answer}\n`);
-          proc.stdin.flush?.();
-        }
-      } catch {}
-      arm();
-    };
-
-    const stdoutDone = (async () => {
-      const dec = new TextDecoder();
-      for await (const chunk of proc.stdout) {
-        buf += dec.decode(chunk as Uint8Array, { stream: true });
-        if (!interactive) continue;
-        for (;;) {
-          const p = takeGioPrompt(buf);
-          if (!p) break;
-          buf = buf.slice(p.consumed);
-          await answerPrompt(p);
-          if (cancelled) return;
-        }
-      }
-    })();
-    const stderrDone = (async () => {
-      const dec = new TextDecoder();
-      for await (const chunk of proc.stderr) stderr += dec.decode(chunk as Uint8Array, { stream: true });
-    })();
-    const code = await proc.exited;
-    clearTimeout(timer);
-    await Promise.all([stdoutDone, stderrDone]);
-    if (cancelled) return { code: 130, stdout: "", stderr: "cancelled" };
-    return { code, stdout: "", stderr: timedOut ? stderr || "timed out" : stderr };
-  };
-
-  // darwin `open <uri>`: fire-and-wait exit (Finder owns auth UI from here)
-  const runDarwinOpenMount = async (uri: string): Promise<GioResult> => {
-    try {
-      const proc = Bun.spawn(["open", uri], {
-        stdout: "pipe",
-        stderr: "pipe",
-        stdin: "ignore",
-        timeout: 30_000,
-      });
-      const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-      return { code: await proc.exited, stdout: out, stderr: err };
-    } catch (err) {
-      return { code: 127, stdout: "", stderr: errMessage(err) };
-    }
-  };
-
-  // darwin unmount by URI: resolve the /Volumes path through the mount table
-  // (the sink only carries URIs), then diskutil unmount
-  const runDarwinUnmountUri = async (uri: string, mountPath?: string): Promise<GioResult> => {
-    try {
-      const norm = uri
-        .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/]*@/i, "$1")
-        .replace(/\/+$/, "")
-        .toLowerCase();
-      const mounts = await darwinNetworkMounts();
-      const hit =
-        mounts.find((m) => m.uri.replace(/\/+$/, "").toLowerCase() === norm) ??
-        (mountPath ? mounts.find((m) => m.path === mountPath) : undefined);
-      if (!hit) return { code: 1, stdout: "", stderr: `not mounted: ${uri}` };
-      const dutil = diskutilBin();
-      const up = Bun.spawn([dutil, ...diskutilUnmountArgv(hit.path)], {
-        stdout: "pipe",
-        stderr: "pipe",
-        stdin: "ignore",
-        timeout: 30_000,
-      });
-      const [out, err] = await Promise.all([new Response(up.stdout).text(), new Response(up.stderr).text()]);
-      return { code: await up.exited, stdout: out, stderr: err };
-    } catch (err) {
-      return { code: 127, stdout: "", stderr: errMessage(err) };
-    }
-  };
-
-  const network = makeNetworkActions(
-    {
-      gvfsRoot,
-      // mount can prompt for credentials; unmount never does
-      mount: (uri) => (isDarwin() ? runDarwinOpenMount(uri) : runGio(buildMountArgs(uri), true)),
-      unmount: (uri, mountPath) =>
-        isDarwin() ? runDarwinUnmountUri(uri, mountPath) : runGio(buildUnmountArgs(uri), false),
-      readdir: readdir,
-      // darwin's registry is the mount table (already-mounted shares resolve
-      // by URI); Linux keeps gvfs dir names, so the hook is absent there
-      ...(isDarwin() ? { listMounts: () => darwinNetworkMounts() } : {}),
-      notify: (m, t, l) => {
-        try {
-          notify(m, t, l);
-        } catch {}
-      },
-      log: (m) => dlog(m),
-    },
-    // `open smb://` returns once Finder takes over, well before the volume
-    // lands — poll ~10s instead of the gvfs ~1s
-    { resolveAttempts: isDarwin() ? 40 : 4, platform: process.platform },
-  );
-
-  connectServerImpl = async (raw?: string): Promise<void> => {
-    // fail fast when the mounter is absent (minimal/container distros) —
-    // otherwise the URL prompt opens first and only the mount spawn fails
-    // afterwards. `open`/diskutil ship macOS, so darwin skips the probe.
-    if (!isDarwin() && !Bun.which("gio")) {
-      notify("Can't connect: gio not installed", "network", "error");
-      return;
-    }
-    let input = raw ?? "";
-    if (!input) {
-      const v = await deps.getPrompt().open({
-        title: "Connect to Server…",
-        // `open` on macOS can only mount smb/afp/nfs (see parseMountableServerInput)
-        placeholder: isDarwin() ? "smb://user@host/share" : "sftp://user@host/path",
-        okLabel: "Connect",
-      });
-      if (!v) return;
-      input = v;
-    }
-    const mountPath = await network.connect(input);
-    if (!mountPath) return;
-    await loadSystemPlaces();
-    nav.renderAll();
-    nav.navigate(mountPath);
-  };
-
-  disconnectServerImpl = async (mountPath: string, uri?: string): Promise<void> => {
-    if (!isDarwin() && !Bun.which("gio")) {
-      notify("Can't disconnect: gio not installed", "network", "error");
-      return;
-    }
-    const cwd = core.state.cwd;
-    // leave the share before unmounting it — navigating away first avoids
-    // reading a dead FUSE path
-    if (cwd === mountPath || cwd.startsWith(mountPath + path.sep)) nav.navigate(core.home);
-    const ok = await network.disconnect(mountPath, uri);
-    if (!ok) return;
-    await loadSystemPlaces();
-    nav.renderAll();
-  };
-
-  // /Volumes changes (a share mounted in Finder, a USB plugged in) re-read the
-  // places sources so the sidebar's Devices/Network groups reflect reality.
-  // Debounced: one mount fires several FS events. Darwin-only (null elsewhere).
-  const stopVolumesWatch = watchDarwinVolumes(
-    debounced(500, () => {
-      void loadSystemPlaces().then(() => nav.renderAll());
-    }),
-  );
-
   return {
     renderer,
     menu,
@@ -792,16 +557,17 @@ export const wireChrome = async (deps: {
     toolbarEditor,
     notify,
     notifySticky,
+    repositionToasts: notifyHandle.repositionToasts,
     ensureSudo: ensureSudoChrome,
     openFileDefault,
     launchAppAsRoot,
     dialogs,
-    connectServer,
-    disconnectServer,
+    connectServer: network.connectServer,
+    disconnectServer: network.disconnectServer,
     stopGpm: () => gpmInput?.stop(),
     stopChromeTimers: () => {
-      stopVolumesWatch?.();
-      clearToastRepositioners();
+      network.stop();
+      notifyHandle.clearToastRepositioners();
       chrome.dispose();
     },
   };

@@ -1,8 +1,7 @@
 // --- Wiring-level test for core.panes.setTree (layout presets): the tree swap
 // must reconcile the per-leaf state/scroller maps and repoint a dropped active
-// pane, while leaving the legacy 0|1 shims intact. No renderer is touched, so
-// a stub suffices; TFM_CONFIG points at a missing file for a hermetic default
-// config. ---
+// pane, keyed by PaneId only. No renderer is touched, so a stub suffices;
+// TFM_CONFIG points at a missing file for a hermetic default config. ---
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { defaultTree } from "../app/layout";
 import { presetThreePane } from "../app/layout-presets";
@@ -25,8 +24,6 @@ describe("core.panes.setTree", () => {
     const core = mkCore();
     core.panes.setTree(defaultTree());
     const p0 = core.panes.stateOf("p0");
-    const shim0 = core.panes.states[0];
-    const shim1 = core.panes.states[1];
 
     core.panes.setTree(presetThreePane());
 
@@ -34,25 +31,22 @@ describe("core.panes.setTree", () => {
     expect(core.panes.stateOf("p0")).toBe(p0);
     expect(core.panes.stateOf("p2")).toBeDefined();
     expect(core.scrollerRefs.has("p2")).toBe(true);
-    // legacy 0|1 shims are boot-fixed snapshots and must survive a swap
-    expect(core.panes.states[0]).toBe(shim0);
-    expect(core.panes.states[1]).toBe(shim1);
   });
 
   test("dropping panes deletes their state and repoints the active pane", () => {
     const core = mkCore();
     core.panes.setTree(presetThreePane());
     core.panes.setActiveId("p2");
-    const orphan1 = core.panes.states[1];
+    const p1 = core.panes.stateOf("p1");
 
     core.panes.setTree({ kind: "leaf", id: "p0" });
 
     expect(core.panes.leafIds()).toEqual(["p0"]);
     expect(core.scrollerRefs.size).toBe(1);
     expect(core.panes.activeId).toBe("p0");
-    // the orphaned shim slot still points at the pre-swap p1 state (harmless:
-    // no live consumer indexes the tuple for a pane that no longer exists)
-    expect(core.panes.states[1]).toBe(orphan1);
+    // a dropped leaf keeps no state of its own: stateOf falls back to the
+    // active one instead of surfacing the orphaned pane's AppState
+    expect(core.panes.stateOf("p1")).not.toBe(p1);
   });
 
   test("the tree-change fan-out fires once per swap", () => {

@@ -7,6 +7,7 @@
 // Everything renderer-coupled arrives as an injected step so the sequence is
 // testable with fakes. ---
 
+import type { SystemPlaces } from "../fs/places";
 import { debugLog } from "./log";
 
 export type BootCtx = {
@@ -26,8 +27,8 @@ export type BootCtx = {
   mountSlots?(): void;
   loadGlobs2(): Promise<void>;
   restoreSession(): void;
-  loadSystemPlaces(): Promise<void>;
-  renderAll(): void;
+  loadSystemPlaces(): Promise<SystemPlaces>;
+  renderAll(sys?: SystemPlaces): void;
   // cold-boot-only sidebar intro (see ui-sidebar-anim): plays right after the
   // first renderAll so the staged frame 0 never flashes the finished sidebar
   playSidebarIntro?(): void;
@@ -84,15 +85,18 @@ export const runBoot = async (ctx: BootCtx): Promise<void> => {
   // globs2 (mime→icon for the listing) and system places (sidebar content) are
   // independent and both only need to land BEFORE renderAll — overlap them.
   // restoreSession stays ahead of renderAll (the restored tabs drive it).
+  let sys: SystemPlaces | undefined;
   debugLog("boot: loadGlobs2 + loadSystemPlaces");
   await Promise.all([
     guard(ctx, "loadGlobs2", () => ctx.loadGlobs2()),
-    guard(ctx, "loadSystemPlaces", () => ctx.loadSystemPlaces()),
+    guard(ctx, "loadSystemPlaces", async () => {
+      sys = await ctx.loadSystemPlaces();
+    }),
   ]);
   debugLog("boot: restoreSession");
   await guard(ctx, "restoreSession", () => ctx.restoreSession());
   debugLog("boot: renderAll");
-  await guard(ctx, "renderAll", () => ctx.renderAll());
+  await guard(ctx, "renderAll", () => ctx.renderAll(sys));
   await guard(ctx, "playSidebarIntro", () => ctx.playSidebarIntro?.());
   await guard(ctx, "playTopbarIntro", () => ctx.playTopbarIntro?.());
   debugLog("boot: done");

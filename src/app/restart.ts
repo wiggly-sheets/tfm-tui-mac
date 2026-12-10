@@ -1,5 +1,5 @@
 import { accessSync, constants } from "node:fs";
-import { spawnSync, type SpawnSyncOptions } from "node:child_process";
+import type { SpawnSyncOptions } from "node:child_process";
 import { errMessage } from "../lib/uiutil";
 import type { NotifyLevel } from "../lib/notify-level";
 import { runTeardownSteps, type QuitCtx } from "./quit";
@@ -62,7 +62,7 @@ export const consumeRestartFlag = (env: Record<string, string | undefined>): boo
 export type RestartCtx = QuitCtx & {
   execPath: string;
   argv: string[];
-  spawn?: RestartSpawn;
+  spawn: RestartSpawn;
   preflight?: RestartCheck;
   // file-op activity probe (wiring: shared queue depth) — refusing while
   // busy beats killing a live transfer (see below)
@@ -74,8 +74,6 @@ export type RestartCtx = QuitCtx & {
   recover?(): void;
   notify?(msg: string, title?: string, level?: NotifyLevel): void;
 };
-
-const defaultSpawn: RestartSpawn = (cmd, args, opts) => spawnSync(cmd, args, opts);
 
 const defaultPreflight: RestartCheck = (p) => accessSync(p, constants.X_OK);
 
@@ -108,7 +106,7 @@ export const makeRestart =
       // spawnSync ENOENT does NOT throw — it returns { status: null, error },
       // so a binary vanishing between preflight and spawn must reuse the
       // failure path explicitly or the session vanishes with no toast.
-      const res = (ctx.spawn ?? defaultSpawn)(ctx.execPath, [...ctx.argv], {
+      const res = ctx.spawn(ctx.execPath, [...ctx.argv], {
         stdio: "inherit",
         env: { ...process.env, [RESTART_ENV]: "1" },
       });

@@ -2,23 +2,13 @@
 // incoming drop payloads and the self-drop hover/highlight routing, as a
 // factory with injected UI callbacks (same seam as grid-input.ts). The wire
 // frames and payload decoding live in ./osc72 (pure, byte-exact with yazi);
+// the remote fetch/reassembly lives in ./remote-fetch, and the remote-drop
+// temp dir, staged tree and byte cap live in ./remote-drop;
 // everything renderer-coupled (hit-testing, tile visuals, place hover)
 // arrives via ctx. ---
 
 import path from "node:path";
-import os from "node:os";
-import {
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  readlinkSync,
-  rmSync,
-  statSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import {
   agreeDragFrame,
   agreeDropFrame,
@@ -35,23 +25,16 @@ import {
   parseOsc72Meta,
   presentDragFrames,
   rejectHoverFrame,
-  releaseRemoteDirFrame,
-  requestRemoteChildFrame,
-  requestRemoteFileFrame,
   serveDataFrames,
   serveErrorFrame,
   startDragFrame,
   startDropFrame,
   uriListPayload,
 } from "./osc72";
-import { fileUriToPath } from "../fs/uri";
+import { createRemoteFetch, shortReason } from "./remote-fetch";
 import { gridDrag, TileVisual, type ClipItem, type GridTileRef, type TileVisualMode } from "../input/grid-input";
-import { splitStemExt, trashFilesDir } from "../fs/fsutil";
+import { trashFilesDir } from "../fs/fsutil";
 import type { NotifyLevel } from "../lib/notify-level";
-
-// terminal-provided error text can be long or binary — keep one short line
-// for the status bar; the full payload stays in the debug log
-const shortReason = (s: string): string => (s.length > 80 ? `${s.slice(0, 77)}…` : s) || "unknown error";
 
 // "]72;<meta>;<payload>" → { meta, payload } — ST/BEL/8-bit terminators are
 // stripped; null when the sequence isn't OSC 72
@@ -270,302 +253,20 @@ export const makeDnd72 = (ctx: Dnd72Ctx) => {
     await ctx.moveInto(destDir, items);
   };
 
-  // --- remote drops (cross-machine, X=1): per-entry bytes are fetched with
-  // t=r:x=idx:y=subidx (both 1-based) into a staging dir, then land through
-  // the normal runTransfer path. Requests run strictly sequentially, so at
-  // most one fetch is outstanding — responses are matched by key, and a
-  // metadata-less chunk (continuations may omit all keys but m) continues it.
-  type RemotePending = {
-    key: string;
-    chunks: string[];
-    pendingBytes: number;
-    X: number; // entry kind from the first chunk (NaN->0 file, 1 symlink, else dir handle)
-    resolve: (data: Buffer, X: number) => void;
-    reject: (err: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
-  };
-  type RemoteFetchState = {
-    token: number;
-    stagingDir: string;
-    stagedBytes: number;
-    pending: RemotePending | null;
-  };
-  let remoteFetch: RemoteFetchState | null = null;
-  let remoteToken = 0;
-  // disk-staging cap (the /tmp tmpfs is small — a runaway terminal must not
-  // fill it); the timeout bounds wall-clock, this bounds bytes
-  const REMOTE_DROP_MAX_BYTES = 512 * 1024 * 1024;
-
-  const remoteKey = (x: number, y: number, Y: number, t: string): string | null => {
-    if (!Number.isNaN(y) && !Number.isNaN(x)) return `${x}:${y}`;
-    if (!Number.isNaN(Y) && !Number.isNaN(x)) return `Y${Y}:${x}`;
-    // continuation chunks may carry no keys at all — they extend the pending fetch
-    if (t === "" && remoteFetch?.pending) return remoteFetch.pending.key;
-    return null;
-  };
-
-  // Cancel the in-flight remote fetch. The pending request is REJECTED:
-  // before, it was only nulled, so the awaiting fetch hung FOREVER (a leaked
-  // promise, a drop nobody finished, the one-in-flight-fetch rule broken).
-  // The token scopes the cancel to THIS fetch: a newer one is left alone.
-  const abortRemoteFetch = (token: number, reason: string | null): void => {
-    const st = remoteFetch;
-    if (!st || st.token !== token) return;
-    remoteFetch = null;
-    if (st.pending) {
-      const p = st.pending;
-      st.pending = null;
-      clearTimeout(p.timer);
-      p.reject(new Error(reason ?? "drop aborted"));
-    }
-    try {
-      rmSync(st.stagingDir, { recursive: true, force: true });
-    } catch {}
-    write(cancelDropFrame(), "remote drop aborted");
-    if (reason) ctx.notify(`Remote drop failed (${reason})`, "drop failed", "error");
-  };
-
-  // send one fetch request and resolve with the reassembled bytes + kind when
-  // its EOF (empty payload, m=0) arrives; terminal errors and the timeout
-  // reject instead. Timer spans the whole request (all its chunks).
-  const awaitRemoteResponse = (frame: string, label: string, key: string): Promise<{ data: Buffer; X: number }> =>
-    new Promise((resolve, reject) => {
-      const st = remoteFetch;
-      if (!st) {
-        reject(new Error("drop ended"));
-        return;
-      }
-      // the fetch this request belongs to — a settle must only clear ITS
-      // own pending (a newer fetch may own the state by then)
-      const token = st.token;
-      const clearOwnPending = (): void => {
-        if (remoteFetch?.token === token && remoteFetch.pending?.key === key) remoteFetch.pending = null;
-      };
-      const timer = setTimeout(() => {
-        clearOwnPending();
-        reject(new Error("timed out waiting for the terminal"));
-      }, ctx.remoteTimeoutMs?.() ?? 30000);
-      st.pending = {
-        key,
-        chunks: [],
-        pendingBytes: 0,
-        X: NaN,
-        resolve: (data, X) => {
-          clearTimeout(timer);
-          clearOwnPending();
-          resolve({ data, X });
-        },
-        reject: (err) => {
-          clearTimeout(timer);
-          clearOwnPending();
-          reject(err);
-        },
-        timer,
-      };
-      write(frame, label);
-    });
-
-  // entry names come from a remote machine — never let them escape staging
-  const safeEntryName = (raw: string): string | null => {
-    const name = path.basename(raw);
-    if (!name || name === "." || name === ".." || name.includes("\0")) return null;
-    return name;
-  };
-
-  // same-named entries from different remote dirs (or dup names in one
-  // listing) must not share a staged path — the second fetch would overwrite
-  // the first's bytes. Nautilus dialect via splitStemExt (base free → base,
-  // else " (copy)"), but lstat-based: a staged DANGLING symlink (the common
-  // case — remote targets) still occupies its name, and existsSync/statSync
-  // follow links and would report it free.
-  const dedupeStagedName = (dir: string, base: string): string => {
-    const occupied = (p: string): boolean => {
-      try {
-        lstatSync(p);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    if (!occupied(path.join(dir, base))) return path.join(dir, base);
-    const { stem, ext } = splitStemExt(base);
-    for (let i = 2; ; i++) {
-      const next = path.join(dir, i === 2 ? `${stem} (copy)${ext}` : `${stem} (copy ${i - 1})${ext}`);
-      if (!occupied(next)) return next;
-    }
-  };
-
-  const fetchRemoteEntry = async (uriIdx: number, subIdx: number, dest: string): Promise<void> => {
-    const { data, X } = await awaitRemoteResponse(
-      requestRemoteFileFrame(uriIdx, subIdx),
-      `remote fetch entry ${subIdx}`,
-      `${uriIdx}:${subIdx}`,
-    );
-    await stageRemoteData(data, X, dest, null);
-  };
-
-  const fetchRemoteChild = async (handle: number, num: number, dest: string): Promise<void> => {
-    const { data, X } = await awaitRemoteResponse(
-      requestRemoteChildFrame(handle, num),
-      `remote fetch child ${num} of ${handle}`,
-      `Y${handle}:${num}`,
-    );
-    await stageRemoteData(data, X, dest, handle);
-  };
-
-  // a symlink's target is attacker-controlled bytes — an absolute target or a
-  // ../ escapes the staging dir and lands in cwd via runTransfer. Reject
-  // anything that isn't a relative path inside stagingDir.
-  const safeSymlinkTarget = (target: string, stagingDir: string): boolean => {
-    if (!target || target.includes("\0")) return false;
-    if (path.isAbsolute(target)) return false;
-    const resolved = path.resolve(stagingDir, target);
-    const rel = path.relative(stagingDir, resolved);
-    return !rel.startsWith("..") && !path.isAbsolute(rel);
-  };
-
-  const stageRemoteData = async (data: Buffer, X: number, dest: string, _handle: number | null): Promise<void> => {
-    const st = remoteFetch;
-    if (!st) throw new Error("drop ended");
-    st.stagedBytes += data.length;
-    if (st.stagedBytes > (ctx.remoteMaxBytes?.() ?? REMOTE_DROP_MAX_BYTES)) throw new Error("drop too large");
-    if (X === 1) {
-      const target = data.toString("utf8");
-      if (!safeSymlinkTarget(target, st.stagingDir)) throw new Error(`bad symlink target ${JSON.stringify(target)}`);
-      symlinkSync(target, dest);
-      return;
-    }
-    if (X !== 0) {
-      // directory: NUL-separated child names, fetched sequentially and
-      // released once the whole subtree is staged (breadth-first per spec
-      // costs concurrent handles; sequential holds one chain at a time)
-      const names = data.toString("utf8").split("\0").filter(Boolean);
-      mkdirSync(dest, { recursive: true });
-      for (let n = 0; n < names.length; n++) {
-        const raw = names[n] ?? "";
-        const name = safeEntryName(raw);
-        if (!name || raw.includes("/")) throw new Error(`bad entry name ${JSON.stringify(raw)}`);
-        await fetchRemoteChild(X, n + 1, dedupeStagedName(dest, name));
-      }
-      write(releaseRemoteDirFrame(X), `remote release dir ${X}`);
-      return;
-    }
-    writeFileSync(dest, data);
-  };
-
-  const receiveRemoteDrop = async (uriIdx: number, listText: string): Promise<void> => {
-    const lines = listText.split(/\r?\n/).filter(Boolean);
-    if (!lines.length || lines.some((l) => !l.startsWith("file://"))) {
-      write(cancelDropFrame(), "remote drop rejected");
-      if (lines.length) ctx.notify("Remote drop has unsupported entries (only file://)", "drop failed", "error");
-      return;
-    }
-    if (remoteFetch) {
-      // busy-guarded at t=M time; defensive — never interleave two fetches
-      write(cancelDropFrame(), "remote drop busy");
-      return;
-    }
-    // stagingDir starts empty so a mkdtemp throw still routes through the
-    // abort below (cancel frame + toast) instead of escaping as an unhandled
-    // rejection out of the fire-and-forget finishDrop
-    const token = ++remoteToken;
-    remoteFetch = { token, stagingDir: "", stagedBytes: 0, pending: null };
-    let stagingDir = "";
-    try {
-      stagingDir = mkdtempSync(path.join(os.tmpdir(), "tfm-remote-"));
-      const st = remoteFetch;
-      if (st) st.stagingDir = stagingDir;
-      const staged: string[] = [];
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i] ?? "";
-        const p = fileUriToPath(line);
-        const name = p ? safeEntryName(p) : null;
-        if (!name) {
-          // a single bad entry name must not abort the whole drop — skip it,
-          // log, and continue with the remaining entries. We do not issue a
-          // fetch request for it: the peer's response for the skipped subidx
-          // arrives as a stray chunk and is logged+ignored (a stray chunk
-          // never kills the drop), so the remaining requests stay aligned.
-          ctx.log(`remote drop: skipping bad entry ${JSON.stringify(line)}`);
-          continue;
-        }
-        const dest = dedupeStagedName(stagingDir, name);
-        await fetchRemoteEntry(uriIdx, i + 1, dest);
-        staged.push(dest);
-      }
-      if (!staged.length) {
-        // every entry was rejected — nothing to land, finish cleanly
-        write(finishDropFrame(), "remote drop finished (no entries)");
-        return;
-      }
-      // same landing as local drops: real folders copy (conflict/undo free),
-      // the trash view trashes the staged files (trashinfo metadata)
-      if (ctx.inTrashView()) await ctx.trashPaths(staged);
-      else
-        await ctx.runTransfer("copy", ctx.cwd(), staged, `drop ${staged.length} item${staged.length === 1 ? "" : "s"}`);
-      write(finishDropFrame(), "remote drop finished");
-    } catch (err) {
-      // protocol-level failure (bad X, oversized, fetch timeout, symlink
-      // escape): abort the drop and clean up. Per-entry name problems are
-      // skipped above, never raised here.
-      const reason = err instanceof Error ? err.message : String(err);
-      // The fetch ENDED — exactly one of {EOF, timer, terminal error, abort}
-      // settled the pending request. This is the proof the awaiting fetch
-      // settled: before, an abort only NULLED the pending, so the awaiting
-      // fetch hung forever (leaked promise, leaked staging dir, drop never
-      // acked).
-      ctx.log(`remote drop failed · ${shortReason(reason)}`);
-      abortRemoteFetch(token, shortReason(reason));
-    } finally {
-      // only THIS fetch's record is cleared — a newer one may own it
-      if (remoteFetch?.token === token) remoteFetch = null;
-      try {
-        rmSync(stagingDir, { recursive: true, force: true });
-      } catch {}
-    }
-  };
-
-  // route one t=r/t=R/t="" frame into the pending fetch; anything unmatched is
-  // logged and ignored (a stray chunk must not kill the drop)
-  const handleRemoteChunk = (
-    t: string,
-    x: number,
-    y: number,
-    X: number,
-    Y: number,
-    m: boolean,
-    payload: string,
-  ): void => {
-    const st = remoteFetch;
-    if (!st) return;
-    if (t === "R") {
-      const reason = shortReason(payload.split(":")[0] || "terminal error");
-      st.pending?.reject(new Error(reason));
-      return;
-    }
-    const key = remoteKey(x, y, Y, t);
-    if (!key || !st.pending || st.pending.key !== key) {
-      ctx.log(`remote stray chunk t=${JSON.stringify(t)} key=${key ?? "none"}`);
-      return;
-    }
-    const pending = st.pending;
-    // first chunk carries the full meta (continuations may omit keys) — its X
-    // decides file (0/absent) vs symlink (1) vs dir (handle)
-    if (pending.chunks.length === 0 && t !== "") pending.X = Number.isNaN(X) ? 0 : X;
-    pending.pendingBytes += Math.ceil((payload.length * 3) / 4); // b64 chars -> decoded bytes
-    if (st.stagedBytes + pending.pendingBytes > (ctx.remoteMaxBytes?.() ?? REMOTE_DROP_MAX_BYTES)) {
-      pending.reject(new Error("drop too large"));
-      return;
-    }
-    pending.chunks.push(payload);
-    // end of data is an empty payload with m=0 (same rule as the local path)
-    if (!payload && !m) {
-      const data = Buffer.concat(pending.chunks.map((c) => Buffer.from(c, "base64")));
-      // a metadata-less first chunk leaves X unknown (spec-violating peer —
-      // the first chunk must carry meta) — default to file, never dir
-      pending.resolve(data, Number.isNaN(pending.X) ? 0 : pending.X);
-    }
-  };
+  // --- remote drops (cross-machine, X=1): the fetch/reassembly flow lives
+  // in ./remote-fetch; the router below only routes frames into it, checks
+  // `active` for the busy guard, and aborts it on DropLeave. ---
+  const remoteFetchCtl = createRemoteFetch({
+    write,
+    log: (msg) => ctx.log(msg),
+    notify: (msg, title, level) => ctx.notify(msg, title, level),
+    remoteTimeoutMs: () => ctx.remoteTimeoutMs?.(),
+    remoteMaxBytes: () => ctx.remoteMaxBytes?.(),
+    inTrashView: () => ctx.inTrashView(),
+    trashPaths: (paths) => ctx.trashPaths(paths),
+    cwd: () => ctx.cwd(),
+    runTransfer: (op, destDir, srcs, label) => ctx.runTransfer(op, destDir, srcs, label),
+  });
 
   // --- remote serve (dragging TO a remote machine): the terminal requests our
   // entries with t=k:x=idx (1-based into the presented uri-list). Files serve
@@ -699,7 +400,7 @@ export const makeDnd72 = (ctx: Dnd72Ctx) => {
       // cross-machine payload: fetch each entry's bytes (t=r y=subidx) into
       // staging, then land through the normal copy path. The finish handshake
       // goes out only after the transfer — it means "drop completed".
-      await receiveRemoteDrop(idx, text);
+      await remoteFetchCtl.receiveRemoteDrop(idx, text);
       return;
     }
     write(finishDropFrame(), `finish drop idx=${idx}`);
@@ -803,15 +504,15 @@ export const makeDnd72 = (ctx: Dnd72Ctx) => {
       // a drag leaving mid-fetch aborts it silently — the user dragged away,
       // there is nothing to report. The abort REJECTS the pending request,
       // so the awaiting fetch settles instead of hanging forever.
-      if (remoteFetch) abortRemoteFetch(remoteFetch.token, null);
+      if (remoteFetchCtl.active) remoteFetchCtl.abortCurrent(null);
       return;
     }
 
     // a remote fetch owns every t=r/t=R frame until it settles (a second drop
     // is refused at t=M time, so nothing else can be in flight); metadata-less
     // continuation chunks (t="") belong to it too
-    if (remoteFetch && (t === "r" || t === "R" || t === "")) {
-      handleRemoteChunk(t, x, y, X, Y, m, payload);
+    if (remoteFetchCtl.active && (t === "r" || t === "R" || t === "")) {
+      remoteFetchCtl.handleRemoteChunk(t, x, y, X, Y, m, payload);
       return;
     }
 
@@ -821,7 +522,7 @@ export const makeDnd72 = (ctx: Dnd72Ctx) => {
       ctx.log(`${t === "M" ? "ready" : "enter"} mimes=[${mimes}] uriIdx=${idx} busy=${incoming !== null}`);
       // one in-flight drop AND one in-flight remote fetch at most — a second
       // t=M while fetching would interleave indistinguishable responses
-      if (idx < 0 || incoming !== null || remoteFetch) return;
+      if (idx < 0 || incoming !== null || remoteFetchCtl.active) return;
       write(agreeDropFrame(), "agree copy");
       if (t === "M") {
         // kitty's mime indices are 1-based (yazi requests ipairs index)

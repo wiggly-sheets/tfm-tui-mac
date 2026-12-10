@@ -33,6 +33,7 @@ export const wirePanes = (deps: {
       id,
       toolbarShell: toolbar.makeToolbarShell(),
       tabBarVisible: core.config.ui.tabBar,
+      pathbarPosition: () => core.config.ui.pathbarPosition,
     });
     const scroller = buildPaneScroller({
       renderer: chrome.renderer,

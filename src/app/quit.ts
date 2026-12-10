@@ -67,46 +67,23 @@ export const makeQuit =
 // then waits out the child, and only destroys/exits once it's gone). Order is
 // load-bearing (see makeQuit) — keep the sequence here, not at call sites. ---
 export const runTeardownSteps = (ctx: QuitCtx): boolean => {
+  const steps: Array<{ name: string; run: () => void }> = [
+    { name: "disableDrops", run: () => ctx.disableDrops() },
+    { name: "releaseShiftCapture", run: () => ctx.releaseShiftCapture() },
+    { name: "flushSession", run: () => ctx.flushSession?.() },
+    { name: "writeCwdFile", run: () => ctx.writeCwdFile?.() },
+    { name: "closeTerminal", run: () => ctx.closeTerminal?.() },
+    { name: "stopGpm", run: () => ctx.stopGpm?.() },
+    { name: "stopChromeTimers", run: () => ctx.stopChromeTimers?.() },
+    { name: "onQuit", run: () => ctx.onQuit?.() },
+  ];
   let failed = false;
-  try {
-    ctx.disableDrops();
-  } catch {
-    failed = true;
-  }
-  try {
-    ctx.releaseShiftCapture();
-  } catch {
-    failed = true;
-  }
-  try {
-    ctx.flushSession?.();
-  } catch {
-    failed = true;
-  }
-  try {
-    ctx.writeCwdFile?.();
-  } catch {
-    failed = true;
-  }
-  try {
-    ctx.closeTerminal?.();
-  } catch {
-    failed = true;
-  }
-  try {
-    ctx.stopGpm?.();
-  } catch {
-    failed = true;
-  }
-  try {
-    ctx.stopChromeTimers?.();
-  } catch {
-    failed = true;
-  }
-  try {
-    ctx.onQuit?.();
-  } catch {
-    failed = true;
+  for (const step of steps) {
+    try {
+      step.run();
+    } catch {
+      failed = true;
+    }
   }
   return failed;
 };

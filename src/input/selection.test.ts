@@ -20,11 +20,13 @@ const COLORS: any = {
 // yield the loop until the status lands: the stat pass is real fs work, so the
 // wait is on the observable result, never on a fixed duration
 const settleUntil = async (cond: () => boolean): Promise<void> => {
-  for (let i = 0; i < 2000; i++) {
-    if (cond()) return;
+  // Wall-clock deadline, not an iteration count: 2000 setImmediate turns
+  // elapse in ~10ms, far less than a loaded fs callback takes (flake).
+  const deadline = Date.now() + 3000;
+  while (!cond()) {
+    if (Date.now() > deadline) throw new Error("settleUntil timeout");
     await new Promise((r) => setImmediate(r));
   }
-  throw new Error("settleUntil timeout");
 };
 
 const makeHarness = () => {

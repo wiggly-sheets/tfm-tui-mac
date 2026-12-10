@@ -152,6 +152,11 @@ export const stepToUnit = (
   }
 };
 
+export const restoreUnit =
+  (from: string, to: string): UndoUnit =>
+  () =>
+    safeRestoreMove(from, to).then(() => undefined);
+
 const dataToBatch = (
   data: UndoBatchData,
   log: (msg: string) => void = () => {},

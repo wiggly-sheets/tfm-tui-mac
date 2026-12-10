@@ -5,27 +5,23 @@
 
 import path from "node:path";
 import { errMessage } from "../lib/uiutil";
-import { existsSync, statSync } from "node:fs";
-import { chmod } from "node:fs/promises";
-import { spawnSafe } from "../fs/spawn-safe";
-import { addExecBits, classifyPath, executableChoiceLabels, type ExecutableInfo } from "../fs/executable";
+import { existsSync } from "node:fs";
+
+import { classifyPath } from "../fs/executable";
 import { registerSyntaxParsers } from "../ui/syntax";
-import {
-  availableCompressionFormats,
-  canExtract,
-  compressionExt,
-  compressionHint,
-  detectArchiveFormat,
-  listArchiveContents,
-  type ArchiveEntryInfo,
-} from "../fs/archive";
+import { availableCompressionFormats, canExtract, compressionExt, compressionHint } from "../fs/archive";
 import { appsForFile, launchApp } from "../fs/apps";
 import { runSudo, sudoCatArgv } from "../fs/elevate";
+import { searchTree } from "../fs/search";
 import type { makePick } from "../ui/ui-pick";
 import { makePreview } from "../ui/ui-preview";
+import type { QuicklookSession } from "../ui/ui-quicklook";
 import { makeInfoSidebar } from "../ui/ui-info";
 import { finishDragState, gridDrag, makeEntryMouseHandlers, TileVisual, type BandCtx } from "../input/grid-input";
 import { makeGridRenderer } from "../ui/ui-grid";
+import type { GridRendererCtx } from "../ui/ui-grid-types";
+import { makeExecLaunch } from "./exec-launch";
+import { makeArchiveMembers } from "./archive-cache";
 import { makeColumnsRenderer } from "../ui/ui-columns";
 import { type EaseKey, fileAnimStyleFrom, makeFileAnim, makeTileHoverAnim, type SlideDir } from "../ui/ui-grid-anim";
 import { makeProps } from "../ui/ui-props";
@@ -53,6 +49,8 @@ export const wireGrid = (deps: {
   gridFoundation: GridFoundationWiring;
   fileops: FileopsWiring;
   plugins: PluginsWiring;
+  // the one quicklook session (built in index.ts, shared with wireKeymap's float)
+  quicklookSession: QuicklookSession;
   // pick overlay wires LAST (wiring/keymap) — lazy getter, action-time only
   getPick(): ReturnType<typeof makePick>;
   // the key router (wiring/keymap) — a tile press hands the keyboard back
@@ -68,8 +66,19 @@ export const wireGrid = (deps: {
   // which is built AFTER the grid, so the grid reads it at press time.
   getFallbackDrag: () => { pickupMs(): number } | null;
 }) => {
-  const { core, nav, chrome, gridFoundation, fileops, plugins, getPick, getKeyRouter, getRetheme, getFallbackDrag } =
-    deps;
+  const {
+    core,
+    nav,
+    chrome,
+    gridFoundation,
+    fileops,
+    plugins,
+    quicklookSession,
+    getPick,
+    getKeyRouter,
+    getRetheme,
+    getFallbackDrag,
+  } = deps;
   const { selection, selections, rename } = gridFoundation;
   const { byId, stripSelectable } = core.lookup;
   const { themeGet, home, state } = core;
@@ -97,9 +106,11 @@ export const wireGrid = (deps: {
     // skip preview rebuilds while the pane is collapsed (auto-hide) — the
     // effective width is 0 then, and the work is invisible native churn
     visible: () => core.geometry.previewEff > 0 && core.config.ui.previewEnabled && !core.config.ui.infoSidebar,
+    sched: globalThis,
     termH: () => chrome.renderer.terminalHeight,
     focusKey,
     tileRefs: selection.tileRefs,
+    quicklookSession,
     pushThumbJob: core.slots.pushThumbJob,
     drainThumbs: core.slots.drainThumbs,
     drainIconQueue: core.slots.drainIconQueue,
@@ -384,23 +395,7 @@ export const wireGrid = (deps: {
   // re-asks, and a tar listing decompresses the whole container. A container
   // longer than the js fallback's memory ceiling is refused by the engine, so
   // the cache never holds more than one listing. ---
-  let archiveCache: { archive: string; sig: string; entries: ArchiveEntryInfo[] | null } | null = null;
-  const archiveMembers = async (archive: string): Promise<ArchiveEntryInfo[] | null> => {
-    const fmt = detectArchiveFormat(archive);
-    if (!fmt) return null;
-    let sig: string;
-    try {
-      const st = statSync(archive);
-      if (!st.isFile()) return null;
-      sig = String(st.mtimeMs);
-    } catch {
-      return null;
-    }
-    if (archiveCache && archiveCache.archive === archive && archiveCache.sig === sig) return archiveCache.entries;
-    const entries = await listArchiveContents(fmt, archive);
-    archiveCache = { archive, sig, entries };
-    return entries;
-  };
+  const archiveMembers = makeArchiveMembers();
   const archiveBrowse = (id: PaneId) => ({
     // columns view has its own listing path (ui-columns) and would show an
     // unreadable folder for an archive location: there the tile stays a file
@@ -408,85 +403,90 @@ export const wireGrid = (deps: {
       viewModeFor(core.panes.stateOf(id), core.config.ui.viewMode, core.isTtyMode) !== "columns" && canExtract(name),
     list: archiveMembers,
   });
-  const makeRenderer = (id: PaneId) =>
-    makeGridRenderer({
-      termW: () => chrome.renderer.terminalWidth,
-      termH: () => chrome.renderer.terminalHeight,
-      scroller: () => core.scrollerRefs.get(id)?.current ?? null,
-      state: core.panes.stateOf(id),
-      searchQuery: () => nav.searches.get(id)?.getQuery() ?? "",
-      recursiveSearch: () => core.config.ui.recursiveSearch,
-      pathEditMode: () => chrome.toolbars.get(id)?.pathEditMode() ?? false,
-      // column math reads the EFFECTIVE sidebar width (hover drawer rewrites it
-      // as the sidebar collapses); core.geometry.sw is the config width used for
-      // sidebar content, which stays baked at full size and clips
-      sw: () => core.geometry.sidebarEff,
-      tileW: () => core.geometry.tileW,
-      tileH: () => core.geometry.tileH,
-      iconCells: () => core.geometry.iconCells,
-      hoverLiftOpts: () => ({
-        enabled: core.config.ui.fileHoverAnimation,
-        direction: core.config.ui.fileHoverDirection,
-        includeLabel: core.config.ui.fileHoverIncludeLabel,
-      }),
-      listRowH: () => core.config.ui.listRowHeight,
-      uiStyle,
-      colors: themeGet,
-      transparentForce: () => core.config.ui.transparentBg === "force",
-      previewEnabled: () => core.config.ui.previewEnabled,
-      previewWidth: () => core.config.ui.previewWidth,
-      // per-pane view mode: the pane's own stored mode wins, falling back to
-      // the global [ui] viewMode default; the tty console forces list/columns
-      // (no icon tiles — no graphics, no Nerd PUA)
-      viewMode: () => viewModeFor(core.panes.stateOf(id), core.config.ui.viewMode, core.isTtyMode),
-      // inactive-pane dimming is a build-time surface decision: a rebuilt row
-      // must repaint itself in the inactive rest lift (see ui-grid's tail)
-      isActive: () => core.panes.activeId === id,
-      dimInactivePanes: () => core.config.ui.dimInactivePanes,
-      // raster-affecting state the grid rebuild keys off (force-glyph/icons/
-      // tty mode/transparent-bg flips must rebuild even though the listing
-      // is unchanged)
-      rasterSig: () =>
-        rasterSigOf(
-          core.config.ui.icons,
-          core.isTtyMode(),
-          core.config.ui.forceGlyph,
-          core.config.ui.iconStyle,
-          core.config.ui.transparentBg,
-        ),
-      wrapMode: () => core.config.ui.wrapMode,
-      reservedRight: () => core.geometry.previewEff,
-      availW: () => paneAvailW(id),
-      tileIdPrefix: `tfm-tile-${id}-`,
-      cellMetrics: core.slots.cellMetrics,
-      makeIconSlot: core.slots.makeIconSlot,
-      pushThumbJob: core.slots.pushThumbJob,
-      nextIconId: core.slots.nextIconId,
-      drainIconQueue: core.slots.drainIconQueue,
-      drainThumbs: core.slots.drainThumbs,
-      stripSelectable,
-      setTextOnId: core.lookup.setTextOnId,
-      log: (msg) => dlog(msg),
-      fileAnim: (target) => get(fileAnims, id).play(target),
-      fileAnimVisibleOnly: () => core.config.ui.fileAnimationVisibleOnly,
-      fileAnimScrollRevealDelayMs: () => core.config.ui.fileAnimationScrollRevealDelayMs,
-      windowedGrid: () => core.config.ui.windowedGrid,
-      isRenaming: rename.isRenaming,
-      listingsCache: () => core.config.ui.listingsCache,
-      listingsCacheStats: () => core.config.ui.listingsCacheStats,
-      listingsCacheTtlMs: () => core.config.ui.listingsCacheTtl * 1000,
-      loadingDelayMs: () => core.config.ui.loadingDelayMs,
-      isTtyMode: core.isTtyMode,
-      selection: get(selections, id),
-      entryMouseHandlers: get(entryMouseHandlers, id),
-      isCutKey: core.isCutKey,
-      // render path: the gate's cheap wait. Once boot latched "this terminal
-      // never reports pixels" this is an instant no-op — the old unbounded
-      // 2s park here stalled EVERY navigation on the console.
-      waitForResolution: () => core.resolutionGate.wait(),
-      clearRenameEdit: rename.clearRenameEdit,
-      archive: archiveBrowse(id),
-    });
+  const baseRenderCtx = (id: PaneId) => ({
+    termW: () => chrome.renderer.terminalWidth,
+    termH: () => chrome.renderer.terminalHeight,
+    scroller: () => core.scrollerRefs.get(id)?.current ?? null,
+    state: core.panes.stateOf(id),
+    searchQuery: () => nav.searches.get(id)?.getQuery() ?? "",
+    recursiveSearch: () => core.config.ui.recursiveSearch,
+    searchTree,
+    now: () => Date.now(),
+    sched: globalThis,
+    pathEditMode: () => chrome.toolbars.get(id)?.pathEditMode() ?? false,
+    // column math reads the EFFECTIVE sidebar width (hover drawer rewrites it
+    // as the sidebar collapses); core.geometry.sw is the config width used for
+    // sidebar content, which stays baked at full size and clips
+    sw: () => core.geometry.sidebarEff,
+    tileW: () => core.geometry.tileW,
+    tileH: () => core.geometry.tileH,
+    iconCells: () => core.geometry.iconCells,
+    hoverLiftOpts: () => ({
+      enabled: core.config.ui.fileHoverAnimation,
+      direction: core.config.ui.fileHoverDirection,
+      includeLabel: core.config.ui.fileHoverIncludeLabel,
+    }),
+    listRowH: () => core.config.ui.listRowHeight,
+    uiStyle,
+    colors: themeGet,
+    transparentForce: () => core.config.ui.transparentBg === "force",
+    previewEnabled: () => core.config.ui.previewEnabled,
+    previewWidth: () => core.config.ui.previewWidth,
+    // per-pane view mode: the pane's own stored mode wins, falling back to
+    // the global [ui] viewMode default; the tty console forces list/columns
+    // (no icon tiles — no graphics, no Nerd PUA)
+    viewMode: () => viewModeFor(core.panes.stateOf(id), core.config.ui.viewMode, core.isTtyMode),
+    // inactive-pane dimming is a build-time surface decision: a rebuilt row
+    // must repaint itself in the inactive rest lift (see ui-grid's tail)
+    isActive: () => core.panes.activeId === id,
+    dimInactivePanes: () => core.config.ui.dimInactivePanes,
+    // raster-affecting state the grid rebuild keys off (force-glyph/icons/
+    // tty mode/transparent-bg flips must rebuild even though the listing
+    // is unchanged)
+    rasterSig: () =>
+      rasterSigOf(
+        core.config.ui.icons,
+        core.isTtyMode(),
+        core.config.ui.forceGlyph,
+        core.config.ui.iconStyle,
+        core.config.ui.transparentBg,
+      ),
+    wrapMode: () => core.config.ui.wrapMode,
+    reservedRight: () => core.geometry.previewEff,
+    availW: () => paneAvailW(id),
+    tileIdPrefix: `tfm-tile-${id}-`,
+    cellMetrics: core.slots.cellMetrics,
+    makeIconSlot: core.slots.makeIconSlot,
+    pushThumbJob: core.slots.pushThumbJob,
+    nextIconId: core.slots.nextIconId,
+    drainIconQueue: core.slots.drainIconQueue,
+    drainThumbs: core.slots.drainThumbs,
+    stripSelectable,
+    setTextOnId: core.lookup.setTextOnId,
+    log: (msg: string) => dlog(msg),
+    fileAnim: (target: Parameters<GridRendererCtx["fileAnim"]>[0]) => get(fileAnims, id).play(target),
+    fileAnimVisibleOnly: () => core.config.ui.fileAnimationVisibleOnly,
+    fileAnimScrollRevealDelayMs: () => core.config.ui.fileAnimationScrollRevealDelayMs,
+    windowedGrid: () => core.config.ui.windowedGrid,
+    isRenaming: rename.isRenaming,
+    listingsCache: () => core.config.ui.listingsCache,
+    listingsCacheStats: () => core.config.ui.listingsCacheStats,
+    listingsCacheTtlMs: () => core.config.ui.listingsCacheTtl * 1000,
+    loadingDelayMs: () => core.config.ui.loadingDelayMs,
+    isTtyMode: core.isTtyMode,
+    selection: get(selections, id),
+    entryMouseHandlers: get(entryMouseHandlers, id),
+    isCutKey: core.isCutKey,
+    // render path: the gate's cheap wait. Once boot latched "this terminal
+    // never reports pixels" this is an instant no-op — the old unbounded
+    // 2s park here stalled EVERY navigation on the console.
+    waitForResolution: () => core.resolutionGate.wait(),
+    clearRenameEdit: rename.clearRenameEdit,
+    archive: archiveBrowse(id),
+  });
+
+  const makeRenderer = (id: PaneId) => makeGridRenderer(baseRenderCtx(id));
+
   const renderers = makeLeafRegistry(core.panes, (id) => makeRenderer(id));
 
   // Columns (Miller) view has no grid tiles, so the shared selection model is
@@ -517,50 +517,16 @@ export const wireGrid = (deps: {
 
   const makeColRenderer = (id: PaneId) =>
     makeColumnsRenderer({
-      termW: () => chrome.renderer.terminalWidth,
-      termH: () => chrome.renderer.terminalHeight,
-      scroller: () => core.scrollerRefs.get(id)?.current ?? null,
-      state: core.panes.stateOf(id),
-      searchQuery: () => nav.searches.get(id)?.getQuery() ?? "",
-      recursiveSearch: () => core.config.ui.recursiveSearch,
-      pathEditMode: () => chrome.toolbars.get(id)?.pathEditMode() ?? false,
-      sw: () => core.geometry.sidebarEff,
-      tileW: () => core.geometry.tileW,
-      tileH: () => core.geometry.tileH,
-      iconCells: () => core.geometry.iconCells,
-      listRowH: () => core.config.ui.listRowHeight,
-      uiStyle,
-      colors: themeGet,
-      transparentForce: () => core.config.ui.transparentBg === "force",
-      previewEnabled: () => core.config.ui.previewEnabled,
-      previewWidth: () => core.config.ui.previewWidth,
-      viewMode: () => viewModeFor(core.panes.stateOf(id), core.config.ui.viewMode, core.isTtyMode),
-      wrapMode: () => core.config.ui.wrapMode,
-      reservedRight: () => core.geometry.previewEff,
-      availW: () => paneAvailW(id),
-      tileIdPrefix: `tfm-tile-${id}-`,
-      cellMetrics: core.slots.cellMetrics,
-      makeIconSlot: core.slots.makeIconSlot,
-      pushThumbJob: core.slots.pushThumbJob,
-      nextIconId: core.slots.nextIconId,
-      drainIconQueue: core.slots.drainIconQueue,
-      drainThumbs: core.slots.drainThumbs,
-      stripSelectable,
-      log: (msg) => dlog(msg),
-      waitForResolution: () => core.resolutionGate.wait(),
-      clearRenameEdit: rename.clearRenameEdit,
-      selection: get(selections, id),
-      entryMouseHandlers: get(entryMouseHandlers, id),
-      isCutKey: core.isCutKey,
+      ...baseRenderCtx(id),
       openFileDefault: chrome.openFileDefault,
       navigate: nav.navigate,
-      fileAnim: (target) => get(fileAnims, id).play(target),
-      fileAnimVisibleOnly: () => core.config.ui.fileAnimationVisibleOnly,
+      fileAnim: (target: Parameters<GridRendererCtx["fileAnim"]>[0]) => get(fileAnims, id).play(target),
       // the columns hook only claims keys bound to its own actions (alt
       // history/parent bindings fall through to the remapped-action block)
       keybinds: (action) => core.config.keys[action] ?? [],
       onSelect: (p, isDir) => columnsSelect(id, p, isDir),
     });
+
   const columnsRenderers = makeLeafRegistry(core.panes, (id) => makeColRenderer(id));
 
   const renderPane = (pane: PaneId | 0 | 1): Promise<void> => {
@@ -585,12 +551,8 @@ export const wireGrid = (deps: {
     // a plugin view is not a grid window: sliding it would rebuild core rows
     // over the plugin's node
     if (plugins.pluginViewFor(id)) return;
-    const mode = viewModeFor(core.panes.stateOf(id), core.config.ui.viewMode, core.isTtyMode);
-    if (mode === "columns") {
-      get(columnsRenderers, id).syncWindow();
-    } else {
-      get(renderers, id).syncWindow();
-    }
+    // columns has no windowed slide (it rebuilds its own viewport per render)
+    get(renderers, id).syncWindow();
   };
   // render pane 0 always; pane 1 only while dual pane is on (its scroller is
   // hidden otherwise, so building its tiles would be wasted native allocs)
@@ -649,78 +611,14 @@ export const wireGrid = (deps: {
 
   // --- Menu entry builders (what the menus contain) live in ./menu-entries;
   // the floating menu widget itself lives in ./ui-menu ---
-  // --- Executable launches: a +x file (or ELF/shebang content) runs instead
-  // of landing in the browser/editor via xdg-open. Detached spawn uses the
-  // file's own dir as cwd; terminal runs feed the absolute quoted path into
-  // the embedded pane. needsChmod files gain exec bits (where read exists)
-  // first, with a toast saying so. ---
-  const spawnDetached = (p: string): void => {
-    try {
-      spawnSafe(p, [], { stdio: "ignore", detached: true, cwd: path.dirname(p) }, (err) => {
-        dlog(`run ${p}: ${err.message}`);
-        chrome.notify(`Can't run ${path.basename(p)} · ${err.message}`, "run", "error");
-      }).unref?.();
-    } catch (err) {
-      chrome.notify(`Can't run ${path.basename(p)} · ${errMessage(err)}`, "run", "error");
-      return;
-    }
-    chrome.notify(`Running ${path.basename(p)}`, "run", "info");
-  };
-
-  const ensureExec = async (p: string): Promise<boolean> => {
-    try {
-      await chmod(p, addExecBits(statSync(p).mode));
-      return true;
-    } catch (err) {
-      chrome.notify(`Chmod failed (${errMessage(err)})`, "run", "error");
-      return false;
-    }
-  };
-
-  const runExecutable = (p: string): void => {
-    const info = classifyPath(p);
-    if (!info.executable) {
-      chrome.notify(`Can't run ${path.basename(p)}`, "run", "error");
-      return;
-    }
-    if (!info.needsChmod) {
-      spawnDetached(p);
-      return;
-    }
-    void (async () => {
-      if (await ensureExec(p)) spawnDetached(p);
-    })();
-  };
-
-  const runExecutableInTerminal = (p: string): void => {
-    const info = classifyPath(p);
-    if (!info.executable) {
-      chrome.notify(`Can't run ${path.basename(p)}`, "run", "error");
-      return;
-    }
-    if (!info.needsChmod) {
-      fileops.terminal.execInTerminal(p);
-      return;
-    }
-    void (async () => {
-      if (await ensureExec(p)) fileops.terminal.execInTerminal(p);
-    })();
-  };
-
-  // the Run prompt behind openFileDefault's executable fork (same pick
-  // overlay as Open With…/Compress to… — no new float kind)
-  const askExecutable = (p: string, info: ExecutableInfo, openAnyway: () => void): void => {
-    const [runLabel, termLabel, openLabel] = executableChoiceLabels(info);
-    getPick().open({
-      title: `Run "${path.basename(p)}"?`,
-      placeholder: "Choose how to open…",
-      items: [
-        { label: runLabel, run: () => runExecutable(p) },
-        { label: termLabel, run: () => runExecutableInTerminal(p) },
-        { label: openLabel, run: openAnyway },
-      ],
-    });
-  };
+  // --- Executable launches (policy lives in ./exec-launch) ---
+  const execLaunch = makeExecLaunch({
+    chrome: { notify: (m, t, l) => chrome.notify(m, t, l) },
+    dlog: (m) => dlog(m),
+    fileops: { terminal: fileops.terminal },
+    getPick,
+  });
+  const { runExecutable, runExecutableInTerminal, askExecutable } = execLaunch;
 
   // shared reveal opener (context menu): Finder select on macOS, parent dir on
   // Linux — the same primitive About links use

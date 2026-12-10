@@ -1,36 +1,16 @@
-// --- Dual-pane model: two independent view states and which one is ACTIVE.
-// Generic over the view type (AppState in the app) so this stays a leaf module
-// with no dependency on nav.ts — nav.ts imports it, not the other way round.
+// --- Pane helpers shared by the wiring layer. The pane SET lives in the
+// layout tree (./layout: leaves p0..pN, one AppState each); this module holds
+// the per-pane view state helpers and the active-pane facades, generic over
+// the view type so it stays a leaf module with no dependency on nav.ts —
+// nav.ts imports it, not the other way round.
 // Pure data: no renderer, no fs, no config. ---
 
 import type { ViewMode } from "../config/config-schema";
 import type { PaneId } from "./layout";
 
-export type PaneIndex = 0 | 1;
-
 // Re-exported from the layout tree module so the wiring layer can import
 // `PaneId` from here (its historical home) without a second import path.
 export type { PaneId } from "./layout";
-
-export type PanePair<T> = {
-  states: [T, T];
-  active: PaneIndex;
-};
-
-export const makePanePair = <T>(first: T, second: T): PanePair<T> => ({
-  states: [first, second],
-  active: 0,
-});
-
-export const activeState = <T>(p: PanePair<T>): T => p.states[p.active];
-
-export const otherPane = <T>(p: PanePair<T>): PaneIndex => (p.active === 0 ? 1 : 0);
-
-export const otherState = <T>(p: PanePair<T>): T => p.states[otherPane(p)];
-
-export const setActivePane = <T>(p: PanePair<T>, i: PaneIndex): void => {
-  p.active = i;
-};
 
 // Move a pane's active tab to `dir` with a FRESH one-entry history — used when
 // dual pane turns on: the hidden pane's boot-era history is stale, and opening
@@ -42,10 +22,6 @@ export const pointPaneAt = <T extends { history: string[]; histIdx: number; cwd:
   dst.history = [dir];
   dst.histIdx = 0;
   dst.cwd = dir;
-};
-
-export const togglePane = <T>(p: PanePair<T>): void => {
-  p.active = otherPane(p);
 };
 
 // Per-pane view mode: the pane's own stored mode wins, falling back to the
@@ -109,62 +85,15 @@ export const nextViewSlot = (cycle: readonly ViewSlot[], current: ViewSlot): Vie
   return next ?? cycle[0] ?? "list";
 };
 
-// A stable facade over whichever pane is active: property reads/writes forward
-// to the active state, so consumers that hold one `state`/`selection` reference
-// keep working unchanged while the active pane changes under them. Methods are
-// bound to the real target (selection methods close over their own state, so
-// binding is just belt-and-braces). `overrides` lets a facade return a stable
-// live sub-view (e.g. the live tileRefs Map) for props that are captured once
-// at construction. Only safe for objects with plain data / closure methods.
-export const activeFacade = <T extends object>(get: () => T, overrides?: Partial<Record<keyof T, unknown>>): T =>
-  new Proxy({} as T, {
-    get: (_t, prop) => {
-      // Reflect, not a cast: `prop` is a plain string/symbol and `overrides`
-      // is a Partial record, so direct indexing is not expressible
-      if (overrides && Object.hasOwn(overrides, prop)) return Reflect.get(overrides, prop);
-      const value = Reflect.get(get(), prop);
-      if (typeof value !== "function") return value;
-      // Dispatch at CALL time against the CURRENT active pane. Binding here
-      // would freeze a method reference captured once at construction (bandCtx,
-      // menu entries, OSC-72 handlers) to whichever pane was active then — the
-      // exact stale-capture bug the facades exist to avoid.
-      return (...args: unknown[]) => {
-        const target = get();
-        const fn = Reflect.get(target, prop);
-        return typeof fn === "function" ? (fn as (...a: unknown[]) => unknown).apply(target, args) : undefined;
-      };
-    },
-    set: (_t, prop, value) => {
-      if (overrides && Object.hasOwn(overrides, prop)) {
-        Reflect.set(overrides, prop, value);
-        return true;
-      }
-      Reflect.set(get(), prop, value);
-      return true;
-    },
-    has: (_t, prop) => (overrides ? Object.hasOwn(overrides, prop) : false) || prop in get(),
-    deleteProperty: (_t, prop) => {
-      Reflect.deleteProperty(get(), prop);
-      return true;
-    },
-    ownKeys: () => Reflect.ownKeys(get()),
-    getOwnPropertyDescriptor: (_t, prop) => Reflect.getOwnPropertyDescriptor(get(), prop),
-  });
-
 // Typed Map.get that throws on a miss instead of returning `undefined`. The
 // wiring layer indexes per-leaf maps (selections, toolbars, tabModels, …) and
 // every miss is a programming error, so a throw beats a `!` assertion the linter
 // forbids.
 export const getMap = <K, V>(m: Map<K, V>, key: K): V => {
-  const v = m.get(key);
-  if (!v) throw new Error(`missing map entry ${String(key)}`);
-  return v;
+  if (!m.has(key)) throw new Error(`missing map entry ${String(key)}`);
+  return m.get(key) as V;
 };
 
-// Tracks a per-leaf map against the live layout tree: builds a value for every
-// current leaf, disposes and forgets one when its leaf closes. Every wiring
-// that owns per-leaf widgets builds its maps through this, so splitPane /
-// closePane reach all of them (the DOM rebuild in wiring/panes registers last).
 export const makeLeafRegistry = <T>(
   panes: { leafIds(): PaneId[]; onTreeChange(cb: () => void): void },
   make: (id: PaneId) => T,
@@ -187,67 +116,5 @@ export const makeLeafRegistry = <T>(
   return m;
 };
 
-// A stable Map view over whichever pane is active: any Map operation forwards
-// to the active pane's map, so a reference captured once keeps tracking the
-// active pane. Used for selection.tileRefs, which ui-grid/rename/preview and
-// the menu read through a long-lived ctx object.
-export const activeMapFacade = <K, V>(get: () => Map<K, V>): Map<K, V> =>
-  new Proxy(get(), {
-    get: (_t, prop) => {
-      const m = get();
-      const value = Reflect.get(m, prop, m);
-      return typeof value === "function" ? value.bind(m) : value;
-    },
-    set: (_t, prop, value) => {
-      Reflect.set(get(), prop, value);
-      return true;
-    },
-    has: (_t, prop) => Reflect.has(get(), prop),
-  });
-
-// A read-only live view that unions several maps (both panes' tileRefs), so
-// hit-testing finds a tile id no matter which pane it lives in. `get`/`has`
-// search in order; iteration/size/forEach span every map.
-export const mergedMapFacade = <K, V>(maps: () => Array<Map<K, V>>): Map<K, V> =>
-  new Proxy(new Map<K, V>(), {
-    get: (_t, prop) => {
-      const list = maps();
-      if (prop === "get") {
-        return (k: K): V | undefined => {
-          for (const m of list) {
-            if (m.has(k)) return m.get(k);
-          }
-          return undefined;
-        };
-      }
-      if (prop === "has") return (k: K): boolean => list.some((m) => m.has(k));
-      if (prop === "size") return list.reduce((n, m) => n + m.size, 0);
-      if (prop === "forEach") {
-        return (fn: (v: V, k: K, m: Map<K, V>) => void): void => {
-          for (const m of list)
-            m.forEach((v, k) => {
-              fn(v, k, m);
-            });
-        };
-      }
-      if (prop === "keys" || prop === "values" || prop === "entries") {
-        // prop is narrowed to the three iterator names, all with the same shape
-        return function* (): Generator {
-          for (const m of list) yield* m[prop]();
-        };
-      }
-      if (prop === Symbol.iterator) {
-        return function* (): Generator {
-          for (const m of list) yield* m;
-        };
-      }
-      // writes used to fall through to a throwaway Map and APPEAR to succeed
-      // while mutating nothing — a silent .delete() would corrupt state
-      if (prop === "set" || prop === "delete" || prop === "clear") {
-        return () => {
-          throw new Error("mergedMapFacade is read-only");
-        };
-      }
-      return Reflect.get(_t, prop);
-    },
-  });
+// Active-pane proxy facades moved to ./facades (re-exported for compat).
+export { activeFacade, activeMapFacade, mergedMapFacade } from "./facades";

@@ -10,6 +10,7 @@ import type { Config } from "../config/config-schema";
 import { presetThreePane } from "../app/layout-presets";
 import type { LayoutTree } from "../app/layout";
 import { vimOffChanges, wireKeymap } from "./keymap";
+import { makeQuicklookSession } from "../ui/ui-quicklook";
 
 type Ui = {
   vim: boolean;
@@ -166,7 +167,8 @@ const harness = (over: { tree?: LayoutTree; vim?: boolean; keys?: Config["keys"]
     grid: {
       renderGrid: () => {},
       renderPreview: () => {},
-      columnsRenderer: () => ({ handleKey: () => false, renderColumns: () => {} }),
+      // real ColumnsRenderer.isActive is viewMode() === "columns"; this fake core is "grid"
+      columnsRenderer: () => ({ isActive: () => false, handleKey: () => false, renderColumns: () => {} }),
       props: { openProperties: () => {}, closeProps: () => {} },
       menuEntries: { emptyAreaEntries: () => [] },
     },
@@ -199,11 +201,18 @@ const harness = (over: { tree?: LayoutTree; vim?: boolean; keys?: Config["keys"]
       },
     },
     plugins: { plugins: [], pluginViews: () => [], pluginOperations: () => [], refreshSlots: () => {} },
+    quicklookSession: makeQuicklookSession(),
     getRetheme: () => ({
       applyConfig: (cfg: typeof config) => {
         config.ui = cfg.ui;
         config.keys = cfg.keys;
         calls.push("applyConfig");
+      },
+      // mirrors wireRetheme's commitUi: patch ui, apply, save
+      commitUi: (patch: Record<string, unknown>) => {
+        config.ui = { ...config.ui, ...patch } as typeof config.ui;
+        calls.push("applyConfig");
+        calls.push("save");
       },
       scheduleSaveConfig: () => calls.push("save"),
     }),

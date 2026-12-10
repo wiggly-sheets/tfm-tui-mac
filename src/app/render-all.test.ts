@@ -48,6 +48,29 @@ describe("makeRenderAll", () => {
     expect(order).toEqual(["syncTab", "cwdWatcher", "tabbar", "grid", "preview", "save"]);
   });
 
+  test("forwards the places snapshot to steps; no-arg forwards undefined", () => {
+    const seen: unknown[] = [];
+    const sys = { userDirs: [], bookmarks: [], mounts: [], network: [] };
+    const renderAll = makeRenderAll({
+      state: mkState("/a"),
+      syncTabFromState: () => {},
+      scheduleSaveSession: () => {},
+      log: () => {},
+      steps: {
+        one: (s) => {
+          seen.push(s);
+        },
+        two: () => {
+          seen.push("two");
+        },
+      },
+    });
+    renderAll(sys);
+    expect(seen[0]).toBe(sys);
+    renderAll();
+    expect(seen[2]).toBeUndefined();
+  });
+
   test("syncs state.cwd from history[histIdx] before the steps run", () => {
     const state = mkState("/a");
     state.histIdx = 2;

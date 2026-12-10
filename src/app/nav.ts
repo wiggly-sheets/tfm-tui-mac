@@ -5,7 +5,6 @@
 // only mutates history/histIdx and lets the repaint settle it. ---
 
 import path from "node:path";
-import { statSync } from "node:fs";
 import { isVirtualUri } from "../fs/uri";
 import { detectArchiveFormat } from "../fs/archive";
 import { archiveUri } from "./archive-nav";
@@ -15,18 +14,9 @@ import type { Config } from "../config/config";
 import type { ViewMode } from "../config/config-schema";
 import type { Tab } from "./tabs";
 import { debounced } from "../lib/uiutil";
-import { readRestoredSession, saveSession, type PaneTabs } from "../fs/session";
+import { readRestoredSession, saveSession, type SavedPane } from "../fs/session";
+import type { PaneId } from "./layout";
 import { debugLog } from "./log";
-
-// Per-path kind cache. navigate() calls isFile() to decide whether an entry
-// is an archive that opens as a folder; on a network/SMB mount that statSync
-// can stall the UI for hundreds of ms. Caching by path turns the common case
-// (same folder navigated repeatedly, back/forth through history) into a map
-// lookup with zero fs calls. The cache is invalidated by the cwd watcher on
-// every fs event (see wiring/io.ts), so it can only ever be stale for the
-// instant between an external change and the watcher's next tick — and only
-// for archive detection, which re-validates on the next nav anyway.
-const statKindCache = new Map<string, boolean>();
 
 export type AppState = {
   cwd: string;
@@ -81,30 +71,17 @@ type NavHooks = {
   onSyncFollow?: (dir: string) => void;
 };
 
-export const makeNav = (state: AppState, hooks: NavHooks) => {
-  const clearStatCache = () => statKindCache.clear();
-  // a regular FILE (an archive) — a dangling/unreadable one never enters.
-  // Cached by path (see statKindCache above): the common case is a map
-  // lookup with zero fs calls, so a network/SMB mount no longer stalls per
-  // nav. Making this async instead would require `navigate` to become async,
-  // which ripples through the whole wiring surface — every caller (keymap,
-  // grid-input, chrome, toolbar, menu-entries, goto, plugins) declares
-  // `navigate(dir): void`, and several rely on the history push + renderAll
-  // happening in the same synchronous turn (sync-browsing's driven pane
-  // navigates into a folder the driver just recorded). The cache avoids that
-  // tradeoff entirely; the watcher clears it on every fs event.
-  const isFile = (p: string): boolean => {
-    const cached = statKindCache.get(p);
-    if (cached !== undefined) return cached;
-    let isFile: boolean;
-    try {
-      isFile = statSync(p).isFile();
-    } catch {
-      isFile = false;
-    }
-    statKindCache.set(p, isFile);
-    return isFile;
-  };
+export type NavFs = {
+  isDir(p: string): boolean;
+  isFile(p: string): boolean;
+  clearStatCache?(): void;
+};
+
+export const makeNav = (state: AppState, hooks: NavHooks, io: NavFs) => {
+  // fs predicates arrive from the wiring layer (node:fs stays out of app/).
+  // The per-path archive cache lives in that seam closure, not here.
+  const isDir = io.isDir;
+  const isFile = io.isFile;
   const canBack = () => state.histIdx > 0;
   const canFwd = () => state.histIdx < state.history.length - 1;
   // history-button/back-key moves are navigations too — plugins watching
@@ -154,7 +131,7 @@ export const makeNav = (state: AppState, hooks: NavHooks) => {
     let target: string;
     try {
       target = path.resolve(entered);
-      if (!statSync(target).isDirectory()) return;
+      if (!isDir(target)) return;
     } catch {
       return;
     }
@@ -169,19 +146,23 @@ export const makeNav = (state: AppState, hooks: NavHooks) => {
     hooks.onSyncFollow?.(target);
   };
 
-  return { canBack, canFwd, goBack, goFwd, navigate, clearStatCache };
+  return { canBack, canFwd, goBack, goFwd, navigate, clearStatCache: io.clearStatCache ?? (() => {}) };
 };
 
 // --- Session save/restore scheduling: each pane's tab list is written after
-// the navigation settles (renderAll calls this); restore adopts both panes at
-// boot. Off unless [ui] restore-session = true. ---
+// the navigation settles (renderAll calls this); restore adopts every saved
+// leaf at boot. Off unless [ui] restore-session = true. ---
 type SessionSyncCtx = {
-  paneTabs: () => [PaneTabs, PaneTabs];
+  paneTabs: () => SavedPane[];
   syncTabsFromState: () => void;
-  adoptPaneTabs: (pane: 0 | 1, tabs: Tab[], activeTab: number) => void;
+  adoptPaneTabs: (pane: PaneId, tabs: Tab[], activeTab: number) => void;
+  // build a layout leaf for a restored id beyond the boot pair (p0/p1) so its
+  // tabs have somewhere to land; optional — absent means p2+ tabs are adopted
+  // into nothing (the caller owns the tree)
+  ensurePane?: (id: PaneId) => void;
   adoptDefaultTabs: () => void;
-  activePane: () => 0 | 1;
-  setActivePane: (i: 0 | 1) => void;
+  activePane: () => PaneId;
+  setActivePane: (id: PaneId) => void;
   config: Config;
   isVirtualCwd: () => boolean;
 };
@@ -197,11 +178,16 @@ export const makeSessionSync = (ctx: SessionSyncCtx) => {
     if (!ctx.config.ui.restoreSession) return;
     const restored = readRestoredSession();
     if (restored) {
-      ctx.adoptPaneTabs(0, restored.panes[0].tabs, restored.panes[0].activeTab);
-      ctx.adoptPaneTabs(1, restored.panes[1].tabs, restored.panes[1].activeTab);
-      // a session saved with pane 1 active must not leave input targeting a
-      // hidden pane when dual pane is off
-      ctx.setActivePane(ctx.config.ui.dualPane ? restored.activePane : 0);
+      // leaves for saved ids past the boot pair first, so every adoption below
+      // lands in a pane that exists (sequential, default geometry — the tree
+      // itself is in-memory only and its sizes are not persisted)
+      for (const p of restored.panes) {
+        if (p.id !== "p0" && p.id !== "p1") ctx.ensurePane?.(p.id);
+      }
+      for (const p of restored.panes) ctx.adoptPaneTabs(p.id, p.tabs, p.activeTab);
+      // a session saved with another pane active must not leave input targeting
+      // a hidden pane when dual pane is off
+      ctx.setActivePane(ctx.config.ui.dualPane ? restored.activePane : "p0");
     } else {
       ctx.adoptDefaultTabs();
     }

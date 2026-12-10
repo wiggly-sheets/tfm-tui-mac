@@ -44,7 +44,7 @@ if (cli.config) process.env.TFM_CONFIG = path.resolve(cli.config);
 // headless subcommand (`tfm plugins …`, `tfm deps …`) — answers before the TUI
 // graph loads
 if (cli.command?.name === "plugins") {
-  const { runPluginsCli } = await import("./app/plugins-cli");
+  const { runPluginsCli } = await import("./cli/plugins-cli");
   process.exit(await runPluginsCli(cli.command.args));
 }
 if (cli.command?.name === "deps") {
@@ -55,7 +55,7 @@ if (cli.command?.name === "deps") {
 // headless self-update (`tfm --update`) — answers before PATH handling and
 // before any wiring
 if (cli.update) {
-  const { runUpdateCli } = await import("./app/update-cli");
+  const { runUpdateCli } = await import("./cli/update-cli");
   process.exit(await runUpdateCli());
 }
 
@@ -115,19 +115,37 @@ if (target) {
 // truth about startup (imports were ~200ms of it, silently uncounted before)
 const bootStart = performance.now();
 
-const { appendLog, isDebug } = await import("./app/log");
-const { wireCore } = await import("./wiring/core");
-const { wireNav } = await import("./wiring/nav");
-const { wireChrome } = await import("./wiring/chrome");
-const { wireGridFoundation } = await import("./wiring/grid-foundation");
-const { wireFileops } = await import("./wiring/fileops");
-const { wireGrid } = await import("./wiring/grid");
-const { wirePanes } = await import("./wiring/panes");
-const { wirePlugins } = await import("./wiring/plugins");
-const { wireSettings, wireRetheme } = await import("./wiring/settings");
-const { wireWatcher, wireBoot, wireDnd, wireResize, wireHoverDrawer } = await import("./wiring/io");
-const { wireMouseResize } = await import("./wiring/mouse-resize");
-const { wireKeymap } = await import("./wiring/keymap");
+const [
+  { appendLog, isDebug },
+  { wireCore },
+  { wireNav },
+  { wireChrome },
+  { wireGridFoundation },
+  { wireFileops },
+  { wireGrid },
+  { wirePanes },
+  { wirePlugins },
+  { wireSettings, wireRetheme },
+  { wireWatcher, wireBoot, wireDnd, wireResize, wireHoverDrawer },
+  { wireMouseResize },
+  { wireKeymap },
+  { makeQuicklookSession },
+] = await Promise.all([
+  import("./app/log"),
+  import("./wiring/core"),
+  import("./wiring/nav"),
+  import("./wiring/chrome"),
+  import("./wiring/grid-foundation"),
+  import("./wiring/fileops"),
+  import("./wiring/grid"),
+  import("./wiring/panes"),
+  import("./wiring/plugins"),
+  import("./wiring/settings"),
+  import("./wiring/io"),
+  import("./wiring/mouse-resize"),
+  import("./wiring/keymap"),
+  import("./ui/ui-quicklook"),
+]);
 
 if (isDebug) appendLog(`tfm starting pid=${process.pid} argv=[${process.argv.slice(1).join(" ")}]`);
 
@@ -257,6 +275,7 @@ const plugins = await wirePlugins({
 // grid wires BEFORE dnd (the dnd wiring owns the terminal-capability
 // decision), so the fallback-drag seam is a lazy getter over `dnd` — the
 // same TDZ pattern as getPick/getRetheme below.
+const quicklookSession = makeQuicklookSession();
 const grid = wireGrid({
   core,
   nav,
@@ -264,6 +283,7 @@ const grid = wireGrid({
   gridFoundation,
   fileops,
   plugins,
+  quicklookSession,
   // getPick closes over `keymap` (wires last) — only called from the
   // "Compress to…" action at interaction time, so the TDZ is long settled
   getPick: () => keymap.pick,
@@ -406,6 +426,7 @@ const keymap = wireKeymap({
   fileops,
   settings,
   plugins,
+  quicklookSession,
   getRetheme: () => retheme,
 });
 

@@ -449,5 +449,14 @@ export const panePrefix = (id: PaneId): string => `tfm-${id}-`;
 
 export const tilePrefix = (id: PaneId): string => `tfm-tile-${id}-`;
 
-// legacy 0|1 index for p0/p1 (the only ids that have one)
-export const indexFromId = (id: PaneId): 0 | 1 => (id === "p1" ? 1 : 0);
+// Numeric index of a pane id ("p0" -> 0, "p12" -> 12); -1 for an id that is
+// not the "p<digits>" shape nextPaneId mints.
+export const paneIndexOf = (id: PaneId): number => {
+  const m = /^p(\d+)$/.exec(id);
+  return m ? Number(m[1]) : -1;
+};
+
+// Inverse of paneIndexOf: index -> PaneId. Total, so a caller holding an index
+// (the legacy 0|1 tab-strip callbacks in ui-chrome) names a leaf without
+// branching on 0 vs 1.
+export const paneIdOf = (index: number): PaneId => `p${index}`;

@@ -7,19 +7,21 @@
 import { makeRenderAll } from "../app/render-all";
 import { makeQuit, resolveExitCwd } from "../app/quit";
 import { makeRestart, restartArgs } from "../app/restart";
-import { writeFileSync } from "node:fs";
+import { statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { sharedOpQueue } from "../lib/op-queue";
 import { makeStatus } from "../ui/ui-status";
 import { makeNav, makeSessionSync } from "../app/nav";
 import { makeSyncBrowsing } from "../app/sync-browsing";
 import { makeLeafRegistry } from "../app/panes";
-import type { PaneId } from "../app/layout";
-import { saveSessionSync, type PaneTabs } from "../fs/session";
+import { paneIdOf, type PaneId } from "../app/layout";
+import { saveSessionSync, type SavedPane } from "../fs/session";
 import { makeTabs, nextTab as cycleNextTab, prevTab as cyclePrevTab } from "../app/tabs";
 import { makeSearch } from "../input/search";
 import { appendLog } from "../app/log";
 import { xtShiftEscapeFrame } from "../ui/ui-term";
 import { sharedPluginEvents } from "../lib/plugin-events";
+import type { SystemPlaces } from "../fs/places";
 import type { CoreWiring } from "./core";
 import type { ChromeWiring, GridFoundationWiring, GridWiring } from "./types";
 
@@ -68,11 +70,12 @@ export const wireNav = (deps: {
     steps: {
       cwdWatcher: () => getWatcher().syncCwdWatcher(),
       tabbar: () => {
-        // tab-chip vocabulary stays p0/p1 (see ui-chrome); new leaves get a
-        // hidden, empty strip so the pane column shape stays uniform
-        for (const pane of [0, 1] as const) {
-          if (core.panes.leafIds().includes(pane === 1 ? "p1" : "p0")) getChrome().chrome.renderTabbar(pane);
-        }
+        // the chip vocabulary stays p0/p1 (ui-chrome names its nodes tfm-p<n>-);
+        // new leaves get a hidden, empty strip so the pane column shape stays
+        // uniform. paneIndexOf is the only 0|1 conversion left here.
+        const ids = core.panes.leafIds();
+        const strip: Array<0 | 1> = [0, 1];
+        for (const i of strip) if (ids.includes(paneIdOf(i))) getChrome().chrome.renderTabbar(i);
       },
       nav: () => {
         for (const t of getChrome().toolbars.values()) t.refreshNav();
@@ -80,17 +83,22 @@ export const wireNav = (deps: {
       crumbs: () => {
         for (const t of getChrome().toolbars.values()) t.renderCrumbs();
       },
-      sidebar: () => getChrome().chrome.renderSidebar(),
+      sidebar: (sys?: SystemPlaces) => getChrome().chrome.renderSidebar(sys),
       iconQueue: () => {
         void core.slots.drainIconQueue();
       },
+      // grid owns its preview follow-up: renderGrid is async, and the preview
+      // must paint against the freshly built grid, not the previous one. Other
+      // steps stay fire-and-forget (safeRenderStep does not await).
       grid: () => {
-        void getGrid().renderGrid();
+        void getGrid()
+          .renderGrid()
+          .then(() => {
+            void getGrid().renderPreview();
+          })
+          .catch((err) => appendLog(`render grid (async): ${err instanceof Error ? (err.stack ?? err) : err}`));
       },
       paneFocus: () => core.refreshPaneFocus(),
-      preview: () => {
-        void getGrid().renderPreview();
-      },
       pluginSlots: () => getPlugins?.().refreshSlots?.(),
       stripSelectable: () => core.lookup.stripSelectable(),
       // bottom-bar icon-size slider: re-evaluate visibility (active pane view
@@ -132,7 +140,7 @@ export const wireNav = (deps: {
       // starred:// tabs, so quitting from a virtual place must still persist
       // the session (the old guard silently dropped BOTH panes' real-dir tabs)
       syncTabsFromState();
-      saveSessionSync(paneTabs(), core.panes.activeId === "p1" ? 1 : 0);
+      saveSessionSync(paneTabs(), core.panes.activeId);
     },
     // [ui] exit-cwd: a menu-style child can't chdir its parent shell, so the
     // directory travels through $TFM_CWD_FILE for the wrapper to read. Never
@@ -165,6 +173,7 @@ export const wireNav = (deps: {
   // survives a failed spawn; the PTY pane and plugin instances don't — the
   // failure toast says so). ---
   const restartApp = makeRestart({
+    spawn: (cmd, args, opts) => spawnSync(cmd, args, opts),
     ...quitSteps,
     execPath: process.execPath,
     // NOT slice(1): the compiled binary's argv carries the /$bunfs/ virtual
@@ -217,7 +226,33 @@ export const wireNav = (deps: {
     onSyncFollow: (dir: string) => syncBrowsing?.follow(id, dir),
   });
   let syncBrowsing: ReturnType<typeof makeSyncBrowsing> | null = null;
-  const navInstances = makeLeafRegistry(core.panes, (id) => makeNav(core.panes.stateOf(id), navHooks(id)));
+  // Per-path kind cache lives in this wiring seam (node:fs stays out of app/).
+  // makeNav receives the predicates; the watcher clears this cache on fs events.
+  const statKindCache = new Map<string, boolean>();
+  const isDir = (p: string): boolean => {
+    try {
+      return statSync(p).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+  const isFile = (p: string): boolean => {
+    const cached = statKindCache.get(p);
+    if (cached !== undefined) return cached;
+    let result = false;
+    try {
+      result = statSync(p).isFile();
+    } catch {
+      result = false;
+    }
+    statKindCache.set(p, result);
+    return result;
+  };
+  const clearStatCacheImpl = () => statKindCache.clear();
+  const navInstances = makeLeafRegistry(core.panes, (id) =>
+    makeNav(core.panes.stateOf(id), navHooks(id), { isDir, isFile, clearStatCache: clearStatCacheImpl }),
+  );
+
   syncBrowsing = makeSyncBrowsing({
     enabled: () => core.config.ui.syncBrowsing,
     leafIds: () => core.panes.leafIds(),
@@ -258,15 +293,10 @@ export const wireNav = (deps: {
   const syncTabsFromState = (): void => {
     for (const m of tabModels.values()) m.syncTabFromState();
   };
-  // p0/p1 may not both be leaves after a close — a missing pane persists an
-  // empty tab set instead of throwing (quit/session save must never break).
-  const paneTabs = (): [PaneTabs, PaneTabs] => {
-    const one = (id: PaneId): PaneTabs => {
-      const m = tabModels.get(id);
-      return m ? { tabs: m.list, activeTab: m.active } : { tabs: [], activeTab: 0 };
-    };
-    return [one("p0"), one("p1")];
-  };
+  // Every LIVE leaf's tab list, each naming its own id: the document mirrors
+  // the tree instead of a fixed p0/p1 pair, so a closed pane's tabs are not
+  // saved as an empty slot and a split's p2+ tabs are not lost.
+  const paneTabs = (): SavedPane[] => [...tabModels].map(([id, m]) => ({ id, tabs: m.list, activeTab: m.active }));
   const switchTab = (i: number): void => activeTabModel().switchTab(i);
   const newTab = (dir?: string): void => activeTabModel().newTab(dir);
   const closeTab = (i?: number): void => activeTabModel().closeTab(i);
@@ -275,18 +305,28 @@ export const wireNav = (deps: {
 
   // --- Session save/restore scheduling — logic lives in ./nav (tested) ---
   const { scheduleSaveSession, restoreSession } = makeSessionSync({
-    paneTabs,
     syncTabsFromState,
     adoptPaneTabs: (pane, tabs, activeTab) => {
-      const m = tabModels.get(pane === 1 ? "p1" : "p0");
+      const m = tabModels.get(pane);
       if (m) m.adoptTabs(tabs, activeTab);
+    },
+    ensurePane: (id) => {
+      if (!core.panes.leafIds().includes(id)) {
+        const ids = [...core.panes.leafIds(), id];
+        core.panes.setTree({
+          kind: "split",
+          orientation: "h",
+          children: ids.map((i) => ({ kind: "leaf" as const, id: i })),
+        });
+      }
     },
     adoptDefaultTabs: () => {
       tabModels.get("p0")?.adoptTab();
       tabModels.get("p1")?.adoptTab();
     },
-    activePane: () => (core.panes.activeId === "p1" ? 1 : 0),
-    setActivePane: core.setActivePane,
+    paneTabs,
+    activePane: () => core.panes.activeId,
+    setActivePane: (id) => core.setActiveId(id),
     config: core.config,
     isVirtualCwd: core.isVirtualCwd,
   });

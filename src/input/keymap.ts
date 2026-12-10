@@ -11,16 +11,17 @@
 // (gated on the [ui] type-to-search knob — the yazi preset flips it off).
 // The order IS load-bearing — do not reorder; handleKey below is the canonical
 // sequence, this header mirrors it.
-// Every remappable action ALSO lives in the commands() table (same closures)
-// so the pick overlay runs exactly what the keypress would. ---
+// Every remappable action ALSO lives in the ACTION_TABLE below (same closures)
+// so the pick overlay runs exactly what the keypress would. Each row names the
+// stage that dispatches it (root/preGrid/extend/grid/parentDir/globals/tabs/
+// fileOps) plus its autorepeat and selection policy, so routeKey is the stage
+// order and nothing else. ---
 import path from "node:path";
 import { RECENT_URI, STARRED_URI } from "../fs/uri";
 import { archiveParent } from "../app/archive-nav";
-import { loadSystemPlaces } from "../fs/places";
-import { isAppBundle, isDarwin } from "../fs/darwin";
 import type { KeyAction } from "../config/config-schema";
 import { KEY_SCHEMA } from "../config/config-schema";
-import { type KeyEventLike, keyMatch, parseKeySpec } from "../config/keyspec";
+import { type KeyEventLike, type KeySpec, keyMatch, parseKeySpec } from "../config/keyspec";
 import type { Command } from "../lib/command";
 import { advanceCursor, invokeIsolated } from "../lib/uiutil";
 import type { NotifyLevel } from "../lib/notify-level";
@@ -54,36 +55,31 @@ export type KeyRouterCtx = {
   keybinds(action: KeyAction): string[];
   quit(): void;
   restart(): void;
+  notify(msg: string, title?: string, level?: NotifyLevel): void;
+  log(message: string): void;
+  // plugin commands with effective binds (live read: remaps apply instantly).
+  // Absent = no plugins. Dispatched after core actions, before grid nav and
+  // type-to-search — same priority as core togglePreview etc. Core wins ties
+  // (checked first), so a conflicting plugin bind is shadowed until remapped.
+  pluginCommands?: () => Array<{ id: string; binds: string[]; run: () => void }>;
   // --- modal layers (precedence order) ---
   conflict: {
     isOpen(): boolean;
     closeConflict(policy: "skip"): void;
-    // keyboard cursor over Replace/Keep both/Skip (esc stays skip). Optional
-    // so older fakes keep the esc-only behavior.
-    moveFocus?(delta: number): void;
-    submit?(): void;
+    // keyboard cursor over Replace/Keep both/Skip (esc stays skip).
+    moveFocus(delta: number): void;
+    submit(): void;
   };
   yesNo: { isOpen(): boolean; close(): void; moveFocus(delta: number): void; submit(): void };
-  // [ui] type-to-search knob (live read): false = bare keys never filter.
-  // The yazi preset flips it off (it binds bare j/k/h/l…); startSearch
-  // re-arms it on demand via enableTypeToSearch().
-  typeToSearchEnabled(): boolean;
-  enableTypeToSearch(): void;
-  // active pane's sort cycle (single-key sort for the palette + presets;
-  // yazi's `,` chords have no engine, so this is the refugee path)
-  cycleSort(): void;
-  isRenaming(): boolean;
-  propsIsOpen(): boolean;
-  closeProps(): void;
   // pick overlay (command palette): open instance swallows everything below
   // (typing reaches its focused Input natively, like type-to-search)
   pick: { isOpen(): boolean; handleKey(ev: KeyPressEvent): void };
   // single-line prompt overlay (plugin git-URL entry): same Input-native
-  // typing rule. Optional so older fakes read as closed; wiring always sets it.
-  prompt?: { isOpen(): boolean; handleKey(ev: KeyPressEvent): void };
+  // typing rule
+  prompt: { isOpen(): boolean; handleKey(ev: KeyPressEvent): void };
   // go-to-folder popup (Finder-style path jump): its Input owns typing, the
-  // router delegates arrows/tab/enter/esc. Optional so older fakes read closed.
-  goToFolder?: { isOpen(): boolean; handleKey(ev: KeyPressEvent): void };
+  // router delegates arrows/tab/enter/esc
+  goToFolder: { isOpen(): boolean; handleKey(ev: KeyPressEvent): void; open(): void };
   // bulk-rename modal (F2 on a multi-selection): the focused Textarea owns
   // typing; esc cancels, alt+enter submits natively
   bulkRename: { isOpen(): boolean; handleKey(ev: KeyPressEvent): void };
@@ -99,142 +95,170 @@ export type KeyRouterCtx = {
     // keybind capture (settings panel): consume the event while recording
     captureKey(e: KeyEventLike): boolean;
   };
-  termOwnsKeyboard(): boolean;
-  pathEditMode(): boolean;
-  pathInputVisible(): boolean;
-  // --- search ---
-  searchVisible(): boolean;
-  searchQuery(): string;
-  clearSearch(): void;
-  exitPathEdit(): void;
-  beginTypeToSearch(ch: string): void;
-  // --- rendering + selection ---
-  renderGrid(): void | Promise<void>;
-  renderPreview(): void | Promise<void>;
-  renderAll(): void;
+  // inline rename in progress: the focused Input owns typing, the router
+  // only swallows everything else
+  rename: { isActive(): boolean };
+  // floating properties dialog + its opener (showProps on the selection,
+  // or on the cwd when nothing is selected)
+  props: { isOpen(): boolean; close(): void; open(paths: string[]): void };
+  // embedded shell: owns the keyboard while focused; open() spawns it here
+  terminal: { ownsKeyboard(): boolean; open(): void };
   selection: Selection;
   // columns (Miller/Finder) view: active when the active pane's view mode is
   // "columns". Its left/right/up/down/enter/backspace semantics replace the
-  // grid's 2D nav for that pane. Optional so older fakes stay grid-only.
-  columns?: {
+  // grid's 2D nav for that pane.
+  columns: {
     isActive(): boolean;
     handleKey(ev: KeyPressEvent): boolean;
     renderColumns(): void | Promise<void>;
   };
   // toolbar editor (stage B3): while active it owns esc/arrows/delete exactly
-  // like the columns hook owns its arrows. Optional so older fakes stay
-  // grid-only (absent = edit mode never active).
-  toolbarEdit?: {
+  // like the columns hook owns its arrows; toggle() is the editToolbar action
+  toolbarEdit: {
     isActive(): boolean;
     handleKey(ev: KeyPressEvent): boolean;
+    toggle(): void;
   };
-  // --- sidebar kb-focus state (read by makeChrome for the highlight) ---
-  placesHost: Array<{
-    selected: boolean;
-    place: {
-      scheme?: string;
-      path?: string | null;
-      mountDevice?: string;
-      action?: "connect";
-      networkUri?: string;
-    };
-  }>;
-  normalizePlaces(): void;
-  mountDevice(dev: string): void;
-  // sidebar visibility (live). A hidden sidebar must not take keyboard focus;
-  // absent = visible (older fakes / single-pane callers).
-  sidebarVisible?(): boolean;
-  // --- navigation / open ---
-  navigate(dir: string): void;
-  goBack(): void;
-  goFwd(): void;
-  openFileDefault(p: string): void;
-  // home dir — backspace target inside virtual views (URIs have no fs parent)
-  home: string;
-  // --- file menu ---
-  getFileMenuState(): {
-    idx: number;
-    subIdx: number | null;
-    entries: Array<{ sep?: boolean; submenu?: unknown[]; action(): void }>;
-  } | null;
-  closeFileMenu(): void;
-  renderFileMenu(): void;
-  openFileSubmenu(): void;
-  closeFileSubmenu(): void;
-  moveFileSubmenu(delta: number): void;
-  activateFileSubmenu(): void;
-  // --- tabs ---
-  nextTab(): void;
-  prevTab(): void;
-  newTab(): void;
-  closeTab(): void;
-  // --- file ops ---
-  inTrashView(): boolean;
-  confirmDeleteForever(paths: string[]): void;
-  trashPaths(paths: string[]): Promise<void>;
-  restoreFromTrash(paths: string[]): Promise<void>;
-  startInlineRename(p: string): void;
-  startInlineCreate(kind: "file" | "folder"): void;
-  startBulkRename(paths: string[]): void;
-  openProperties(paths: string[]): void;
-  enterPathEdit(): void;
-  openTerminal(): void;
-  // go-to-folder opener (actions table); optional so older fakes keep working
-  openGoToFolder?(): void;
-  // toolbar editor toggle (the editToolbar key action + the palette path)
-  toggleToolbarEditor?(): void;
-  connectServer(raw?: string): void;
-  togglePreview(): void;
-  toggleInfoSidebar(): void;
-  // quicklook float (non-modal preview overlay): optional so older fakes read
-  // as closed. `scroll`/`page` move the float's body, `close` dismisses it.
-  toggleQuicklook?(): void;
-  quicklook?: {
+  // quicklook float (non-modal preview overlay): `scroll`/`page` move the
+  // float's body, `close` dismisses it, `toggle` is the toggleQuicklook action
+  quicklook: {
     isOpen(): boolean;
     close(): void;
     scroll(lines: number): void;
     page(dir: -1 | 1): void;
+    toggle(): void;
   };
-  toggleSidebar(): void;
-  nextTheme(): void;
-  // optional so the keymap test's stub ctx (which only exercises the grid
-  // nav + menu paths) keeps working without wiring the full app
-  nextKeymap?(): void;
-  reverseSort(): void;
-  toggleViewMode(): void;
-  zoomTiles(dir: number): void;
-  toggleDualPane(): void;
-  toggleSyncBrowsing(): void;
-  splitPaneHorizontal(): void;
-  splitPaneVertical(): void;
-  closePane(): void;
-  presetSingle(): void;
-  presetTwoCol(): void;
-  presetTwoRow(): void;
-  presetThreePane(): void;
-  refreshFolder(): void;
-  switchPane(): void;
-  focusPaneLeft(): void;
-  focusPaneRight(): void;
-  focusPaneUp(): void;
-  focusPaneDown(): void;
-  copyToOtherPane(): void;
-  moveToOtherPane(): void;
-  setClipboard(mode: "copy" | "cut", items: Array<{ path: string; isDir: boolean }>): void;
-  duplicate(paths: string[]): void;
-  isVirtualCwd(): boolean;
-  pasteSmart(dir: string): void;
-  notify(msg: string, title?: string, level?: NotifyLevel): void;
-  undoLast(): void;
-  redoLast(): void;
-  // plugin commands with effective binds (live read: remaps apply instantly).
-  // Absent = no plugins. Dispatched after core actions, before grid nav and
-  // type-to-search — same priority as core togglePreview etc. Core wins ties
-  // (checked first), so a conflicting plugin bind is shadowed until remapped.
-  pluginCommands?: () => Array<{ id: string; binds: string[]; run: () => void }>;
-  // optional so the keymap test's stub ctx (which only exercises the grid
-  // nav + menu paths) keeps working without wiring the full app
-  log?: (message: string) => void;
+  // --- navigation / open ---
+  nav: {
+    navigate(dir: string): void;
+    goBack(): void;
+    goFwd(): void;
+    openFileDefault(p: string): void;
+    // open one grid entry the way the OS would: a directory navigates (macOS
+    // .app bundles launch instead — the fs leaf owns that rule), a file opens
+    // in its default app
+    openPath(path: string, isDir: boolean): void;
+    // home dir — backspace target inside virtual views (URIs have no fs parent)
+    home: string;
+    isVirtualCwd(): boolean;
+    // reload the active folder from disk then repaint
+    refreshFolder(): void;
+  };
+  // --- search (type-to-search filter box + its [ui] knob) ---
+  // `enabled` is the live knob read: false = bare keys never filter. The yazi
+  // preset flips it off (it binds bare j/k/h/l…); `enable` re-arms it on
+  // demand for THIS run (never written to config).
+  search: {
+    visible(): boolean;
+    query(): string;
+    clear(): void;
+    begin(ch: string): void;
+    enabled(): boolean;
+    enable(): void;
+  };
+  // --- path edit: the toolbar path Input (enterPathEdit / exitPathEdit) ---
+  pathEdit: {
+    mode(): boolean;
+    inputVisible(): boolean;
+    enter(): void;
+    exit(): void;
+  };
+  // --- sidebar: places cursor, visibility, drawer toggle, places reload ---
+  sidebar: {
+    placesHost: Array<{
+      selected: boolean;
+      place: {
+        scheme?: string;
+        path?: string | null;
+        mountDevice?: string;
+        action?: "connect";
+        networkUri?: string;
+      };
+    }>;
+    normalizePlaces(): void;
+    mountDevice(dev: string): void;
+    // sidebar visibility (live). A hidden sidebar must not take keyboard focus.
+    visible(): boolean;
+    toggle(): void;
+    // reload the sidebar places from the platform (system mounts) then repaint
+    reloadPlaces(): void;
+  };
+  // --- rendering ---
+  render: {
+    grid(): void | Promise<void>;
+    preview(): void | Promise<void>;
+    all(): void;
+  };
+  // --- file menu ---
+  fileMenu: {
+    state(): {
+      idx: number;
+      subIdx: number | null;
+      entries: Array<{ sep?: boolean; submenu?: unknown[]; action(): void }>;
+    } | null;
+    close(): void;
+    render(): void;
+    openSubmenu(): void;
+    closeSubmenu(): void;
+    moveSubmenu(delta: number): void;
+    activateSubmenu(): void;
+  };
+  // --- tabs ---
+  tabs: {
+    next(): void;
+    prev(): void;
+    newTab(): void;
+    close(): void;
+  };
+  // --- file ops ---
+  fileops: {
+    inTrashView(): boolean;
+    confirmDeleteForever(paths: string[]): void;
+    trashPaths(paths: string[]): Promise<void>;
+    restoreFromTrash(paths: string[]): Promise<void>;
+    startInlineRename(p: string): void;
+    startInlineCreate(kind: "file" | "folder"): void;
+    startBulkRename(paths: string[]): void;
+    setClipboard(mode: "copy" | "cut", items: Array<{ path: string; isDir: boolean }>): void;
+    duplicate(paths: string[]): void;
+    pasteSmart(dir: string): void;
+    undoLast(): void;
+    redoLast(): void;
+    connectServer(raw?: string): void;
+    copyToOtherPane(): void;
+    moveToOtherPane(): void;
+  };
+  // --- view/settings toggles (config flips through the single
+  // applyConfig -> save path; sort/view state is per-pane) ---
+  settings: {
+    togglePreview(): void;
+    toggleInfoSidebar(): void;
+    nextTheme(): void;
+    nextKeymap(): void;
+    // active pane's sort cycle (single-key sort for the palette + presets;
+    // yazi's `,` chords have no engine, so this is the refugee path)
+    cycleSort(): void;
+    reverseSort(): void;
+    toggleViewMode(): void;
+    zoomTiles(dir: number): void;
+  };
+  // --- panes / layout ---
+  panes: {
+    toggleDualPane(): void;
+    toggleSyncBrowsing(): void;
+    splitPaneHorizontal(): void;
+    splitPaneVertical(): void;
+    closePane(): void;
+    presetSingle(): void;
+    presetTwoCol(): void;
+    presetTwoRow(): void;
+    presetThreePane(): void;
+    switchPane(): void;
+    focusPaneLeft(): void;
+    focusPaneRight(): void;
+    focusPaneUp(): void;
+    focusPaneDown(): void;
+  };
 };
 
 export const makeKeyRouter = (ctx: KeyRouterCtx) => {
@@ -270,10 +294,32 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
     return !!alias && keyMatch(ev, { ...spec, name: alias });
   };
 
+  // parsed binds per action, cached on the config array they came from: a
+  // remap installs a NEW array (settings commits copy), so identity is a sound
+  // key and an unchanged bind list is parsed once, not once per keypress
+  const specCache = new WeakMap<string[], KeySpec[]>();
+  const specsOf = (action: KeyAction): KeySpec[] => {
+    const binds = ctx.keybinds(action);
+    if (!binds?.length) return [];
+    let specs = specCache.get(binds);
+    if (!specs) {
+      specs = [];
+      for (const specText of binds) {
+        const spec = parseKeySpec(specText);
+        if (!spec) continue;
+        specs.push(spec);
+        // OpenTUI reports Enter as "return", kitty/legacy forms vary: accept
+        // both spellings so alt+enter works whatever the parser emits
+        const alias = enterAlias(spec.name);
+        if (alias) specs.push({ ...spec, name: alias });
+      }
+      specCache.set(binds, specs);
+    }
+    return specs;
+  };
+
   const hit = (ev: KeyPressEvent, action: KeyAction): boolean => {
-    const specs = ctx.keybinds(action);
-    if (!specs?.length) return false;
-    for (const specText of specs) if (matchSpec(ev, specText)) return true;
+    for (const spec of specsOf(action)) if (keyMatch(ev, spec)) return true;
     return false;
   };
 
@@ -291,16 +337,16 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
 
   const setSidebarFocus = (idx: number): boolean => {
     // an out-of-range index is REJECTED: the focus stays where it was.
-    if (idx < 0 || idx >= ctx.placesHost.length) return false;
+    if (idx < 0 || idx >= ctx.sidebar.placesHost.length) return false;
     sidebarFocus = { kind: "places", index: idx };
-    ctx.normalizePlaces();
+    ctx.sidebar.normalizePlaces();
     return true;
   };
 
   const leaveSidebarToGrid = () => {
     // the row index goes WITH the focus — there is no "focused on nothing"
     sidebarFocus = { kind: "grid" };
-    ctx.normalizePlaces();
+    ctx.sidebar.normalizePlaces();
   };
 
   const extendFromAnchor = (next: number): void => {
@@ -312,7 +358,7 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
     selection.selectTileAt(next, true);
     selection.selectRange(anchor, next);
     selection.updateSelectionStatusReal();
-    void ctx.renderPreview();
+    void ctx.render.preview();
   };
 
   // --- Precedence stages below: each returns true when it consumes the event.
@@ -329,12 +375,12 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
   const handleOverlayModalKeys = (ev: KeyPressEvent): boolean => {
     // text prompt above everything (incl. pick): its Input owns typing, the
     // router just delegates keys and swallows the rest
-    if (ctx.prompt?.isOpen()) {
+    if (ctx.prompt.isOpen()) {
       ctx.prompt.handleKey(ev);
       return true;
     }
     // go-to-folder popup: same Input-native typing rule as prompt
-    if (ctx.goToFolder?.isOpen()) {
+    if (ctx.goToFolder.isOpen()) {
       ctx.goToFolder.handleKey(ev);
       return true;
     }
@@ -349,10 +395,9 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
     // else swallowed.
     if (ctx.conflict.isOpen()) {
       if (ev.name === "escape") ctx.conflict.closeConflict("skip");
-      else if (hitDir(ev, "moveLeft", "extendLeft") || hitDir(ev, "moveUp", "extendUp")) ctx.conflict.moveFocus?.(-1);
-      else if (hitDir(ev, "moveRight", "extendRight") || hitDir(ev, "moveDown", "extendDown"))
-        ctx.conflict.moveFocus?.(1);
-      else if (hit(ev, "openSelected")) ctx.conflict.submit?.();
+      else if (hitDir(ev, "moveLeft", "extendLeft")) ctx.conflict.moveFocus(-1);
+      else if (hitDir(ev, "moveRight", "extendRight")) ctx.conflict.moveFocus(1);
+      else if (hit(ev, "openSelected")) ctx.conflict.submit();
       return true;
     }
     // yes/no confirm: esc = No, arrows move the No/Yes cursor (focus starts
@@ -367,14 +412,14 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
     // inline rename: the focused Input consumes typing; swallow everything
     // else so arrows/shortcuts don't move grid focus mid-edit (esc/enter
     // handled at the source via handleKeyPress / "enter")
-    if (ctx.isRenaming()) return true;
+    if (ctx.rename.isActive()) return true;
     // floating properties dialog: esc/openSelected closes, else swallowed.
     // A cursor popup (the permission menu) can be open ABOVE it — the topmost
     // layer owns esc/arrows/enter (floats policy: closing props takes the
     // popup with it, but closing the popup must not close props).
-    if (ctx.propsIsOpen()) {
-      if (ctx.getFileMenuState() && handleFileMenuKeys(ev)) return true;
-      if (ev.name === "escape" || hit(ev, "openSelected")) ctx.closeProps();
+    if (ctx.props.isOpen()) {
+      if (ctx.fileMenu.state() && handleFileMenuKeys(ev)) return true;
+      if (ev.name === "escape" || hit(ev, "openSelected")) ctx.props.close();
       return true;
     }
     return false;
@@ -393,8 +438,8 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
       else if (hit(ev, "openSelected")) ctx.escMenu.menuActivate();
       return true;
     }
-    if (ctx.pathInputVisible() || ctx.pathEditMode()) {
-      if (ev.name === "escape") ctx.exitPathEdit();
+    if (ctx.pathEdit.inputVisible() || ctx.pathEdit.mode()) {
+      if (ev.name === "escape") ctx.pathEdit.exit();
       return true;
     }
     return false;
@@ -404,18 +449,18 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
   // esc closes. A parent row's action fires on enter; its flyout opens on
   // right; while it is open, left/esc close it and up/down/enter act on it.
   // Returns true when the menu is open (it swallows all other keys while open).
-  const stepFileMenu = (fmenu: NonNullable<ReturnType<KeyRouterCtx["getFileMenuState"]>>, delta: number): void => {
+  const stepFileMenu = (fmenu: NonNullable<ReturnType<KeyRouterCtx["fileMenu"]["state"]>>, delta: number): void => {
     const entries = fmenu.entries;
     const count = entries.length;
     if (count === 0) return;
     fmenu.idx = advanceCursor(fmenu.idx, delta, count, entries);
     fmenu.subIdx = null; // moving to another parent closes the flyout
-    ctx.renderFileMenu();
+    ctx.fileMenu.render();
   };
-  const activateFileMenu = (fmenu: NonNullable<ReturnType<KeyRouterCtx["getFileMenuState"]>>): void => {
+  const activateFileMenu = (fmenu: NonNullable<ReturnType<KeyRouterCtx["fileMenu"]["state"]>>): void => {
     const entries = fmenu.entries;
     if (fmenu.subIdx !== null) {
-      ctx.activateFileSubmenu();
+      ctx.fileMenu.activateSubmenu();
       return;
     }
     if (fmenu.idx < 0) return; // no cursor yet: enter is a no-op
@@ -424,23 +469,23 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
     entries[fmenu.idx]?.action();
   };
   const handleFileMenuKeys = (ev: KeyPressEvent): boolean => {
-    const fmenu = ctx.getFileMenuState();
+    const fmenu = ctx.fileMenu.state();
     if (!fmenu) return false;
     const entries = fmenu.entries;
     const inSub = fmenu.subIdx !== null;
     if (ev.name === "escape") {
-      if (inSub) ctx.closeFileSubmenu();
-      else ctx.closeFileMenu();
+      if (inSub) ctx.fileMenu.closeSubmenu();
+      else ctx.fileMenu.close();
     } else if (hitDir(ev, "moveUp", "extendUp")) {
-      if (inSub) ctx.moveFileSubmenu(-1);
+      if (inSub) ctx.fileMenu.moveSubmenu(-1);
       else stepFileMenu(fmenu, -1);
     } else if (hitDir(ev, "moveDown", "extendDown")) {
-      if (inSub) ctx.moveFileSubmenu(1);
+      if (inSub) ctx.fileMenu.moveSubmenu(1);
       else stepFileMenu(fmenu, 1);
     } else if (hitDir(ev, "moveRight", "extendRight")) {
-      if (!inSub && entries[fmenu.idx]?.submenu) ctx.openFileSubmenu();
+      if (!inSub && entries[fmenu.idx]?.submenu) ctx.fileMenu.openSubmenu();
     } else if (hitDir(ev, "moveLeft", "extendLeft")) {
-      if (inSub) ctx.closeFileSubmenu();
+      if (inSub) ctx.fileMenu.closeSubmenu();
     } else if (hit(ev, "openSelected")) {
       activateFileMenu(fmenu);
     }
@@ -457,7 +502,7 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
     // fall back to opening the first file match. The grid render is DEBOUNCED
     // 150ms after the first char, so a fast 2nd+ char + Enter can read a stale
     // pre-debounce listing — only open a match that still satisfies the query.
-    const q = (ctx.searchQuery?.() ?? "").toLowerCase();
+    const q = ctx.search.query().toLowerCase();
     const matchesQ = (k?: string): boolean => !q || !k || path.basename(k).toLowerCase().includes(q);
     // the cursor may have been walked to a specific match while the filter was
     // open — Enter opens THAT entry, not the first match
@@ -469,26 +514,26 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
     const targetKey = cursorHit ?? firstDir ?? fallback;
     const refs = targetKey !== undefined ? selection.tileRefs.get(targetKey) : undefined;
     if (targetKey && refs) {
-      if (refs.isDir) ctx.navigate(targetKey);
+      if (refs.isDir) ctx.nav.navigate(targetKey);
       else {
-        ctx.openFileDefault(targetKey);
-        ctx.clearSearch();
-        void ctx.renderGrid();
+        ctx.nav.openFileDefault(targetKey);
+        ctx.search.clear();
+        void ctx.render.grid();
       }
     } else {
-      ctx.clearSearch();
-      void ctx.renderGrid();
+      ctx.search.clear();
+      void ctx.render.grid();
     }
   };
   // a printable key feeds the focused search Input natively (multi-char names
   // like "space" are printable too); modifiers other than shift mean a chord
   // (kept for reference by the comment above; navigation handling decides).
   const handleSearchKeys = (ev: KeyPressEvent): boolean => {
-    if (!ctx.searchVisible()) return false;
+    if (!ctx.search.visible()) return false;
     if (ev.name === "escape") {
-      const had = !!ctx.searchQuery();
-      ctx.clearSearch();
-      if (had) void ctx.renderGrid();
+      const had = !!ctx.search.query();
+      ctx.search.clear();
+      if (had) void ctx.render.grid();
       return true;
     }
     if (hit(ev, "openSelected")) {
@@ -516,35 +561,55 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
     return true;
   };
 
+  // quicklook float open: esc closes it and the scroll keys drive its body
+  // instead of the grid (left/right still move the grid). Everything else
+  // falls through on purpose — the overlay is non-modal.
+  const handleQuicklookKeys = (ev: KeyPressEvent): boolean => {
+    if (!ctx.quicklook.isOpen()) return false;
+    if (ev.name === "escape") {
+      ctx.quicklook.close();
+      return true;
+    }
+    if (hit(ev, "moveUp")) {
+      ctx.quicklook.scroll(-1);
+      return true;
+    }
+    if (hit(ev, "moveDown")) {
+      ctx.quicklook.scroll(1);
+      return true;
+    }
+    if (hit(ev, "pageUp")) {
+      ctx.quicklook.page(-1);
+      return true;
+    }
+    if (hit(ev, "pageDown")) {
+      ctx.quicklook.page(1);
+      return true;
+    }
+    return false;
+  };
+
   // Extend binds grow the selection from the anchor instead of moving it
-  // (defaults: shift+arrows). Returns true when the event matched an extend
-  // bind (consumed either way, even on an empty listing).
+  // (defaults: shift+arrows). An empty listing is a no-op; the bind still
+  // consumes the key (the extend stage returns true on the bind match).
   const extendBy = (next: number): void => {
     if (!selection.focusKeys().length) return;
     if (selection.selAnchor() === null) selection.setSelAnchor(selection.focusIdx() >= 0 ? selection.focusIdx() : 0);
     extendFromAnchor(next);
   };
-  const handleShiftExtend = (ev: KeyPressEvent): boolean => {
-    if (hit(ev, "extendUp") && runAction("extendUp")) return true;
-    if (hit(ev, "extendDown") && runAction("extendDown")) return true;
-    if (hit(ev, "extendLeft") && runAction("extendLeft")) return true;
-    if (hit(ev, "extendRight") && runAction("extendRight")) return true;
-    return false;
-  };
-
   const activateSidebarPlace = (): void => {
     if (sidebarFocus.kind !== "places") return;
-    const rec = ctx.placesHost[sidebarFocus.index];
+    const rec = ctx.sidebar.placesHost[sidebarFocus.index];
     if (!rec) return;
-    ctx.closeFileMenu();
+    ctx.fileMenu.close();
     // the keyboard leaves the sidebar with the focus
     sidebarFocus = { kind: "grid" };
     const target =
       rec.place.scheme === "recent" ? RECENT_URI : rec.place.scheme === "starred" ? STARRED_URI : rec.place.path;
-    if (rec.place.action === "connect") ctx.connectServer();
-    else if (target) ctx.navigate(target);
-    else if (rec.place.networkUri) ctx.connectServer(rec.place.networkUri);
-    else if (rec.place.mountDevice) ctx.mountDevice(rec.place.mountDevice);
+    if (rec.place.action === "connect") ctx.fileops.connectServer();
+    else if (target) ctx.nav.navigate(target);
+    else if (rec.place.networkUri) ctx.fileops.connectServer(rec.place.networkUri);
+    else if (rec.place.mountDevice) ctx.sidebar.mountDevice(rec.place.mountDevice);
   };
 
   // Sidebar keyboard focus (entered via moveLeft at the grid edge).
@@ -557,7 +622,7 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
     const idx = sidebarFocus.index;
     // the sidebar may disappear while it owns keyboard focus (ctrl+b toggle,
     // hover-drawer collapse): never keep driving an invisible place cursor
-    if (ctx.sidebarVisible && !ctx.sidebarVisible()) {
+    if (!ctx.sidebar.visible()) {
       leaveSidebarToGrid();
       return false;
     }
@@ -571,28 +636,28 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
     return true;
   };
 
+  // Start type-to-search: re-arm the [ui] knob for THIS run and say so. The
+  // yazi preset ships it off, so the action is also the way back on.
+  const runStartSearch = (): void => {
+    ctx.search.enable();
+    ctx.notify("type-to-search on · type to filter, esc clears", "search", "info");
+  };
+
   const openFocusedTile = (): void => {
     if (selection.focusIdx() < 0) return;
     const key = selection.focusKeys()[selection.focusIdx()];
     const refs = key !== undefined ? selection.tileRefs.get(key) : undefined;
-    if (key && refs) {
-      if (refs.isDir) {
-        // macOS .app bundles are directories on disk but must be LAUNCHED, not
-        // entered (Finder semantics); every other directory navigates
-        if (isDarwin() && isAppBundle(key)) ctx.openFileDefault(key);
-        else ctx.navigate(key);
-      } else ctx.openFileDefault(key);
-    }
+    if (key && refs) ctx.nav.openPath(key, refs.isDir);
   };
 
   // sidebar keyboard focus is only enterable while the sidebar is on screen
   // (a hidden sidebar would paint a keyboard cursor nowhere)
   const enterSidebarFromGrid = (): boolean => {
-    if (ctx.sidebarVisible && !ctx.sidebarVisible()) return false;
+    if (!ctx.sidebar.visible()) return false;
     // an EMPTY sidebar cannot take the focus: entering it would swallow
     // every key with nowhere to go, so the keyboard stays in the grid
-    if (ctx.placesHost.length === 0) return false;
-    const selRec = ctx.placesHost.findIndex((place) => place.selected);
+    if (ctx.sidebar.placesHost.length === 0) return false;
+    const selRec = ctx.sidebar.placesHost.findIndex((place) => place.selected);
     const pressedKey = selection.focusIdx() >= 0 ? selection.focusKeys()[selection.focusIdx()] : undefined;
     if (pressedKey !== undefined) {
       const pressedRef = selection.tileRefs.get(pressedKey);
@@ -601,358 +666,372 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
     return setSidebarFocus(selRec >= 0 ? selRec : 0);
   };
 
-  // Grid nav: move*/openSelected/page*/first/last binds. Returns true when the
-  // key moved focus, opened a tile, or entered the sidebar. In columns view the
-  // same arrow keys drive the column stack instead — that handler claims them
-  // first so a columns pane never falls through to 2D grid nav.
-  const handleGridNavKeys = (ev: KeyPressEvent): boolean => {
-    if (ctx.columns?.isActive() && ctx.columns.handleKey(ev)) return true;
-    if (hit(ev, "moveUp")) {
-      selection.moveFocus(0, -1);
-      return true;
-    }
-    if (hit(ev, "moveDown")) {
-      selection.moveFocus(0, 1);
-      return true;
-    }
-    if (hit(ev, "moveLeft")) {
-      const atLeftEdge = selection.focusIdx() === -1 || selection.focusIdx() % selection.colsAtBuild() === 0;
-      if (atLeftEdge || selection.focusKeys().length === 0) {
-        enterSidebarFromGrid();
-        return true;
-      }
-      selection.moveFocus(-1, 0);
-      return true;
-    }
-    if (hit(ev, "moveRight")) {
-      selection.moveFocus(1, 0);
-      return true;
-    }
-    if (hit(ev, "openSelected")) {
-      if (selection.focusIdx() >= 0) openFocusedTile();
-      return true;
-    }
-    if (hit(ev, "pageUp")) {
-      selection.pageBy(-1);
-      return true;
-    }
-    if (hit(ev, "pageDown")) {
-      selection.pageBy(1);
-      return true;
-    }
-    if (hit(ev, "firstItem")) {
-      selection.moveCursorTo(0);
-      return true;
-    }
-    if (hit(ev, "lastItem")) {
-      selection.moveCursorTo(selection.focusKeys().length - 1);
-      return true;
-    }
-    return false;
-  };
-
-  // --- Action table: every remappable action as a callable closure. handleKey
-  // below calls these (guards preserved at the call sites); the pick overlay
-  // runs them through commands() — one table, two dispatchers, identical
-  // behavior. Guarded actions (trash/copy/cut/rename) no-op on empty
-  // selection instead of falling through: the chain pre-checks the guard so
-  // keypress behavior is unchanged, while palette runs stay safe. ---
   const doShowProps = (): void => {
     const sel = selection.selPaths();
-    if (sel.length) ctx.openProperties(sel.map((s) => s.path));
-    else if (!ctx.isVirtualCwd()) ctx.openProperties([ctx.state.cwd]);
+    if (sel.length) ctx.props.open(sel.map((s) => s.path));
+    else if (!ctx.nav.isVirtualCwd()) ctx.props.open([ctx.state.cwd]);
   };
   const doParentDir = (): void => {
     // an archive location has a real parent chain: up walks the member dirs,
     // then leaves the archive at its root ("" = not an archive)
     const up = archiveParent(ctx.state.cwd);
     if (up) {
-      ctx.navigate(up);
+      ctx.nav.navigate(up);
       return;
     }
     // virtual views have no fs parent (path.resolve would shred the URI)
-    if (ctx.isVirtualCwd()) {
-      ctx.navigate(ctx.home);
+    if (ctx.nav.isVirtualCwd()) {
+      ctx.nav.navigate(ctx.nav.home);
       return;
     }
     const cwd = path.resolve(ctx.state.cwd);
     const parent = path.dirname(cwd);
-    if (parent !== cwd) ctx.navigate(parent);
+    if (parent !== cwd) ctx.nav.navigate(parent);
   };
   const doTrash = (): void => {
     const selected = selection.selPaths();
     if (!selected.length) return;
-    if (ctx.inTrashView()) {
+    if (ctx.fileops.inTrashView()) {
       // no cursor coords in a keybind — the confirm dialog is a centered modal
-      ctx.confirmDeleteForever(selected.map((item) => item.path));
-    } else ctx.trashPaths(selected.map((item) => item.path));
+      ctx.fileops.confirmDeleteForever(selected.map((item) => item.path));
+    } else ctx.fileops.trashPaths(selected.map((item) => item.path));
   };
   const doRenameOrRestore = (): void => {
     const selected = selection.selPaths();
     if (!selected.length) return;
     // in the trash rename restores instead — single-only (bulk rename is an
     // fs rename, not a trashinfo restore)
-    if (ctx.inTrashView()) {
-      if (selected.length === 1) ctx.restoreFromTrash(selected.map((item) => item.path));
+    if (ctx.fileops.inTrashView()) {
+      if (selected.length === 1) ctx.fileops.restoreFromTrash(selected.map((item) => item.path));
       return;
     }
     if (selected.length > 1) {
-      ctx.startBulkRename(selected.map((item) => item.path));
+      ctx.fileops.startBulkRename(selected.map((item) => item.path));
       return;
     }
     const only = selected[0];
-    if (only) ctx.startInlineRename(only.path);
+    if (only) ctx.fileops.startInlineRename(only.path);
   };
   const doCopy = (): void => {
     const selected = selection.selPaths();
-    if (selected.length) ctx.setClipboard("copy", selected);
+    if (selected.length) ctx.fileops.setClipboard("copy", selected);
   };
   const doDuplicate = (): void => {
     const selected = selection.selPaths();
     if (!selected.length) return;
     // no fs destination in virtual views (cwd is a URI), no duplicate in trash
-    if (ctx.isVirtualCwd() || ctx.inTrashView()) {
+    if (ctx.nav.isVirtualCwd() || ctx.fileops.inTrashView()) {
       ctx.notify("Can't duplicate here", "duplicate", "error");
       return;
     }
-    ctx.duplicate(selected.map((s) => s.path));
+    ctx.fileops.duplicate(selected.map((s) => s.path));
   };
   const doCut = (): void => {
     const selected = selection.selPaths();
-    if (selected.length) ctx.setClipboard("cut", selected);
+    if (selected.length) ctx.fileops.setClipboard("cut", selected);
   };
   const doPaste = (): void => {
     // virtual views and the trash aren't paste targets — say so instead of
     // swallowing the key (pasteSmart itself guards Trash/files too)
-    if (ctx.isVirtualCwd() || ctx.inTrashView()) {
+    if (ctx.nav.isVirtualCwd() || ctx.fileops.inTrashView()) {
       ctx.notify("Can't paste here", "paste", "error");
       return;
     }
-    ctx.pasteSmart(ctx.state.cwd);
+    ctx.fileops.pasteSmart(ctx.state.cwd);
   };
-  // --- context-aware nav dispatchers for the commands() table: the palette
-  // has no key event, so each run replicates the keypress precedence
-  // (file menu > esc menu > sidebar/search > grid) for its direction ---
-  const doMoveUp = (): void => {
-    const fmenu = ctx.getFileMenuState();
-    if (fmenu) {
-      if (fmenu.subIdx !== null) ctx.moveFileSubmenu(-1);
-      else stepFileMenu(fmenu, -1);
-      return;
-    }
-    if (ctx.escMenu.isOpen()) {
-      ctx.escMenu.moveMenu(-1);
-      return;
-    }
-    if (sidebarFocus.kind === "places") {
-      setSidebarFocus(sidebarFocus.index - 1);
-      return;
-    }
-    selection.moveFocus(0, -1);
+  // --- ONE context-aware nav dispatch, shared by the palette runs and (via
+  // the stages) the keypress path ---
+  type Dir = "up" | "down" | "left" | "right";
+  // who owns a nav step right now — ONE resolver: the palette runs have no key
+  // event, so they must re-walk the context order the keypress chain walks
+  // (file menu > esc menu > search > sidebar > grid). The keypress path
+  // reaches these dispatchers with the higher layers already resolved.
+  type NavOwner =
+    | { kind: "fileMenu"; fmenu: NonNullable<ReturnType<KeyRouterCtx["fileMenu"]["state"]>> }
+    | { kind: "escMenu" }
+    | { kind: "search" }
+    | { kind: "sidebar" }
+    | { kind: "grid" };
+  const navOwner = (): NavOwner => {
+    const fmenu = ctx.fileMenu.state();
+    if (fmenu) return { kind: "fileMenu", fmenu };
+    if (ctx.escMenu.isOpen()) return { kind: "escMenu" };
+    if (ctx.search.visible()) return { kind: "search" };
+    if (sidebarFocus.kind === "places") return { kind: "sidebar" };
+    return { kind: "grid" };
   };
-  const doMoveDown = (): void => {
-    const fmenu = ctx.getFileMenuState();
-    if (fmenu) {
-      if (fmenu.subIdx !== null) ctx.moveFileSubmenu(1);
-      else stepFileMenu(fmenu, 1);
+  const navDir = (dir: Dir): void => {
+    const owner = navOwner();
+    if (owner.kind === "fileMenu") {
+      const { fmenu } = owner;
+      if (dir === "left") {
+        if (fmenu.subIdx !== null) ctx.fileMenu.closeSubmenu();
+        return;
+      }
+      if (dir === "right") {
+        if (fmenu.subIdx === null && fmenu.entries[fmenu.idx]?.submenu) ctx.fileMenu.openSubmenu();
+        return;
+      }
+      const delta = dir === "up" ? -1 : 1;
+      if (fmenu.subIdx !== null) ctx.fileMenu.moveSubmenu(delta);
+      else stepFileMenu(fmenu, delta);
       return;
     }
-    if (ctx.escMenu.isOpen()) {
-      ctx.escMenu.moveMenu(1);
+    if (owner.kind === "escMenu") {
+      if (dir === "up") ctx.escMenu.moveMenu(-1);
+      else if (dir === "down") ctx.escMenu.moveMenu(1);
+      else ctx.escMenu.adjustSelectedSetting(dir === "left" ? -1 : 1);
       return;
     }
-    if (sidebarFocus.kind === "places") {
-      setSidebarFocus(sidebarFocus.index + 1);
+    if (owner.kind === "sidebar") {
+      const idx = sidebarFocus.kind === "places" ? sidebarFocus.index : 0;
+      if (dir === "up") setSidebarFocus(idx - 1);
+      else if (dir === "down") setSidebarFocus(idx + 1);
+      else {
+        leaveSidebarToGrid();
+        selection.ensureCursor();
+      }
       return;
     }
-    selection.moveFocus(0, 1);
-  };
-  const doMoveLeft = (): void => {
-    const fmenu = ctx.getFileMenuState();
-    if (fmenu) {
-      if (fmenu.subIdx !== null) ctx.closeFileSubmenu();
+    // grid (and an open search box: arrows keep walking the filtered grid)
+    if (dir === "up") {
+      selection.moveFocus(0, -1);
       return;
     }
-    if (ctx.escMenu.isOpen()) {
-      ctx.escMenu.adjustSelectedSetting(-1);
+    if (dir === "down") {
+      selection.moveFocus(0, 1);
       return;
     }
-    if (sidebarFocus.kind === "places") {
-      leaveSidebarToGrid();
-      selection.ensureCursor();
+    if (dir === "right") {
+      selection.moveFocus(1, 0);
       return;
     }
+    // left at the grid edge hands the keyboard to the sidebar instead
     const atLeftEdge = selection.focusIdx() === -1 || selection.focusIdx() % selection.colsAtBuild() === 0;
     if (atLeftEdge || selection.focusKeys().length === 0) enterSidebarFromGrid();
     else selection.moveFocus(-1, 0);
   };
-  const doMoveRight = (): void => {
-    const fmenu = ctx.getFileMenuState();
-    if (fmenu) {
-      if (fmenu.subIdx === null && fmenu.entries[fmenu.idx]?.submenu) ctx.openFileSubmenu();
-      return;
-    }
-    if (ctx.escMenu.isOpen()) {
-      ctx.escMenu.adjustSelectedSetting(1);
-      return;
-    }
-    if (sidebarFocus.kind === "places") {
-      leaveSidebarToGrid();
-      selection.ensureCursor();
-      return;
-    }
-    selection.moveFocus(1, 0);
+  const navOpen = (): void => {
+    const owner = navOwner();
+    if (owner.kind === "fileMenu") activateFileMenu(owner.fmenu);
+    else if (owner.kind === "escMenu") ctx.escMenu.menuActivate();
+    else if (owner.kind === "search") commitSearch();
+    else if (owner.kind === "sidebar") activateSidebarPlace();
+    else openFocusedTile();
   };
-  const doOpenSelected = (): void => {
-    const fmenu = ctx.getFileMenuState();
-    if (fmenu) {
-      activateFileMenu(fmenu);
-      return;
-    }
-    if (ctx.escMenu.isOpen()) {
-      ctx.escMenu.menuActivate();
-      return;
-    }
-    if (ctx.searchVisible()) {
-      commitSearch();
-      return;
-    }
-    if (sidebarFocus.kind === "places") {
-      activateSidebarPlace();
-      return;
-    }
-    openFocusedTile();
-  };
-  const doExtendUp = (): void => {
-    extendBy(selection.focusIdx() < 0 ? 0 : selection.focusIdx() - selection.colsAtBuild());
-  };
-  const doExtendDown = (): void => {
-    extendBy(selection.focusIdx() < 0 ? 0 : selection.focusIdx() + selection.colsAtBuild());
-  };
-  const doExtendLeft = (): void => {
-    if (selection.focusKeys().length && selection.focusIdx() > 0) extendFromAnchor(selection.focusIdx() - 1);
-  };
-  const doExtendRight = (): void => {
-    if (selection.focusKeys().length && selection.focusIdx() < selection.focusKeys().length - 1)
-      extendFromAnchor(selection.focusIdx() + 1);
+  // extend binds grow the selection from the anchor instead of moving it
+  // (defaults: shift+arrows)
+  const extendDir = (dir: Dir): void => {
+    if (!selection.focusKeys().length) return;
+    const focus = selection.focusIdx();
+    if (dir === "up") extendBy(focus < 0 ? 0 : focus - selection.colsAtBuild());
+    else if (dir === "down") extendBy(focus < 0 ? 0 : focus + selection.colsAtBuild());
+    else if (dir === "left") {
+      if (focus > 0) extendFromAnchor(focus - 1);
+    } else if (focus < selection.focusKeys().length - 1) extendFromAnchor(focus + 1);
   };
 
   const labelOf = (action: KeyAction): string => KEY_SCHEMA.find((r) => r.action === action)?.label ?? action;
 
-  // KEY_SCHEMA order (config order) doubles as the palette listing order
-  const ACTION_TABLE: Array<{ action: KeyAction; run: () => void }> = [
-    { action: "quit", run: () => ctx.quit() },
-    { action: "restart", run: () => ctx.restart() },
-    { action: "openMenu", run: () => ctx.escMenu.openMenu() },
-    { action: "toggleHelp", run: () => ctx.escMenu.toggleHelp() },
-    {
-      action: "toggleHidden",
-      run: () => {
-        ctx.state.showHidden = !ctx.state.showHidden;
-        void ctx.renderGrid();
-      },
-    },
-    { action: "reloadPlaces", run: () => void loadSystemPlaces().then(() => ctx.renderAll()) },
-    { action: "newTab", run: () => ctx.newTab() },
-    { action: "closeTab", run: () => ctx.closeTab() },
-    { action: "nextTab", run: () => ctx.nextTab() },
-    { action: "prevTab", run: () => ctx.prevTab() },
-    { action: "selectAll", run: () => selection.selectAll() },
-    { action: "trash", run: doTrash },
-    { action: "renameOrRestore", run: doRenameOrRestore },
-    { action: "copy", run: doCopy },
-    { action: "cut", run: doCut },
-    { action: "duplicate", run: doDuplicate },
-    { action: "paste", run: doPaste },
-    { action: "undo", run: () => ctx.undoLast() },
-    { action: "redo", run: () => ctx.redoLast() },
-    { action: "parentDir", run: doParentDir },
-    { action: "histBack", run: () => ctx.goBack() },
-    { action: "histForward", run: () => ctx.goFwd() },
-    { action: "showProps", run: doShowProps },
-    { action: "newFolder", run: () => ctx.startInlineCreate("folder") },
-    { action: "newFile", run: () => ctx.startInlineCreate("file") },
-    { action: "pathEdit", run: () => ctx.enterPathEdit() },
-    { action: "goToFolder", run: () => ctx.openGoToFolder?.() },
-    { action: "togglePreview", run: () => ctx.togglePreview() },
-    { action: "toggleInfoSidebar", run: () => ctx.toggleInfoSidebar() },
-    { action: "toggleQuicklook", run: () => ctx.toggleQuicklook?.() },
+  // --- Action table: THE registry. Each row is one command (the palette runs
+  // its `run`, see commands()), one keypress target, and the policy the
+  // dispatcher used to encode as guards: which precedence stage owns it,
+  // whether autorepeat may re-fire it, whether it needs a selection.
+  // Rows are grouped by stage; inside a stage the row order is the tie-break
+  // for two actions bound to one key. ---
+  type Stage = "root" | "preGrid" | "extend" | "grid" | "parentDir" | "globals" | "tabs" | "fileOps";
+  type ActionRow = {
+    action: KeyAction;
+    run: () => void;
+    stage: Stage;
+    // held-key autorepeat: fs work and toggles must never queue on repeat
+    allowRepeat?: boolean;
+    // the bind matches, but the action no-ops without a selection
+    requiresSelection?: boolean;
+    // side effect of the bind MATCH itself, before the guards above apply
+    onMatch?: () => void;
+  };
+
+  // third consecutive copy key hints at the quit bind once per streak (the
+  // SIGINT habit); routeKey resets the streak on any key that is not a copy
+  const bumpCopyStreak = (): void => {
+    copyQuitStreak++;
+    if (copyQuitStreak < 3 || quitHintShown) return;
+    quitHintShown = true;
+    const quitBinds = ctx.keybinds("quit").join(" ") || "ctrl+q";
+    ctx.notify(`ctrl+c copies · ${quitBinds} to quit`, "quit", "info");
+  };
+
+  const ACTION_TABLE: ActionRow[] = [
+    // --- root: above every surface, even an open modal ---
+    { action: "quit", run: () => ctx.quit(), stage: "root", allowRepeat: true },
+    { action: "restart", run: () => ctx.restart(), stage: "root" },
+    // --- preGrid: remappable chords grid nav would otherwise swallow (it
+    // eats bare arrows/return regardless of modifiers, so alt+arrows and
+    // alt+enter must dispatch first) ---
+    { action: "histBack", run: () => ctx.nav.goBack(), stage: "preGrid" },
+    { action: "histForward", run: () => ctx.nav.goFwd(), stage: "preGrid" },
+    { action: "goHome", run: () => ctx.nav.navigate(ctx.nav.home), stage: "preGrid", allowRepeat: true },
+    { action: "showProps", run: doShowProps, stage: "preGrid", allowRepeat: true },
+    { action: "newFolder", run: () => ctx.fileops.startInlineCreate("folder"), stage: "preGrid" },
+    { action: "newFile", run: () => ctx.fileops.startInlineCreate("file"), stage: "preGrid" },
+    { action: "pathEdit", run: () => ctx.pathEdit.enter(), stage: "preGrid", allowRepeat: true },
+    { action: "goToFolder", run: () => ctx.goToFolder.open(), stage: "preGrid" },
+    { action: "togglePreview", run: () => ctx.settings.togglePreview(), stage: "preGrid" },
+    { action: "toggleInfoSidebar", run: () => ctx.settings.toggleInfoSidebar(), stage: "preGrid" },
+    { action: "toggleQuicklook", run: () => ctx.quicklook.toggle(), stage: "preGrid" },
     {
       action: "toggleSidebar",
       run: () => {
         if (sidebarFocus.kind === "places") leaveSidebarToGrid();
-        ctx.toggleSidebar();
+        ctx.sidebar.toggle();
       },
+      stage: "preGrid",
     },
-    { action: "openTerminal", run: () => ctx.openTerminal() },
-    { action: "connectServer", run: () => ctx.connectServer() },
-    { action: "toggleView", run: () => ctx.toggleViewMode() },
-    { action: "refresh", run: () => ctx.refreshFolder() },
-    { action: "nextTheme", run: () => ctx.nextTheme() },
-    { action: "nextKeymap", run: () => ctx.nextKeymap?.() },
-    { action: "zoomIn", run: () => ctx.zoomTiles(1) },
-    { action: "zoomOut", run: () => ctx.zoomTiles(-1) },
-    { action: "toggleDualPane", run: () => ctx.toggleDualPane() },
-    { action: "toggleSyncBrowsing", run: () => ctx.toggleSyncBrowsing() },
-    { action: "splitPaneHorizontal", run: () => ctx.splitPaneHorizontal() },
-    { action: "splitPaneVertical", run: () => ctx.splitPaneVertical() },
-    { action: "closePane", run: () => ctx.closePane() },
-    { action: "presetSingle", run: () => ctx.presetSingle() },
-    { action: "presetTwoCol", run: () => ctx.presetTwoCol() },
-    { action: "presetTwoRow", run: () => ctx.presetTwoRow() },
-    { action: "presetThreePane", run: () => ctx.presetThreePane() },
-    { action: "switchPane", run: () => ctx.switchPane() },
-    { action: "focusPaneLeft", run: () => ctx.focusPaneLeft() },
-    { action: "focusPaneRight", run: () => ctx.focusPaneRight() },
-    { action: "focusPaneUp", run: () => ctx.focusPaneUp() },
-    { action: "focusPaneDown", run: () => ctx.focusPaneDown() },
-    { action: "copyToOtherPane", run: () => ctx.copyToOtherPane() },
-    { action: "moveToOtherPane", run: () => ctx.moveToOtherPane() },
-    { action: "moveUp", run: doMoveUp },
-    { action: "moveDown", run: doMoveDown },
-    { action: "moveLeft", run: doMoveLeft },
-    { action: "moveRight", run: doMoveRight },
-    { action: "openSelected", run: doOpenSelected },
-    { action: "extendUp", run: doExtendUp },
-    { action: "extendDown", run: doExtendDown },
-    { action: "extendLeft", run: doExtendLeft },
-    { action: "extendRight", run: doExtendRight },
-    { action: "pageUp", run: () => selection.pageBy(-1) },
-    { action: "pageDown", run: () => selection.pageBy(1) },
-    { action: "firstItem", run: () => selection.moveCursorTo(0) },
-    { action: "lastItem", run: () => selection.moveCursorTo(selection.focusKeys().length - 1) },
-    { action: "toggleFocused", run: () => selection.toggleFocused() },
-    { action: "invertSelection", run: () => selection.invertSelection() },
+    { action: "nextTheme", run: () => ctx.settings.nextTheme(), stage: "preGrid" },
+    { action: "nextKeymap", run: () => ctx.settings.nextKeymap(), stage: "preGrid" },
+    { action: "openTerminal", run: () => ctx.terminal.open(), stage: "preGrid", allowRepeat: true },
+    { action: "connectServer", run: () => ctx.fileops.connectServer(), stage: "preGrid", allowRepeat: true },
+    { action: "toggleView", run: () => ctx.settings.toggleViewMode(), stage: "preGrid", allowRepeat: true },
+    { action: "refresh", run: () => ctx.nav.refreshFolder(), stage: "preGrid" },
+    { action: "cycleSort", run: () => ctx.settings.cycleSort(), stage: "preGrid" },
+    { action: "reverseSort", run: () => ctx.settings.reverseSort(), stage: "preGrid" },
+    { action: "zoomIn", run: () => ctx.settings.zoomTiles(1), stage: "preGrid", allowRepeat: true },
+    { action: "zoomOut", run: () => ctx.settings.zoomTiles(-1), stage: "preGrid", allowRepeat: true },
+    { action: "toggleDualPane", run: () => ctx.panes.toggleDualPane(), stage: "preGrid" },
+    { action: "toggleSyncBrowsing", run: () => ctx.panes.toggleSyncBrowsing(), stage: "preGrid" },
+    { action: "splitPaneHorizontal", run: () => ctx.panes.splitPaneHorizontal(), stage: "preGrid" },
+    { action: "splitPaneVertical", run: () => ctx.panes.splitPaneVertical(), stage: "preGrid" },
+    { action: "closePane", run: () => ctx.panes.closePane(), stage: "preGrid" },
+    { action: "presetSingle", run: () => ctx.panes.presetSingle(), stage: "preGrid" },
+    { action: "presetTwoCol", run: () => ctx.panes.presetTwoCol(), stage: "preGrid" },
+    { action: "presetTwoRow", run: () => ctx.panes.presetTwoRow(), stage: "preGrid" },
+    { action: "presetThreePane", run: () => ctx.panes.presetThreePane(), stage: "preGrid" },
+    { action: "switchPane", run: () => ctx.panes.switchPane(), stage: "preGrid" },
+    { action: "focusPaneLeft", run: () => ctx.panes.focusPaneLeft(), stage: "preGrid" },
+    { action: "focusPaneRight", run: () => ctx.panes.focusPaneRight(), stage: "preGrid" },
+    { action: "focusPaneUp", run: () => ctx.panes.focusPaneUp(), stage: "preGrid" },
+    { action: "focusPaneDown", run: () => ctx.panes.focusPaneDown(), stage: "preGrid" },
+    { action: "copyToOtherPane", run: () => ctx.fileops.copyToOtherPane(), stage: "preGrid" },
+    { action: "moveToOtherPane", run: () => ctx.fileops.moveToOtherPane(), stage: "preGrid" },
+    { action: "startSearch", run: () => runStartSearch(), stage: "preGrid", allowRepeat: true },
+    { action: "editToolbar", run: () => ctx.toolbarEdit.toggle(), stage: "preGrid" },
+    // --- extend: after the sidebar (which swallows everything while it owns
+    // the keyboard), before grid nav ---
+    { action: "extendUp", run: () => extendDir("up"), stage: "extend", allowRepeat: true },
+    { action: "extendDown", run: () => extendDir("down"), stage: "extend", allowRepeat: true },
+    { action: "extendLeft", run: () => extendDir("left"), stage: "extend", allowRepeat: true },
+    { action: "extendRight", run: () => extendDir("right"), stage: "extend", allowRepeat: true },
+    // --- grid: the 2D grid nav (columns view claims these before this stage) ---
+    { action: "moveUp", run: () => navDir("up"), stage: "grid", allowRepeat: true },
+    { action: "moveDown", run: () => navDir("down"), stage: "grid", allowRepeat: true },
+    { action: "moveLeft", run: () => navDir("left"), stage: "grid", allowRepeat: true },
+    { action: "moveRight", run: () => navDir("right"), stage: "grid", allowRepeat: true },
+    { action: "openSelected", run: navOpen, stage: "grid", allowRepeat: true },
+    { action: "pageUp", run: () => selection.pageBy(-1), stage: "grid", allowRepeat: true },
+    { action: "pageDown", run: () => selection.pageBy(1), stage: "grid", allowRepeat: true },
+    { action: "firstItem", run: () => selection.moveCursorTo(0), stage: "grid", allowRepeat: true },
     {
-      action: "startSearch",
-      run: () => {
-        ctx.enableTypeToSearch();
-        ctx.notify("type-to-search on · type to filter, esc clears", "search", "info");
-      },
+      action: "lastItem",
+      run: () => selection.moveCursorTo(selection.focusKeys().length - 1),
+      stage: "grid",
+      allowRepeat: true,
     },
-    { action: "editToolbar", run: () => ctx.toggleToolbarEditor?.() },
-    { action: "cycleSort", run: () => ctx.cycleSort() },
-    { action: "reverseSort", run: () => ctx.reverseSort() },
-    { action: "goHome", run: () => ctx.navigate(ctx.home) },
+    // --- parentDir: after grid nav (backspace is not an arrow) ---
+    { action: "parentDir", run: doParentDir, stage: "parentDir", allowRepeat: true },
+    // --- globals: below type-to-search, above the file-operation block ---
+    { action: "openMenu", run: () => ctx.escMenu.openMenu(), stage: "globals", allowRepeat: true },
+    { action: "toggleHelp", run: () => ctx.escMenu.toggleHelp(), stage: "globals", allowRepeat: true },
+    {
+      action: "toggleHidden",
+      run: () => {
+        ctx.state.showHidden = !ctx.state.showHidden;
+        void ctx.render.grid();
+      },
+      stage: "globals",
+    },
+    { action: "reloadPlaces", run: () => ctx.sidebar.reloadPlaces(), stage: "globals" },
+    // --- tabs: kitty needs map no_op for ctrl+tab / ctrl+shift+tab — its
+    // default next_tab/previous_tab eat the keys before they reach us ---
+    { action: "newTab", run: () => ctx.tabs.newTab(), stage: "tabs", allowRepeat: true },
+    { action: "closeTab", run: () => ctx.tabs.close(), stage: "tabs", allowRepeat: true },
+    { action: "prevTab", run: () => ctx.tabs.prev(), stage: "tabs", allowRepeat: true },
+    { action: "nextTab", run: () => ctx.tabs.next(), stage: "tabs", allowRepeat: true },
+    // --- file operations: terminal autorepeat must never enqueue fs work.
+    // Holding ctrl+d used to start one real copy per keypress until the native
+    // renderer OOM'd (crash log: "Failed to create SyntaxStyle"). copy/cut
+    // stay reachable on repeat (idempotent clipboard writes); rename is already
+    // guarded by the inline-edit modal swallowing keys. ---
+    { action: "selectAll", run: () => selection.selectAll(), stage: "fileOps", allowRepeat: true },
+    { action: "toggleFocused", run: () => selection.toggleFocused(), stage: "fileOps", allowRepeat: true },
+    { action: "invertSelection", run: () => selection.invertSelection(), stage: "fileOps", allowRepeat: true },
+    { action: "trash", run: doTrash, stage: "fileOps", requiresSelection: true },
+    {
+      action: "renameOrRestore",
+      run: doRenameOrRestore,
+      stage: "fileOps",
+      requiresSelection: true,
+      allowRepeat: true,
+    },
+    {
+      action: "copy",
+      run: doCopy,
+      stage: "fileOps",
+      requiresSelection: true,
+      allowRepeat: true,
+      onMatch: bumpCopyStreak,
+    },
+    { action: "cut", run: doCut, stage: "fileOps", requiresSelection: true, allowRepeat: true },
+    { action: "duplicate", run: doDuplicate, stage: "fileOps", requiresSelection: true },
+    { action: "paste", run: doPaste, stage: "fileOps" },
+    { action: "redo", run: () => ctx.fileops.redoLast(), stage: "fileOps", allowRepeat: true },
+    { action: "undo", run: () => ctx.fileops.undoLast(), stage: "fileOps", allowRepeat: true },
   ];
 
-  // dispatch a table action by name (hit() callers): keybinds and the
-  // palette dispatch through one table — the closures ARE the runs
-  const runAction = (action: KeyAction): boolean => {
-    const found = ACTION_TABLE.find((t) => t.action === action);
-    found?.run();
-    return found !== undefined;
+  // rows grouped by stage once (table order survives inside each group)
+  const STAGE_ROWS: Record<Stage, ActionRow[]> = {
+    root: [],
+    preGrid: [],
+    extend: [],
+    grid: [],
+    parentDir: [],
+    globals: [],
+    tabs: [],
+    fileOps: [],
+  };
+  for (const row of ACTION_TABLE) STAGE_ROWS[row.stage].push(row);
+
+  // run one stage: its first row whose bind matches and passes its guards
+  const runStage = (stage: Stage, ev: KeyPressEvent): boolean => {
+    let selectedLen: number | null = null;
+    for (const row of STAGE_ROWS[stage]) {
+      if (!hit(ev, row.action)) continue;
+      row.onMatch?.();
+      if (ev.repeated === true && !row.allowRepeat) continue;
+      if (row.requiresSelection) {
+        selectedLen ??= selection.selPaths().length;
+        if (selectedLen === 0) continue;
+      }
+      row.run();
+      return true;
+    }
+    return false;
   };
 
-  // fresh titles/hints on every call so remaps apply without rebuilds
-  const commands = (): Command[] =>
-    ACTION_TABLE.map(({ action, run }) => ({
-      id: action,
-      title: labelOf(action),
-      hint: ctx.keybinds(action).join(" "),
-      run,
-    }));
+  const SCHEMA_ORDER = new Map(KEY_SCHEMA.map((row, idx) => [row.action, idx]));
 
+  // fresh titles/hints on every call so remaps apply without rebuilds. The
+  // listing keeps KEY_SCHEMA (config) order: the rows are grouped by dispatch
+  // stage and the palette must not inherit that grouping.
+  const commands = (): Command[] =>
+    [...ACTION_TABLE]
+      .sort((a, b) => (SCHEMA_ORDER.get(a.action) ?? 0) - (SCHEMA_ORDER.get(b.action) ?? 0))
+      .map(({ action, run }) => ({
+        id: action,
+        title: labelOf(action),
+        hint: ctx.keybinds(action).join(" "),
+        run,
+      }));
   // A key tfm consumed must be marked handled so OpenTUI does NOT also hand it
   // to the focused renderable: a focused ScrollBox/ScrollBar turns arrows into
   // a 1/5-viewport self-scroll. EXCEPT while a focused editor owns typing —
@@ -960,14 +1039,14 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
   // the Input/EmbeddedTerminal. Snapshot BEFORE routing: a branch may close the
   // very surface it was decided on (esc clears the search box).
   const focusedEditorOwnsKeys = (): boolean =>
-    ctx.prompt?.isOpen() === true ||
+    ctx.prompt.isOpen() ||
     ctx.bulkRename.isOpen() ||
     ctx.pick.isOpen() ||
-    ctx.isRenaming() ||
-    ctx.searchVisible() ||
-    ctx.pathInputVisible() ||
-    ctx.pathEditMode() ||
-    ctx.termOwnsKeyboard();
+    ctx.rename.isActive() ||
+    ctx.search.visible() ||
+    ctx.pathEdit.inputVisible() ||
+    ctx.pathEdit.mode() ||
+    ctx.terminal.ownsKeyboard();
 
   const handleKey = (ev: KeyPressEvent): void => {
     const keepForEditor = focusedEditorOwnsKeys();
@@ -982,7 +1061,7 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
     // restart chords belong to it (ctrl+q must reach a running REPL; quit stays
     // reachable once the terminal is left). Toast once per focus visit, not per
     // key, instead of dead-ending silently: users otherwise think the app hung.
-    if (ctx.termOwnsKeyboard()) {
+    if (ctx.terminal.ownsKeyboard()) {
       if (!termHintShown) {
         termHintShown = true;
         ctx.notify("Terminal owns keyboard — click the grid to leave", "terminal", "info");
@@ -991,15 +1070,13 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
     }
     termHintShown = false;
     // any non-copy key ends the ctrl+c streak (and re-arms the quit hint);
-    // the streak itself only advances at the copy dispatch below, so keys
+    // the streak itself only advances on the copy row's onMatch, so keys
     // swallowed by modals/terminal/pick never count toward it
     if (!hit(ev, "copy")) {
       copyQuitStreak = 0;
       quitHintShown = false;
     }
-    if (hit(ev, "quit") && runAction("quit")) return true;
-    // held restart must not queue overlapping teardown/spawn pairs
-    if (hit(ev, "restart") && ev.repeated !== true && runAction("restart")) return true;
+    if (runStage("root", ev)) return true;
     // a true modal open above the pick overlay keeps its keys (see
     // handleOverlayModalKeys) — esc must reach a confirm opened over pick.
     if (handleOverlayModalKeys(ev)) return true;
@@ -1012,104 +1089,36 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
     if (handleModalKeys(ev)) return true;
 
     // file context menu open: arrows/enter navigate it, esc closes.
-    // getFileMenuState() returns the LIVE state object — mutating fmenu.idx
+    // fileMenu.state() returns the LIVE state object — mutating fmenu.idx
     // below updates the menu module's state in place.
     if (handleFileMenuKeys(ev)) return true;
     if (handleSearchKeys(ev)) return true;
-
-    // quicklook float open: esc closes it and the scroll keys drive its body
-    // instead of the grid (left/right still move the grid). Everything else
-    // falls through on purpose — the overlay is non-modal.
-    if (ctx.quicklook?.isOpen()) {
-      if (ev.name === "escape") {
-        ctx.quicklook.close();
-        return true;
-      }
-      if (hit(ev, "moveUp")) {
-        ctx.quicklook.scroll(-1);
-        return true;
-      }
-      if (hit(ev, "moveDown")) {
-        ctx.quicklook.scroll(1);
-        return true;
-      }
-      if (hit(ev, "pageUp")) {
-        ctx.quicklook.page(-1);
-        return true;
-      }
-      if (hit(ev, "pageDown")) {
-        ctx.quicklook.page(1);
-        return true;
-      }
-    }
+    if (handleQuicklookKeys(ev)) return true;
 
     // columns (Miller/Finder) view: claim arrows/enter/backspace BEFORE the
-    // remapped-action block so a backspace doesn't fire parentDir first
-    if (ctx.columns?.isActive() && ctx.columns.handleKey(ev)) return true;
+    // remapped-action stages so a backspace doesn't fire parentDir first
+    if (ctx.columns.isActive() && ctx.columns.handleKey(ev)) return true;
 
     // toolbar editor (stage B3): same claim slot as columns — BEFORE the
-    // remapped-action block, because alt+left/right are histBack/histForward
+    // remapped-action stages, because alt+left/right are histBack/histForward
     // binds and backspace is parentDir. Returns false when inactive, so a
     // non-editing router is byte-identical.
-    if (ctx.toolbarEdit?.isActive() && ctx.toolbarEdit.handleKey(ev)) return true;
+    if (ctx.toolbarEdit.isActive() && ctx.toolbarEdit.handleKey(ev)) return true;
 
-    // --- remappable action keys that grid nav would otherwise swallow:
-    // handleGridNavKeys consumes bare arrows/return regardless of modifiers,
-    // so alt+arrows and alt+enter must dispatch BEFORE it (plain arrows and
-    // return are unaffected — they match no bind unless remapped onto one) ---
-    if (hit(ev, "histBack") && ev.repeated !== true && runAction("histBack")) return true;
-    if (hit(ev, "histForward") && ev.repeated !== true && runAction("histForward")) return true;
-    if (hit(ev, "goHome") && runAction("goHome")) return true;
-    if (hit(ev, "showProps") && runAction("showProps")) return true;
-    if (hit(ev, "newFolder") && ev.repeated !== true && runAction("newFolder")) return true;
-    if (hit(ev, "newFile") && ev.repeated !== true && runAction("newFile")) return true;
-    if (hit(ev, "pathEdit") && runAction("pathEdit")) return true;
-    if (hit(ev, "goToFolder") && ev.repeated !== true && runAction("goToFolder")) return true;
-    if (hit(ev, "togglePreview") && ev.repeated !== true && runAction("togglePreview")) return true;
-    if (hit(ev, "toggleInfoSidebar") && ev.repeated !== true && runAction("toggleInfoSidebar")) return true;
-    if (hit(ev, "toggleQuicklook") && ev.repeated !== true && runAction("toggleQuicklook")) return true;
-    if (hit(ev, "toggleSidebar") && ev.repeated !== true && runAction("toggleSidebar")) return true;
-    if (hit(ev, "nextTheme") && ev.repeated !== true && runAction("nextTheme")) return true;
-    if (hit(ev, "nextKeymap") && ev.repeated !== true && runAction("nextKeymap")) return true;
-    if (hit(ev, "openTerminal") && runAction("openTerminal")) return true;
-    if (hit(ev, "connectServer") && runAction("connectServer")) return true;
-    if (hit(ev, "toggleView") && runAction("toggleView")) return true;
-    if (hit(ev, "refresh") && ev.repeated !== true && runAction("refresh")) return true;
-    if (hit(ev, "cycleSort") && ev.repeated !== true && runAction("cycleSort")) return true;
-    if (hit(ev, "reverseSort") && ev.repeated !== true && runAction("reverseSort")) return true;
-    if (hit(ev, "zoomIn") && runAction("zoomIn")) return true;
-    if (hit(ev, "zoomOut") && runAction("zoomOut")) return true;
-    if (hit(ev, "toggleDualPane") && ev.repeated !== true && runAction("toggleDualPane")) return true;
-    if (hit(ev, "toggleSyncBrowsing") && ev.repeated !== true && runAction("toggleSyncBrowsing")) return true;
-    if (hit(ev, "splitPaneHorizontal") && ev.repeated !== true && runAction("splitPaneHorizontal")) return true;
-    if (hit(ev, "splitPaneVertical") && ev.repeated !== true && runAction("splitPaneVertical")) return true;
-    if (hit(ev, "closePane") && ev.repeated !== true && runAction("closePane")) return true;
-    if (hit(ev, "presetSingle") && ev.repeated !== true && runAction("presetSingle")) return true;
-    if (hit(ev, "presetTwoCol") && ev.repeated !== true && runAction("presetTwoCol")) return true;
-    if (hit(ev, "presetTwoRow") && ev.repeated !== true && runAction("presetTwoRow")) return true;
-    if (hit(ev, "presetThreePane") && ev.repeated !== true && runAction("presetThreePane")) return true;
-    if (hit(ev, "switchPane") && ev.repeated !== true && runAction("switchPane")) return true;
-    if (hit(ev, "focusPaneLeft") && ev.repeated !== true && runAction("focusPaneLeft")) return true;
-    if (hit(ev, "focusPaneRight") && ev.repeated !== true && runAction("focusPaneRight")) return true;
-    if (hit(ev, "focusPaneUp") && ev.repeated !== true && runAction("focusPaneUp")) return true;
-    if (hit(ev, "focusPaneDown") && ev.repeated !== true && runAction("focusPaneDown")) return true;
-    if (hit(ev, "copyToOtherPane") && ev.repeated !== true && runAction("copyToOtherPane")) return true;
-    if (hit(ev, "moveToOtherPane") && ev.repeated !== true && runAction("moveToOtherPane")) return true;
-    if (hit(ev, "startSearch") && runAction("startSearch")) return true;
-    if (hit(ev, "editToolbar") && ev.repeated !== true && runAction("editToolbar")) return true;
+    if (runStage("preGrid", ev)) return true;
 
-    // --- keyboard navigation: sidebar <-> grid ---
-    // sidebar focus swallows ALL keys — it must precede shift-extend or
-    // shift+arrows would mutate the grid selection while the sidebar is
-    // focused (it returns false when inactive, so grid extend is unchanged)
+    // sidebar focus swallows ALL keys — the one branch outside the stage
+    // lists; it must precede extend, or shift+arrows would mutate the grid
+    // selection while the sidebar is focused
     if (handleSidebarKeys(ev)) return true;
-    if (handleShiftExtend(ev)) return true;
-    if (handleGridNavKeys(ev)) return true;
-    if (hit(ev, "parentDir") && runAction("parentDir")) return true;
+    if (runStage("extend", ev)) return true;
+    if (runStage("grid", ev)) return true;
+    if (runStage("parentDir", ev)) return true;
+
     // type-to-search catch-all: gated on the [ui] knob (the yazi preset
     // flips it off — bound bare keys already dispatched above regardless)
     if (
-      ctx.typeToSearchEnabled() &&
+      ctx.search.enabled() &&
       !ctrl &&
       !ev.shift &&
       !ev.meta &&
@@ -1119,54 +1128,13 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
       ev.name.length === 1 &&
       /[a-z0-9._-]/i.test(ev.name)
     ) {
-      ctx.beginTypeToSearch(ev.name);
+      ctx.search.begin(ev.name);
       return true;
     }
 
-    if (hit(ev, "openMenu") && runAction("openMenu")) return true;
-    if (hit(ev, "toggleHelp") && runAction("toggleHelp")) return true;
-    if (hit(ev, "toggleHidden") && ev.repeated !== true && runAction("toggleHidden")) return true;
-    if (hit(ev, "reloadPlaces") && ev.repeated !== true && runAction("reloadPlaces")) return true;
-
-    // --- tabs (kitty needs map no_op for ctrl+tab / ctrl+shift+tab — its
-    // default next_tab/previous_tab eat the keys before they reach us) ---
-    if (hit(ev, "newTab") && runAction("newTab")) return true;
-    if (hit(ev, "closeTab") && runAction("closeTab")) return true;
-    if (hit(ev, "prevTab") && runAction("prevTab")) return true;
-    if (hit(ev, "nextTab") && runAction("nextTab")) return true;
-
-    // --- file operations ---
-    if (hit(ev, "selectAll") && runAction("selectAll")) return true;
-    if (hit(ev, "toggleFocused") && runAction("toggleFocused")) return true;
-    if (hit(ev, "invertSelection") && runAction("invertSelection")) return true;
-    const selected = selection.selPaths();
-    // terminal autorepeat (ev.repeated) must never enqueue fs work: holding
-    // ctrl+d used to start one real copy per keypress until the native
-    // renderer OOM'd (crash log: "Failed to create SyntaxStyle"). copy/cut
-    // stay reachable on repeat (idempotent clipboard writes); rename is
-    // already guarded by the inline-edit modal swallowing keys.
-    const repeated = ev.repeated === true;
-    if (hit(ev, "trash") && selected.length && !repeated && runAction("trash")) return true;
-    if (hit(ev, "renameOrRestore") && selected.length && runAction("renameOrRestore")) return true;
-    // third consecutive copy key (with or without a selection — an empty
-    // selection is a silent no-op otherwise) hints at the quit bind once per
-    // streak, for the SIGINT habit
-    const isCopyKey = hit(ev, "copy");
-    if (isCopyKey) {
-      copyQuitStreak++;
-      if (copyQuitStreak >= 3 && !quitHintShown) {
-        quitHintShown = true;
-        const quitBinds = ctx.keybinds("quit").join(" ") || "ctrl+q";
-        ctx.notify(`ctrl+c copies · ${quitBinds} to quit`, "quit", "info");
-      }
-    }
-    if (isCopyKey && selected.length && runAction("copy")) return true;
-    if (hit(ev, "cut") && selected.length && runAction("cut")) return true;
-    if (hit(ev, "duplicate") && selected.length && !repeated && runAction("duplicate")) return true;
-    if (hit(ev, "paste") && !repeated && runAction("paste")) return true;
-    if (hit(ev, "redo") && runAction("redo")) return true;
-    if (hit(ev, "undo") && runAction("undo")) return true;
-
+    if (runStage("globals", ev)) return true;
+    if (runStage("tabs", ev)) return true;
+    if (runStage("fileOps", ev)) return true;
     // --- plugin commands: LAST, after every core action — "core wins ties"
     // means a plugin defaultBind colliding with ctrl+t/ctrl+c/ctrl+z must NOT
     // swallow the core op. Nav keys (move*/openSelected) and structural keys
@@ -1181,7 +1149,7 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
         // a broken plugin (its command list throws) is a diagnostic, not a
         // silent swallow — route it through the same log path every other
         // plugin failure uses
-        ctx.log?.(`plugin commands failed: ${err instanceof Error ? err.message : String(err)}`);
+        ctx.log(`plugin commands failed: ${err instanceof Error ? err.message : String(err)}`);
         return true;
       }
       for (const cmd of cmds) {
@@ -1191,7 +1159,7 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
           // so a broken plugin produced zero diagnostics.
           invokeIsolated(
             () => cmd.run(),
-            (err) => ctx.log?.(`plugin command ${cmd.id} failed: ${err instanceof Error ? err.message : String(err)}`),
+            (err) => ctx.log(`plugin command ${cmd.id} failed: ${err instanceof Error ? err.message : String(err)}`),
           );
           return true;
         }

@@ -82,6 +82,7 @@ export type ChromeWiring = {
   toolbarEditor: ReturnType<typeof makeToolbarEditor>;
   notify: ReturnType<typeof makeNotify>["notify"];
   notifySticky: ReturnType<typeof makeNotify>["notifySticky"];
+  repositionToasts: () => void;
   ensureSudo: ReturnType<typeof makeEnsureSudo>;
   openFileDefault: ReturnType<typeof makeRecentOpen>["openFileDefault"];
   launchAppAsRoot: (desktopFile: string, appName: string, p: string) => Promise<void>;

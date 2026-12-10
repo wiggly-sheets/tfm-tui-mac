@@ -13,6 +13,7 @@ import { makeSettingModel } from "../ui/settings-model";
 import { makeSystemTheme } from "../ui/ui-system-theme";
 import { MENU_W } from "../ui/ui-menu";
 import { makeEscMenu } from "../ui/ui-settings";
+import { makeCommit } from "../ui/settings";
 import { makeRetheme } from "../ui/ui-retheme";
 import { scrollbarTrackColors } from "../ui/ui-boot-layout";
 import { sharedPluginEvents } from "../lib/plugin-events";
@@ -262,7 +263,12 @@ export const wireSettings = (deps: {
 
   // --- Settings model: row type + pure semantics live in ./settings.ts, the
   // row->config wiring in ./settings-model, the panel in ./ui-settings ---
-  const { settingGroups, pluginGroups } = makeSettingModel({
+  const {
+    settingGroups,
+    pluginGroups,
+    invalidate: invalidateSettingsCache,
+    enabledPluginCount,
+  } = makeSettingModel({
     config: core.config,
     state: core.state,
     // arrow wrappers: applyConfig/scheduleSaveConfig belong to the retheme wiring (TDZ)
@@ -355,6 +361,8 @@ export const wireSettings = (deps: {
     keybinds: (action) => core.config.keys[action] ?? [],
     settingGroups: () => settingGroups(),
     pluginGroups: () => pluginGroups(),
+    invalidateSettingsCache,
+    enabledPluginCount,
     reloadPlugins: () => plugins.reloadPlugins(),
     warn: (message, title) => chrome.notify(message, title ?? "tfm"),
     log: (message) => dlog(message),
@@ -380,7 +388,12 @@ export const wireRetheme = (deps: {
   // late clusters owning persistent floats — deferred arrows (TDZ): keymap
   // wires last, grid/grid-foundation own props/bulk-rename. Only read at
   // repaint time, long after the wiring settled.
-  getKeymap: () => { pick: { isOpen(): boolean; repaint(): void } };
+  getKeymap: () => {
+    pick: { isOpen(): boolean; repaint(): void };
+    // repaint optional for back-compat: ui-goto and ui-quicklook both export it now (see floatRepaints)
+    goToFolder: { isOpen(): boolean; repaint?: () => void };
+    quicklook: { isOpen(): boolean; repaint?: () => void };
+  };
   // [ui] vim: the binds merge live onto config.keys, so flipping the toggle
   // must re-merge AND persist. keymap wires last (TDZ) — it hands the merge
   // fn here as a getter, and the hook below runs it on every applyConfig (so
@@ -393,13 +406,16 @@ export const wireRetheme = (deps: {
   // --- Config application & persistence: lives in ./ui-retheme (rethemeChrome,
   // applyConfig, scheduleSaveConfig, live reload). Geometry rewrites go
   // through the core cell's setters — never bake them into consts. ---
-  // floats that persist while open (pick, conflict/yes-no, bulk-rename,
-  // props, progress): rethemeChrome repaints each open one by id when a
+  // floats that persist while open (pick, goto, quicklook, conflict/yes-no,
+  // bulk-rename, props, progress): rethemeChrome repaints each open one by id when a
   // theme switch lands underneath it — none of them rebuild on their own.
   // Getters (never captured handles): keymap wires last, same TDZ seam as
   // the settings model above.
   const floatRepaints: Array<{ isOpen(): boolean; repaint(): void }> = [
     { isOpen: () => getKeymap().pick.isOpen(), repaint: () => getKeymap().pick.repaint() },
+    // optional-call kept for back-compat: both widgets export repaint (ui-goto/ui-quicklook)
+    { isOpen: () => getKeymap().goToFolder.isOpen(), repaint: () => getKeymap().goToFolder.repaint?.() },
+    { isOpen: () => getKeymap().quicklook.isOpen(), repaint: () => getKeymap().quicklook.repaint?.() },
     { isOpen: () => fileops.conflict.isOpen(), repaint: () => fileops.conflict.repaint() },
     { isOpen: () => fileops.yesNo.isOpen(), repaint: () => fileops.yesNo.repaint() },
     { isOpen: () => getGridFoundation().bulkRename.isOpen(), repaint: () => getGridFoundation().bulkRename.repaint() },
@@ -470,6 +486,7 @@ export const wireRetheme = (deps: {
     fileMenuIsOpen: chrome.menu.isFileMenuOpen,
     renderFileMenu: chrome.menu.renderFileMenu,
     floatRepaints,
+    leafIds: () => core.panes.leafIds(),
     notify: chrome.notify,
     isTtyMode: core.isTtyMode,
     // toggling [ui] persist-undo persists the live stack (or clears the
@@ -539,5 +556,10 @@ export const wireRetheme = (deps: {
     },
   });
 
-  return retheme;
+  const commits = makeCommit({
+    config: core.config,
+    applyConfig: (fresh) => retheme.applyConfig(fresh),
+    scheduleSaveConfig: () => retheme.scheduleSaveConfig(),
+  });
+  return Object.assign({}, retheme, { commitUi: commits.commitUi, commitKeys: commits.commitKeys });
 };

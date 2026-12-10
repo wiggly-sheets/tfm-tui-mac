@@ -9,6 +9,7 @@ import { clearUndoJournal, readUndoJournal, saveUndoJournal } from "../fs/undo-j
 import { makeConflict, makeYesNo } from "../ui/ui-dialogs";
 import { makeProgress } from "../ui/ui-progress";
 import { makeFileOps } from "../fs/fileops";
+import { makeTransferSink } from "../fs/transfer";
 import { makeTerminal } from "../ui/ui-term";
 import { makeDefaultSudoExec } from "../fs/elevate";
 import { makeTrashOps, makeTrashConfirms } from "../fs/trashops";
@@ -141,6 +142,7 @@ export const wireFileops = (deps: {
     notify: chrome.notify,
     home,
     refreshCutVisuals: gridFoundation.refreshCutVisuals,
+    platform: process.platform,
     ensureSudo,
     sudoExec,
     log: (msg) => dlog(msg),
@@ -182,7 +184,7 @@ export const wireFileops = (deps: {
     // state + toast transfers use (pause/cancel included). Flags reset at
     // start so a stale cancel from an earlier op can't abort the delete.
     deleteProgress: {
-      sink: fileops.progressSink,
+      sink: makeTransferSink(progress.prog, progress),
       counting: (files) => {
         const p = progress.prog;
         p.counting = true;

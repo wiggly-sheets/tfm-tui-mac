@@ -16,6 +16,7 @@ const mkCtx = (calls: string[], over: Partial<BootCtx> = {}): BootCtx => ({
   },
   loadSystemPlaces: async () => {
     calls.push("places");
+    return { userDirs: [], bookmarks: [], mounts: [], network: [] };
   },
   renderAll: () => {
     calls.push("render");
@@ -44,6 +45,20 @@ describe("runBoot", () => {
     // globs2 and places overlap (independent, both only precede renderAll); their
     // pushes land in call order since both stubs record synchronously.
     expect(calls).toEqual(["resolution", "layout", "globs2", "places", "session", "render", "hygiene", "search"]);
+  });
+
+  test("renderAll receives the loadSystemPlaces snapshot", async () => {
+    const sent = { userDirs: [], bookmarks: [], mounts: [], network: [] };
+    let seen: unknown;
+    await runBoot(
+      mkCtx([], {
+        loadSystemPlaces: async () => sent,
+        renderAll: (sys) => {
+          seen = sys;
+        },
+      }),
+    );
+    expect(seen).toBe(sent);
   });
 
   test("quiet boot: no debug trace, no launch toast", async () => {

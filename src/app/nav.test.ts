@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { initialAppState, makeNav, makeSessionSync, type AppState } from "./nav";
 import { makeTabs } from "./tabs";
 import { RECENT_URI } from "../fs/uri";
+import { paneIdOf, paneIndexOf, type PaneId } from "./layout";
 
 const mkState = (cwd: string): AppState => ({
   cwd,
@@ -38,13 +39,30 @@ const settleUntil = async (cond: () => boolean, ms = 3000): Promise<void> => {
   throw new Error("settleUntil timeout");
 };
 
+const fsIO = {
+  isDir: (p: string) => {
+    try {
+      return statSync(p).isDirectory();
+    } catch {
+      return false;
+    }
+  },
+  isFile: (p: string) => {
+    try {
+      return statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  },
+};
+
 describe("makeNav", () => {
   test("goBack/goFwd move histIdx and repaint only when possible", () => {
     const st = mkState("/a");
     st.history = ["/a", "/b", "/c"];
     st.histIdx = 0;
     const { calls, hooks } = mkHooks();
-    const nav = makeNav(st, hooks);
+    const nav = makeNav(st, hooks, fsIO);
     nav.goBack();
     expect(st.histIdx).toBe(0);
     expect(calls).toEqual([]);
@@ -60,7 +78,7 @@ describe("makeNav", () => {
     const st = mkState("/a");
     st.history = ["/a", "/b"];
     st.histIdx = 0;
-    const nav = makeNav(st, mkHooks().hooks);
+    const nav = makeNav(st, mkHooks().hooks, fsIO);
     expect(nav.canBack()).toBe(false);
     expect(nav.canFwd()).toBe(true);
     st.histIdx = 1;
@@ -72,7 +90,7 @@ describe("makeNav", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-nav-"));
     const st = mkState("/elsewhere");
     const { calls, hooks } = mkHooks();
-    const nav = makeNav(st, hooks);
+    const nav = makeNav(st, hooks, fsIO);
     nav.navigate(dir);
     expect(st.history).toEqual(["/elsewhere", dir]);
     expect(st.histIdx).toBe(1);
@@ -83,7 +101,7 @@ describe("makeNav", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-nav-"));
     const st = mkState(dir);
     const { calls, hooks } = mkHooks();
-    const nav = makeNav(st, hooks);
+    const nav = makeNav(st, hooks, fsIO);
     nav.navigate(path.join(dir, "sub", ".."));
     expect(st.history).toEqual([dir]);
     expect(calls).toEqual(["exitPathEdit", "closeFileMenu", "render"]);
@@ -95,7 +113,7 @@ describe("makeNav", () => {
     writeFileSync(file, "x");
     const st = mkState(dir);
     const { calls, hooks } = mkHooks();
-    const nav = makeNav(st, hooks);
+    const nav = makeNav(st, hooks, fsIO);
     nav.navigate(file);
     nav.navigate(path.join(dir, "nope"));
     expect(st.history).toEqual([dir]);
@@ -111,7 +129,7 @@ describe("makeNav", () => {
     st.history = ["/start", a];
     st.histIdx = 1;
     const { hooks } = mkHooks();
-    const nav = makeNav(st, hooks);
+    const nav = makeNav(st, hooks, fsIO);
     nav.goBack();
     expect(st.histIdx).toBe(0);
     nav.navigate(b);
@@ -122,7 +140,7 @@ describe("makeNav", () => {
   test("virtual place: re-entering the current one only repaints, entering from elsewhere pushes", () => {
     const st = mkState(RECENT_URI);
     const { calls, hooks } = mkHooks();
-    const nav = makeNav(st, hooks);
+    const nav = makeNav(st, hooks, fsIO);
     nav.navigate(RECENT_URI);
     expect(st.history).toEqual([RECENT_URI]);
     expect(calls).toEqual(["exitPathEdit", "closeFileMenu", "render"]);
@@ -138,7 +156,7 @@ describe("makeNav", () => {
     st.histIdx = 2;
     const { hooks } = mkHooks();
     const seen: string[] = [];
-    const nav = makeNav(st, { ...hooks, onNavigate: (d) => seen.push(d) });
+    const nav = makeNav(st, { ...hooks, onNavigate: (d) => seen.push(d) }, fsIO);
     nav.goBack();
     expect(seen).toEqual(["/b"]);
     nav.goBack();
@@ -155,7 +173,7 @@ describe("makeNav", () => {
     const st = mkState(RECENT_URI);
     const { hooks } = mkHooks();
     const seen: string[] = [];
-    const nav = makeNav(st, { ...hooks, onNavigate: (d) => seen.push(d) });
+    const nav = makeNav(st, { ...hooks, onNavigate: (d) => seen.push(d) }, fsIO);
     nav.navigate(RECENT_URI); // no-op re-enter
     expect(seen).toEqual([]);
     nav.navigate("starred://");
@@ -169,7 +187,7 @@ describe("makeNav", () => {
     const st = mkState(dir);
     const { hooks } = mkHooks();
     const seen: string[] = [];
-    const nav = makeNav(st, { ...hooks, onSyncFollow: (d) => seen.push(d) });
+    const nav = makeNav(st, { ...hooks, onSyncFollow: (d) => seen.push(d) }, fsIO);
     // no-op re-enter: no follow
     nav.navigate(path.join(sub, ".."));
     expect(seen).toEqual([]);
@@ -206,8 +224,8 @@ describe("makeNav", () => {
       closeFileMenuIfOpen: () => {},
       onSyncFollow: (d: string) => seen.push(`${owner}->${d}`),
     });
-    const navA = makeNav(stA, mkFollowHook("A"));
-    const navB = makeNav(stB, mkFollowHook("B"));
+    const navA = makeNav(stA, mkFollowHook("A"), fsIO);
+    const navB = makeNav(stB, mkFollowHook("B"), fsIO);
     navA.navigate(b);
     expect(seen).toEqual([`A->${b}`]);
     expect(stA.history).toEqual([a, b]);
@@ -224,34 +242,42 @@ describe("makeSessionSync", () => {
     makeTabs(b, { onChanged() {}, status() {}, quit() {} }),
   ];
 
-  const mkCtx = (models: ReturnType<typeof mkModels>, paneRef: { v: 0 | 1 }, config: any, isVirtualCwd = () => false) =>
-    makeSessionSync({
-      paneTabs: () => [
-        { tabs: models[0]!.list, activeTab: models[0]!.active },
-        { tabs: models[1]!.list, activeTab: models[1]!.active },
-      ],
-      syncTabsFromState: () => {
-        models[0]!.syncTabFromState();
-        models[1]!.syncTabFromState();
-      },
-      adoptPaneTabs: (pane, tabs, activeTab) => models[pane]!.adoptTabs(tabs, activeTab),
-      adoptDefaultTabs: () => {
-        models[0]!.adoptTab();
-        models[1]!.adoptTab();
-      },
-      activePane: () => paneRef.v,
-      setActivePane: (i) => {
-        paneRef.v = i;
-      },
-      config,
-      isVirtualCwd,
-    });
+  const mkCtx = (
+    models: ReturnType<typeof mkModels>,
+    paneRef: { v: PaneId },
+    config: any,
+    isVirtualCwd = () => false,
+  ) => {
+    const ensured: PaneId[] = [];
+    return {
+      ensured,
+      ...makeSessionSync({
+        paneTabs: () => models.map((m, i) => ({ id: paneIdOf(i), tabs: m.list, activeTab: m.active })),
+        syncTabsFromState: () => {
+          for (const m of models) m.syncTabFromState();
+        },
+        adoptPaneTabs: (pane, tabs, activeTab) => models[paneIndexOf(pane)]!.adoptTabs(tabs, activeTab),
+        ensurePane: (id) => {
+          ensured.push(id);
+        },
+        adoptDefaultTabs: () => {
+          for (const m of models) m.adoptTab();
+        },
+        activePane: () => paneRef.v,
+        setActivePane: (id) => {
+          paneRef.v = id;
+        },
+        config,
+        isVirtualCwd,
+      }),
+    };
+  };
 
   test("restoreSession off by config flag: state untouched", () => {
     const a = mkState("/a");
     const b = mkState("/b");
     const models = mkModels(a, b);
-    const { restoreSession } = mkCtx(models, { v: 0 }, { ui: { restoreSession: false } });
+    const { restoreSession } = mkCtx(models, { v: "p0" }, { ui: { restoreSession: false } });
     restoreSession();
     expect(a.history).toEqual(["/a"]);
     expect(models[0]!.list.length).toBe(1);
@@ -276,13 +302,13 @@ describe("makeSessionSync", () => {
       const a = mkState("/a");
       const b = mkState("/b");
       const models = mkModels(a, b);
-      const paneRef: { v: 0 | 1 } = { v: 0 };
+      const paneRef: { v: PaneId } = { v: "p0" };
       const { restoreSession } = mkCtx(models, paneRef, { ui: { restoreSession: true, dualPane: true } });
       restoreSession();
       expect(a.history).toBe(models[0]!.list[0]!.history);
       expect(a.history).toEqual([dir]);
       expect(b.history).toEqual([os.tmpdir()]);
-      expect(paneRef.v).toBe(1);
+      expect(paneRef.v).toBe("p1");
     } finally {
       delete process.env.XDG_STATE_HOME;
     }
@@ -305,21 +331,50 @@ describe("makeSessionSync", () => {
         }),
       );
       const models = mkModels(mkState("/a"), mkState("/b"));
-      const paneRef: { v: 0 | 1 } = { v: 1 };
+      const paneRef: { v: PaneId } = { v: "p1" };
       const { restoreSession } = mkCtx(models, paneRef, { ui: { restoreSession: true, dualPane: false } });
       restoreSession();
-      expect(paneRef.v).toBe(0);
+      expect(paneRef.v).toBe("p0");
     } finally {
       delete process.env.XDG_STATE_HOME;
     }
   });
 
+  test("restoreSession ensures a leaf for p2, adopts all three panes, and focuses p2", () => {
+    const stateDir = mkdtempSync(path.join(os.tmpdir(), "tfm-sess-3-"));
+    const dirs = [0, 1, 2].map(() => mkdtempSync(path.join(os.tmpdir(), "tfm-sess-3-cwd-")));
+    process.env.XDG_STATE_HOME = stateDir;
+    try {
+      mkdirSync(path.join(stateDir, "tfm"), { recursive: true });
+      writeFileSync(
+        path.join(stateDir, "tfm", "session.json"),
+        JSON.stringify({
+          panes: dirs.map((d, i) => ({ id: `p${i}`, tabs: [{ history: [d], histIdx: 0 }], activeTab: 0 })),
+          activePane: "p2",
+        }),
+      );
+      const states = dirs.map((_, i) => mkState(`/s${i}`));
+      const models = mkModels(states[0]!, states[1]!);
+      models.push(makeTabs(states[2]!, { onChanged() {}, status() {}, quit() {} }));
+      const paneRef: { v: PaneId } = { v: "p0" };
+      const { restoreSession, ensured } = mkCtx(models, paneRef, { ui: { restoreSession: true, dualPane: true } });
+      restoreSession();
+      // only ids past the boot pair get ensured; p0/p1 already exist at boot
+      expect(ensured).toEqual(["p2"]);
+      expect(states[0]!.history).toEqual([dirs[0]!]);
+      expect(states[1]!.history).toEqual([dirs[1]!]);
+      expect(states[2]!.history).toEqual([dirs[2]!]);
+      expect(paneRef.v).toBe("p2");
+    } finally {
+      delete process.env.XDG_STATE_HOME;
+    }
+  });
   test("scheduleSaveSession writes both pane tab lists after the debounce window", async () => {
     const stateDir = mkdtempSync(path.join(os.tmpdir(), "tfm-sess-save-"));
     process.env.XDG_STATE_HOME = stateDir;
     try {
       const models = mkModels(mkState("/a"), mkState("/b"));
-      const { scheduleSaveSession } = mkCtx(models, { v: 0 }, { ui: { restoreSession: false } });
+      const { scheduleSaveSession } = mkCtx(models, { v: "p0" }, { ui: { restoreSession: false } });
       scheduleSaveSession();
       const file = path.join(stateDir, "tfm", "session.json");
       await settleUntil(() => {
@@ -340,7 +395,7 @@ describe("makeSessionSync", () => {
     process.env.XDG_STATE_HOME = stateDir;
     try {
       const models = mkModels(mkState("recent://"), mkState("recent://"));
-      const { scheduleSaveSession } = mkCtx(models, { v: 0 }, { ui: { restoreSession: false } }, () => true);
+      const { scheduleSaveSession } = mkCtx(models, { v: "p0" }, { ui: { restoreSession: false } }, () => true);
       scheduleSaveSession();
       await new Promise((r) => setTimeout(r, 550));
       let threw = false;

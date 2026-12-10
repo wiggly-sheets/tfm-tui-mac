@@ -53,7 +53,7 @@ export const wireGridFoundation = (deps: {
     () => getMap(selections, core.panes.activeId).tileRefs as Map<string, SelTileRef>,
   );
   const selection = activeFacade(() => getMap(selections, core.panes.activeId), {
-    tileRefs: activeTileRefs as unknown,
+    tileRefs: activeTileRefs,
   });
 
   // cut/copy/paste dimming must repaint in EVERY pane (a path can be visible on

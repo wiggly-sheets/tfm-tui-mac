@@ -29,7 +29,6 @@ import {
   cyclePane,
   defaultTree,
   findLeaf,
-  indexFromId,
   leafIds,
   moveActiveTo,
   paneColId,
@@ -181,8 +180,7 @@ export const wireCore = (deps: {
   // --- App state & history: a layout TREE of N panes, each an independent
   // AppState. `state` is a stable facade over the ACTIVE leaf's AppState, so
   // every existing `core.state` consumer keeps reading/writing the active view.
-  // The legacy 0|1 index (`panes.active`) mirrors the active leaf's id for the
-  // default 2-pane tree — it is a shim, not the canonical identifier.
+  // `activeId` (a PaneId) is the ONE identifier — no 0|1 index is derived.
   // [ui] dual-pane chooses the INITIAL tree (2 leaves vs 1); it does not prevent
   // later splits. leafIds() is the render source of truth.
   const home = os.homedir();
@@ -191,18 +189,16 @@ export const wireCore = (deps: {
     ["p0", initialAppState(config, process.cwd(), deps.pendingSelect ?? null)],
     ["p1", initialAppState(config, process.cwd())],
   ]);
-  // legacy 2-tuple shim (p0/p1) — indexed by 0|1 where the leaf exists
-  const statesShim: [AppState, AppState] = [
-    stateMap.get("p0") ?? initialAppState(config, process.cwd(), deps.pendingSelect ?? null),
-    stateMap.get("p1") ?? initialAppState(config, process.cwd()),
-  ];
-
   let activeId: PaneId = "p0";
   const setActiveId = (id: PaneId): void => {
     if (!findLeaf(layout.current, id)) return;
     activeId = id;
   };
-  const activeStateFor = (): AppState => stateMap.get(activeId) ?? statesShim[0];
+  // last resort for an active id with no state (never in practice: split and
+  // setTree seed one per leaf). Stable object, so a write through the facade
+  // sticks instead of landing on a throwaway.
+  const orphanState = initialAppState(config, process.cwd());
+  const activeStateFor = (): AppState => stateMap.get(activeId) ?? orphanState;
 
   // --- Pane lifecycle fan-out: splitPane/closePane mutate the tree, then ping
   // every listener so each wiring can create/dispose its per-leaf widgets. The
@@ -221,14 +217,9 @@ export const wireCore = (deps: {
       return layout.current;
     },
     stateMap,
-    states: statesShim,
-    get active(): 0 | 1 {
-      return indexFromId(activeId);
-    },
     get activeId(): PaneId {
       return activeId;
     },
-    setActivePane: (i: 0 | 1): void => setActiveId(i === 0 ? "p0" : "p1"),
     setActiveId,
     togglePane: (): void => {
       const ids = leafIds(layout.current);
@@ -293,8 +284,7 @@ export const wireCore = (deps: {
 
   // --- Grid scroll containers — assigned during boot (buildLayout step), one
   // per leaf. `scrollerRef` stays the active pane's live ref for the same
-  // facade reason as `state`. The legacy `scrollerRefs` tuple (p0/p1) is kept
-  // for callers that still index by 0|1.
+  // facade reason as `state`.
   const scrollerRefs = new Map<PaneId, { current: ScrollBoxRenderable | null }>();
   for (const id of leafIds(layout.current)) scrollerRefs.set(id, { current: null });
   const scrollerRef = {
@@ -305,11 +295,6 @@ export const wireCore = (deps: {
       scrollerRefs.set(activeId, { current: v });
     },
   };
-  // legacy p0/p1 tuple shim (still indexed by 0|1 in some callers)
-  const legacyScrollerRefs: [{ current: ScrollBoxRenderable | null }, { current: ScrollBoxRenderable | null }] = [
-    scrollerRefs.get("p0") ?? { current: null },
-    scrollerRefs.get("p1") ?? { current: null },
-  ];
 
   // --- Virtual places: Recent (freedesktop recently-used.xbel) & Starred.
   // URI/XDG primitives live in ./uri.
@@ -364,13 +349,11 @@ export const wireCore = (deps: {
       const other = ids.find((id) => id !== activeId) ?? activeId;
       return stateMap.get(other) ?? activeStateFor();
     },
-    setActivePane: (i: 0 | 1) => panes.setActivePane(i),
     setActiveId,
     togglePane: () => panes.togglePane(),
     refreshPaneFocus,
     scrollerRef,
     scrollerRefs,
-    scrollerRefsLegacy: legacyScrollerRefs,
     isVirtualCwd,
     inTrashView,
     isCutKey,

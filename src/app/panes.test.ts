@@ -1,49 +1,67 @@
 import { describe, expect, test } from "bun:test";
+import { paneIdOf, paneIndexOf } from "./layout";
 import {
   activeFacade,
   activeMapFacade,
-  activeState,
   currentViewSlot,
+  getMap,
   makeLeafRegistry,
-  makePanePair,
   mergedMapFacade,
   nextViewSlot,
-  otherState,
   pluginViewIdOf,
   pointPaneAt,
-  setActivePane,
   setPluginViewId,
-  togglePane,
   viewCycle,
   viewModeFor,
 } from "./panes";
 
-describe("pane pair", () => {
-  test("starts on the first pane with both states held independently", () => {
-    const p = makePanePair({ cwd: "/a" }, { cwd: "/b" });
-    expect(p.active).toBe(0);
-    expect(activeState(p).cwd).toBe("/a");
-    expect(otherState(p).cwd).toBe("/b");
-  });
+// A two-slot stand-in for the app's per-leaf state map: the facades below are
+// generic, so the tests exercise them over plain local objects.
+const twoStates = <T>(first: T, second: T) => {
+  let active: 0 | 1 = 0;
+  return {
+    states: [first, second] as [T, T],
+    activeState: (): T => (active === 0 ? first : second),
+    toggle: (): void => {
+      active = active === 0 ? 1 : 0;
+    },
+    set: (i: 0 | 1): void => {
+      active = i;
+    },
+  };
+};
 
-  test("setActivePane selects a pane; toggling flips between them", () => {
-    const p = makePanePair("left", "right");
-    setActivePane(p, 1);
-    expect(activeState(p)).toBe("right");
-    expect(otherState(p)).toBe("left");
-    togglePane(p);
-    expect(activeState(p)).toBe("left");
-    togglePane(p);
-    expect(activeState(p)).toBe("right");
+describe("pane id <-> index helpers", () => {
+  test("paneIndexOf parses p<n> ids and rejects others", () => {
+    expect(paneIndexOf("p0")).toBe(0);
+    expect(paneIndexOf("p1")).toBe(1);
+    expect(paneIndexOf("p12")).toBe(12);
+    expect(paneIndexOf("foo")).toBe(-1);
   });
-
-  test("mutating the active state does not touch the other pane", () => {
-    const p = makePanePair({ cwd: "/a" }, { cwd: "/b" });
-    activeState(p).cwd = "/a/sub";
-    expect(otherState(p).cwd).toBe("/b");
+  test("paneIdOf inverts the index", () => {
+    expect(paneIdOf(0)).toBe("p0");
+    expect(paneIdOf(3)).toBe("p3");
   });
 });
 
+describe("getMap", () => {
+  test("returns stored falsy values instead of treating them as missing", () => {
+    const m = new Map<string, unknown>([
+      ["zero", 0],
+      ["empty", ""],
+      ["no", false],
+      ["nil", null],
+    ]);
+    expect(getMap(m, "zero")).toBe(0);
+    expect(getMap(m, "empty")).toBe("");
+    expect(getMap(m, "no")).toBe(false);
+    expect(getMap(m, "nil")).toBeNull();
+  });
+
+  test("throws only for a genuinely absent key", () => {
+    expect(() => getMap(new Map<string, number>(), "nope")).toThrow("missing map entry nope");
+  });
+});
 describe("pointPaneAt", () => {
   test("moves a pane's active tab to a dir with fresh one-entry history", () => {
     const dst = { cwd: "/boot", history: ["/boot", "/boot/stale"], histIdx: 1 };
@@ -56,19 +74,19 @@ describe("pointPaneAt", () => {
 
 describe("active facade", () => {
   test("reads and writes follow the active pane", () => {
-    const p = makePanePair({ cwd: "/a", n: 1 }, { cwd: "/b", n: 2 });
-    const f = activeFacade(() => activeState(p));
+    const p = twoStates({ cwd: "/a", n: 1 }, { cwd: "/b", n: 2 });
+    const f = activeFacade(() => p.activeState());
     expect(f.cwd).toBe("/a");
     f.cwd = "/a2";
     expect(p.states[0].cwd).toBe("/a2");
     expect(p.states[1].cwd).toBe("/b");
-    togglePane(p);
+    p.toggle();
     expect(f.cwd).toBe("/b");
     expect(f.n).toBe(2);
   });
 
   test("methods are bound to the real target, not the facade", () => {
-    const p = makePanePair(
+    const p = twoStates(
       {
         v: 10,
         read(this: { v: number }) {
@@ -82,14 +100,14 @@ describe("active facade", () => {
         },
       },
     );
-    const f = activeFacade(() => activeState(p));
+    const f = activeFacade(() => p.activeState());
     expect(f.read()).toBe(10);
-    togglePane(p);
+    p.toggle();
     expect(f.read()).toBe(20);
   });
 
   test("a method reference captured before a pane switch stays pane-live", () => {
-    const p = makePanePair(
+    const p = twoStates(
       {
         v: 10,
         read(this: { v: number }) {
@@ -103,20 +121,20 @@ describe("active facade", () => {
         },
       },
     );
-    const f = activeFacade(() => activeState(p));
+    const f = activeFacade(() => p.activeState());
     // captured once at construction-time object build (bandCtx/menu/dnd)
     const read = f.read as () => number;
     expect(read()).toBe(10);
-    togglePane(p);
+    p.toggle();
     expect(read()).toBe(20);
   });
 
   test("overrides return a stable live value regardless of active pane", () => {
     const live = new Map<string, unknown>([["fixed", true]]);
-    const p = makePanePair({ tile: new Map<string, unknown>() }, { tile: new Map<string, unknown>() });
-    const f = activeFacade(() => activeState(p), { tile: live });
+    const p = twoStates({ tile: new Map<string, unknown>() }, { tile: new Map<string, unknown>() });
+    const f = activeFacade(() => p.activeState(), { tile: live });
     expect(f.tile).toBe(live);
-    togglePane(p);
+    p.toggle();
     expect(f.tile).toBe(live);
   });
 });
@@ -125,34 +143,34 @@ describe("active map facade", () => {
   test("forwards all map operations to the active pane's map", () => {
     const a = new Map<string, number>([["x", 1]]);
     const b = new Map<string, number>([["y", 2]]);
-    const p = makePanePair(a, b);
-    const f = activeMapFacade(() => activeState(p));
+    const p = twoStates(a, b);
+    const f = activeMapFacade(() => p.activeState());
     expect(f.get("x")).toBe(1);
     expect(f.size).toBe(1);
     expect([...f.keys()]).toEqual(["x"]);
     f.set("z", 9);
     expect(a.get("z")).toBe(9);
-    togglePane(p);
+    p.toggle();
     expect(f.get("y")).toBe(2);
     expect(f.has("x")).toBe(false);
     expect([...f.keys()]).toEqual(["y"]);
   });
 
   test("forEach and iteration see the active pane after a switch", () => {
-    const p = makePanePair(
+    const p = twoStates(
       new Map([["a", 1]]),
       new Map([
         ["b", 2],
         ["c", 3],
       ]),
     );
-    const f = activeMapFacade(() => activeState(p));
+    const f = activeMapFacade(() => p.activeState());
     const seen: string[] = [];
     f.forEach((_v, k) => {
       seen.push(k);
     });
     expect(seen).toEqual(["a"]);
-    togglePane(p);
+    p.toggle();
     seen.length = 0;
     f.forEach((_v, k) => {
       seen.push(k);

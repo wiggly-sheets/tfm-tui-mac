@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { makeKeyRouter, type KeyRouterCtx } from "./keymap";
-import { makeSelection, type SelectionCtx } from "./selection";
+import { makeSelection, type Selection, type SelectionCtx } from "./selection";
 import { defaultConfig } from "../config/config-schema";
+import { isAppBundle, isDarwin } from "../fs/darwin";
 
 const COLORS: any = {
   bg: "#111111",
@@ -35,11 +36,33 @@ const makeSelectionForTest = () => {
 
 type Harness = ReturnType<typeof makeHarness>;
 
-const makeHarness = (over: Partial<KeyRouterCtx> = {}) => {
+// mutable state the tests poke, shared with the ctx factory below
+type FakeDeps = {
+  calls: string[];
+  selection: Selection;
+  state: KeyRouterCtx["state"];
+  escMenuState: { open: boolean; capturing: boolean };
+  places: Array<{ selected: boolean; place: any }>;
+  binds: Record<string, string[]>;
+  pickState: { open: boolean };
+  bulkState: { open: boolean };
+  typeToSearch: { on: boolean };
+};
+
+// Per-test overrides: a whole surface may be patched field-by-field
+// (Partial), scalars/functions/arrays replace wholesale. makeHarness
+// deep-merges one level so a partial surface keeps the fake's other members.
+type SurfaceOverride<T> = T extends (...args: never[]) => never
+  ? T
+  : T extends readonly unknown[]
+    ? T
+    : T extends object
+      ? Partial<T>
+      : T;
+type RouterCtxOverride = { [K in keyof KeyRouterCtx]?: SurfaceOverride<KeyRouterCtx[K]> };
+
+const makeHarness = (over: RouterCtxOverride = {}) => {
   const calls: string[] = [];
-  const rec = (name: string) => () => {
-    calls.push(name);
-  };
   const selection = makeSelectionForTest();
   const seedTiles = (keys: string[]) => {
     selection.setFocusKeys(keys);
@@ -59,7 +82,7 @@ const makeHarness = (over: Partial<KeyRouterCtx> = {}) => {
 
   const state = { cwd: "/tmp/tfm-kb/sub", showHidden: false };
   const escMenuState = { open: false, capturing: false };
-  let typeToSearchOn = true;
+  const typeToSearch = { on: true };
   const places = [
     { selected: false, place: { path: "/home" } as any },
     { selected: false, place: { path: "/media/usb", mountDevice: "sdb1" } as any },
@@ -67,146 +90,18 @@ const makeHarness = (over: Partial<KeyRouterCtx> = {}) => {
   const binds: Record<string, string[]> = structuredClone(defaultConfig.keys);
   const pickState = { open: false };
   const bulkState = { open: false };
+  const deps: FakeDeps = { calls, selection, state, escMenuState, places, binds, pickState, bulkState, typeToSearch };
 
-  const ctx: KeyRouterCtx = {
-    byId: () => undefined,
-    state,
-    keybinds: (action) => binds[action] ?? [],
-    quit: rec("quit"),
-    restart: rec("restart"),
-    conflict: { isOpen: () => false, closeConflict: (p) => calls.push(`conflict:close:${p}`) },
-    yesNo: {
-      isOpen: () => false,
-      close: rec("yesno:close"),
-      moveFocus: (d) => calls.push(`yesno:move:${d}`),
-      submit: rec("yesno:submit"),
-    },
-    typeToSearchEnabled: () => typeToSearchOn,
-    enableTypeToSearch: () => {
-      typeToSearchOn = true;
-      calls.push("search:enable");
-    },
-    cycleSort: rec("sort:cycle"),
-    reverseSort: rec("sort:reverse"),
-    isRenaming: () => false,
-    propsIsOpen: () => false,
-    closeProps: rec("props:close"),
-    escMenu: {
-      isOpen: () => escMenuState.open,
-      closeMenu: () => {
-        escMenuState.open = false;
-        calls.push("escmenu:close");
-      },
-      toggleHelp: () => {
-        calls.push("escmenu:help");
-      },
-      moveMenu: (d) => calls.push(`escmenu:move:${d}`),
-      adjustSelectedSetting: (d) => calls.push(`escmenu:adjust:${d}`),
-      menuActivate: rec("escmenu:activate"),
-      menuTab: () => calls.push("escmenu:tab"),
-      openMenu: () => {
-        escMenuState.open = true;
-        calls.push("escmenu:open");
-      },
-      captureKey: (e) => {
-        if (!escMenuState.capturing) return false;
-        if (e.name === "escape") escMenuState.capturing = false;
-        calls.push(`capture:${e.name}`);
-        return true;
-      },
-    },
-    termOwnsKeyboard: () => false,
-    pathEditMode: () => false,
-    pathInputVisible: () => false,
-    searchVisible: () => false,
-    searchQuery: () => "",
-    clearSearch: rec("search:clear"),
-    exitPathEdit: rec("pathedit:exit"),
-    beginTypeToSearch: (ch) => calls.push(`search:begin:${ch}`),
-    renderGrid: rec("renderGrid"),
-    renderPreview: rec("renderPreview"),
-    renderAll: rec("renderAll"),
-    selection,
-    placesHost: places,
-    normalizePlaces: rec("places:normalize"),
-    mountDevice: (d) => calls.push(`mount:${d}`),
-    navigate: (dir) => calls.push(`navigate:${dir}`),
-    goBack: rec("back"),
-    goFwd: rec("fwd"),
-    openFileDefault: (p) => calls.push(`open:${p}`),
-    home: "/home/u",
-    getFileMenuState: () => null,
-    closeFileMenu: rec("fmenu:close"),
-    renderFileMenu: rec("fmenu:render"),
-    openFileSubmenu: rec("fmenu:sub-open"),
-    closeFileSubmenu: rec("fmenu:sub-close"),
-    moveFileSubmenu: rec("fmenu:sub-move"),
-    activateFileSubmenu: rec("fmenu:sub-activate"),
-    nextTab: rec("tab:next"),
-    prevTab: rec("tab:prev"),
-    newTab: rec("tab:new"),
-    closeTab: rec("tab:close"),
-    inTrashView: () => false,
-    confirmDeleteForever: (ps) => calls.push(`deleteForever:${ps.join(",")}`),
-    trashPaths: (ps) => {
-      calls.push(`trash:${ps.join(",")}`);
-      return Promise.resolve();
-    },
-    restoreFromTrash: (ps) => {
-      calls.push(`restore:${ps.join(",")}`);
-      return Promise.resolve();
-    },
-    startInlineRename: (p) => calls.push(`rename:${p}`),
-    startInlineCreate: (k) => calls.push(`create:${k}`),
-    startBulkRename: (ps) => calls.push(`bulkopen:${ps.join(",")}`),
-    bulkRename: {
-      isOpen: () => bulkState.open,
-      handleKey: (e) => calls.push(`bulk:${e.name}`),
-    },
-    openProperties: (ps) => calls.push(`props:${ps.join(",")}`),
-    enterPathEdit: rec("pathedit:enter"),
-    openGoToFolder: rec("gotofolder:open"),
-    openTerminal: rec("term:open"),
-    connectServer: rec("connect:server"),
-    togglePreview: rec("preview:toggle"),
-    toggleInfoSidebar: rec("info:toggle"),
-    toggleSidebar: rec("sidebar:toggle"),
-    nextTheme: rec("theme:next"),
-    nextKeymap: rec("keymap:next"),
-    toggleViewMode: rec("view:toggle"),
-    zoomTiles: (d) => calls.push(`zoom:${d}`),
-    toggleDualPane: rec("pane:toggle-dual"),
-    toggleSyncBrowsing: rec("pane:toggle-sync"),
-    splitPaneHorizontal: rec("pane:split-h"),
-    splitPaneVertical: rec("pane:split-v"),
-    closePane: rec("pane:close"),
-    presetSingle: rec("preset:single"),
-    presetTwoCol: rec("preset:2col"),
-    presetTwoRow: rec("preset:2row"),
-    presetThreePane: rec("preset:3pane"),
-    refreshFolder: rec("folder:refresh"),
-    switchPane: rec("pane:switch"),
-    focusPaneLeft: rec("pane:focus-left"),
-    focusPaneRight: rec("pane:focus-right"),
-    focusPaneUp: rec("pane:focus-up"),
-    focusPaneDown: rec("pane:focus-down"),
-    copyToOtherPane: rec("pane:copy"),
-    moveToOtherPane: rec("pane:move"),
-    setClipboard: (mode, items) => calls.push(`clip:${mode}:${items.length}`),
-    duplicate: (paths) => calls.push(`duplicate:${paths.join(",")}`),
-    isVirtualCwd: () => false,
-    pasteSmart: (d) => calls.push(`paste:${d}`),
-    notify: (m, t, l) => calls.push(`notify:${t}:${l}:${m}`),
-    undoLast: rec("undo"),
-    redoLast: rec("redo"),
-    pick: {
-      isOpen: () => pickState.open,
-      handleKey: (e) => {
-        calls.push(`pick:${e.name}`);
-      },
-    },
-    ...over,
-  };
+  const base = fakeRouterCtx(deps);
+  const ctx: KeyRouterCtx = { ...base };
+  for (const [k, v] of Object.entries(over)) {
+    const cur = (base as Record<string, unknown>)[k];
+    const nxt = v as unknown;
+    (ctx as Record<string, unknown>)[k] =
+      nxt && typeof nxt === "object" && !Array.isArray(nxt) && cur && typeof cur === "object" && !Array.isArray(cur)
+        ? { ...(cur as object), ...(nxt as object) }
+        : nxt;
+  }
   const router = makeKeyRouter(ctx);
   const key = (
     name: string,
@@ -234,7 +129,208 @@ const makeHarness = (over: Partial<KeyRouterCtx> = {}) => {
     pickState,
     bulkState,
     setTypeToSearch: (v: boolean) => {
-      typeToSearchOn = v;
+      typeToSearch.on = v;
+    },
+  };
+};
+
+// One fake router ctx: every required capability, recorded into `calls`.
+// Overrides patch single surface fields in makeHarness (deep-merged one
+// level, so a partial surface like { props: { isOpen } } keeps the fake's
+// other members), so a new required ctx field lands here once instead of
+// in every test.
+const fakeRouterCtx = (d: FakeDeps): KeyRouterCtx => {
+  const { calls } = d;
+  const rec = (name: string) => () => {
+    calls.push(name);
+  };
+  return {
+    byId: () => undefined,
+    state: d.state,
+    keybinds: (action) => d.binds[action] ?? [],
+    quit: rec("quit"),
+    restart: rec("restart"),
+    notify: (m, t, l) => calls.push(`notify:${t}:${l}:${m}`),
+    log: (m) => calls.push(`log:${m}`),
+    conflict: {
+      isOpen: () => false,
+      closeConflict: (p) => calls.push(`conflict:close:${p}`),
+      moveFocus: (d) => calls.push(`conflict:move:${d}`),
+      submit: () => calls.push("conflict:submit"),
+    },
+    yesNo: {
+      isOpen: () => false,
+      close: rec("yesno:close"),
+      moveFocus: (d) => calls.push(`yesno:move:${d}`),
+      submit: rec("yesno:submit"),
+    },
+    escMenu: {
+      isOpen: () => d.escMenuState.open,
+      closeMenu: () => {
+        d.escMenuState.open = false;
+        calls.push("escmenu:close");
+      },
+      toggleHelp: () => {
+        calls.push("escmenu:help");
+      },
+      moveMenu: (d) => calls.push(`escmenu:move:${d}`),
+      adjustSelectedSetting: (d) => calls.push(`escmenu:adjust:${d}`),
+      menuActivate: rec("escmenu:activate"),
+      menuTab: () => calls.push("escmenu:tab"),
+      openMenu: () => {
+        d.escMenuState.open = true;
+        calls.push("escmenu:open");
+      },
+      captureKey: (e) => {
+        if (!d.escMenuState.capturing) return false;
+        if (e.name === "escape") d.escMenuState.capturing = false;
+        calls.push(`capture:${e.name}`);
+        return true;
+      },
+    },
+    rename: { isActive: () => false },
+    props: {
+      isOpen: () => false,
+      close: rec("props:close"),
+      open: (ps) => calls.push(`props:${ps.join(",")}`),
+    },
+    terminal: { ownsKeyboard: () => false, open: rec("term:open") },
+    selection: d.selection,
+    columns: { isActive: () => false, handleKey: () => false, renderColumns: () => {} },
+    toolbarEdit: { isActive: () => false, handleKey: () => false, toggle: rec("toolbar:edit") },
+    quicklook: {
+      isOpen: () => false,
+      close: rec("quicklook:close"),
+      scroll: (n) => calls.push(`quicklook:scroll:${n}`),
+      page: (dir) => calls.push(`quicklook:page:${dir}`),
+      toggle: rec("quicklook:toggle"),
+    },
+    prompt: { isOpen: () => false, handleKey: (e) => calls.push(`prompt:${e.name}`) },
+    goToFolder: {
+      isOpen: () => false,
+      handleKey: (e) => calls.push(`gotofolder:${e.name}`),
+      open: rec("gotofolder:open"),
+    },
+    bulkRename: {
+      isOpen: () => d.bulkState.open,
+      handleKey: (e) => calls.push(`bulk:${e.name}`),
+    },
+    pick: {
+      isOpen: () => d.pickState.open,
+      handleKey: (e) => {
+        calls.push(`pick:${e.name}`);
+      },
+    },
+    nav: {
+      navigate: (dir) => calls.push(`navigate:${dir}`),
+      goBack: rec("back"),
+      goFwd: rec("fwd"),
+      openFileDefault: (p) => calls.push(`open:${p}`),
+      // mirrors wiring/keymap's openPath: a directory navigates, a macOS .app
+      // bundle launches instead (the darwin test below locks the rule)
+      openPath: (p, isDir) => {
+        if (isDir && !(isDarwin() && isAppBundle(p))) calls.push(`navigate:${p}`);
+        else calls.push(`open:${p}`);
+      },
+      home: "/home/u",
+      isVirtualCwd: () => false,
+      refreshFolder: rec("folder:refresh"),
+    },
+    search: {
+      visible: () => false,
+      query: () => "",
+      clear: rec("search:clear"),
+      begin: (ch) => calls.push(`search:begin:${ch}`),
+      enabled: () => d.typeToSearch.on,
+      enable: () => {
+        d.typeToSearch.on = true;
+        calls.push("search:enable");
+      },
+    },
+    pathEdit: {
+      mode: () => false,
+      inputVisible: () => false,
+      enter: rec("pathedit:enter"),
+      exit: rec("pathedit:exit"),
+    },
+    sidebar: {
+      placesHost: d.places,
+      normalizePlaces: rec("places:normalize"),
+      mountDevice: (d) => calls.push(`mount:${d}`),
+      visible: () => true,
+      toggle: rec("sidebar:toggle"),
+      reloadPlaces: () => {
+        calls.push("places:reload", "renderAll");
+      },
+    },
+    render: {
+      grid: rec("renderGrid"),
+      preview: rec("renderPreview"),
+      all: rec("renderAll"),
+    },
+    fileMenu: {
+      state: () => null,
+      close: rec("fmenu:close"),
+      render: rec("fmenu:render"),
+      openSubmenu: rec("fmenu:sub-open"),
+      closeSubmenu: rec("fmenu:sub-close"),
+      moveSubmenu: rec("fmenu:sub-move"),
+      activateSubmenu: rec("fmenu:sub-activate"),
+    },
+    tabs: {
+      next: rec("tab:next"),
+      prev: rec("tab:prev"),
+      newTab: rec("tab:new"),
+      close: rec("tab:close"),
+    },
+    fileops: {
+      inTrashView: () => false,
+      confirmDeleteForever: (ps) => calls.push(`deleteForever:${ps.join(",")}`),
+      trashPaths: (ps) => {
+        calls.push(`trash:${ps.join(",")}`);
+        return Promise.resolve();
+      },
+      restoreFromTrash: (ps) => {
+        calls.push(`restore:${ps.join(",")}`);
+        return Promise.resolve();
+      },
+      startInlineRename: (p) => calls.push(`rename:${p}`),
+      startInlineCreate: (k) => calls.push(`create:${k}`),
+      startBulkRename: (ps) => calls.push(`bulkopen:${ps.join(",")}`),
+      setClipboard: (mode, items) => calls.push(`clip:${mode}:${items.length}`),
+      duplicate: (paths) => calls.push(`duplicate:${paths.join(",")}`),
+      pasteSmart: (d) => calls.push(`paste:${d}`),
+      undoLast: rec("undo"),
+      redoLast: rec("redo"),
+      connectServer: rec("connect:server"),
+      copyToOtherPane: rec("pane:copy"),
+      moveToOtherPane: rec("pane:move"),
+    },
+    settings: {
+      togglePreview: rec("preview:toggle"),
+      toggleInfoSidebar: rec("info:toggle"),
+      nextTheme: rec("theme:next"),
+      nextKeymap: rec("keymap:next"),
+      cycleSort: rec("sort:cycle"),
+      reverseSort: rec("sort:reverse"),
+      toggleViewMode: rec("view:toggle"),
+      zoomTiles: (d) => calls.push(`zoom:${d}`),
+    },
+    panes: {
+      toggleDualPane: rec("pane:toggle-dual"),
+      toggleSyncBrowsing: rec("pane:toggle-sync"),
+      splitPaneHorizontal: rec("pane:split-h"),
+      splitPaneVertical: rec("pane:split-v"),
+      closePane: rec("pane:close"),
+      presetSingle: rec("preset:single"),
+      presetTwoCol: rec("preset:2col"),
+      presetTwoRow: rec("preset:2row"),
+      presetThreePane: rec("preset:3pane"),
+      switchPane: rec("pane:switch"),
+      focusPaneLeft: rec("pane:focus-left"),
+      focusPaneRight: rec("pane:focus-right"),
+      focusPaneUp: rec("pane:focus-up"),
+      focusPaneDown: rec("pane:focus-down"),
     },
   };
 };
@@ -245,7 +341,12 @@ const makeHarness = (over: Partial<KeyRouterCtx> = {}) => {
 describe("precedence chain", () => {
   test("ctrl+q quits above everything, even an open conflict", () => {
     const h = makeHarness({
-      conflict: { isOpen: () => true, closeConflict: (p) => h.calls.push(`conflict:close:${p}`) },
+      conflict: {
+        isOpen: () => true,
+        closeConflict: (p) => h.calls.push(`conflict:close:${p}`),
+        moveFocus: (d) => h.calls.push(`conflict:move:${d}`),
+        submit: () => h.calls.push("conflict:submit"),
+      },
     });
     h.key("q", { ctrl: true });
     expect(h.calls).toEqual(["quit"]);
@@ -253,7 +354,12 @@ describe("precedence chain", () => {
 
   test("ctrl+alt+r restarts above everything, even an open conflict", () => {
     const h = makeHarness({
-      conflict: { isOpen: () => true, closeConflict: (p) => h.calls.push(`conflict:close:${p}`) },
+      conflict: {
+        isOpen: () => true,
+        closeConflict: (p) => h.calls.push(`conflict:close:${p}`),
+        moveFocus: (d) => h.calls.push(`conflict:move:${d}`),
+        submit: () => h.calls.push("conflict:submit"),
+      },
     });
     h.key("r", { ctrl: true, meta: true });
     expect(h.calls).toEqual(["restart"]);
@@ -276,7 +382,12 @@ describe("precedence chain", () => {
 
   test("conflict modal: esc = skip, everything else swallowed", () => {
     const h = makeHarness({
-      conflict: { isOpen: () => true, closeConflict: (p) => h.calls.push(`conflict:close:${p}`) },
+      conflict: {
+        isOpen: () => true,
+        closeConflict: (p) => h.calls.push(`conflict:close:${p}`),
+        moveFocus: (d) => h.calls.push(`conflict:move:${d}`),
+        submit: () => h.calls.push("conflict:submit"),
+      },
     });
     h.key("down");
     expect(h.calls).toEqual([]);
@@ -325,7 +436,7 @@ describe("precedence chain", () => {
   });
 
   test("inline rename swallows every key (esc/enter handled at the source)", () => {
-    const h = makeHarness({ isRenaming: () => true });
+    const h = makeHarness({ rename: { isActive: () => true } });
     h.key("escape");
     h.key("down");
     h.key("a", { ctrl: true });
@@ -333,7 +444,7 @@ describe("precedence chain", () => {
   });
 
   test("props dialog: esc/return close, everything else swallowed", () => {
-    const h = makeHarness({ propsIsOpen: () => true });
+    const h = makeHarness({ props: { isOpen: () => true } });
     h.key("down");
     expect(h.calls).toEqual([]);
     h.key("escape");
@@ -387,7 +498,7 @@ describe("precedence chain", () => {
   });
 
   test("embedded terminal owns the keyboard — hint once, then nothing below it fires", () => {
-    const h = makeHarness({ termOwnsKeyboard: () => true });
+    const h = makeHarness({ terminal: { ownsKeyboard: () => true } });
     h.key("escape");
     h.key("down");
     h.key("x");
@@ -395,7 +506,7 @@ describe("precedence chain", () => {
   });
 
   test("path edit: esc exits, everything else swallowed", () => {
-    const h = makeHarness({ pathInputVisible: () => true });
+    const h = makeHarness({ pathEdit: { inputVisible: () => true } });
     h.key("a");
     expect(h.calls).toEqual([]);
     h.key("escape");
@@ -403,7 +514,7 @@ describe("precedence chain", () => {
   });
 
   test("pathEditMode (not just the visible input) also swallows", () => {
-    const h = makeHarness({ pathEditMode: () => true });
+    const h = makeHarness({ pathEdit: { mode: () => true } });
     h.key("down");
     h.key("escape");
     expect(h.calls).toEqual(["pathedit:exit"]);
@@ -422,7 +533,7 @@ describe("file menu keys", () => {
         { action: () => calls.push("act:B") },
       ],
     };
-    const h = makeHarness({ getFileMenuState: () => fmenu });
+    const h = makeHarness({ fileMenu: { state: () => fmenu } });
     h.key("down"); // 0 -> skips sep -> 2
     expect(fmenu.idx).toBe(2);
     h.key("down"); // wraps to 0
@@ -435,7 +546,7 @@ describe("file menu keys", () => {
   });
 
   test("escape closes the menu", () => {
-    const h = makeHarness({ getFileMenuState: () => ({ idx: 0, subIdx: null, entries: [{ action: () => {} }] }) });
+    const h = makeHarness({ fileMenu: { state: () => ({ idx: 0, subIdx: null, entries: [{ action: () => {} }] }) } });
     h.key("escape");
     expect(h.calls).toEqual(["fmenu:close"]);
   });
@@ -447,17 +558,17 @@ describe("file menu keys", () => {
       entries: [{ action: () => {}, submenu: [{ action: () => {} }] }],
     };
     const leaf = { idx: 0, subIdx: null as number | null, entries: [{ action: () => {} }] };
-    const h1 = makeHarness({ getFileMenuState: () => parent });
+    const h1 = makeHarness({ fileMenu: { state: () => parent } });
     h1.key("right");
     expect(h1.calls).toContain("fmenu:sub-open");
-    const h2 = makeHarness({ getFileMenuState: () => leaf });
+    const h2 = makeHarness({ fileMenu: { state: () => leaf } });
     h2.key("right");
     expect(h2.calls).not.toContain("fmenu:sub-open");
   });
 
   test("with the flyout open, keys act on the submenu; left/esc close it", () => {
     const open = { idx: 0, subIdx: 1 as number | null, entries: [{ action: () => {}, submenu: [{}] }] };
-    const h = makeHarness({ getFileMenuState: () => open });
+    const h = makeHarness({ fileMenu: { state: () => open } });
     h.key("down");
     expect(h.calls).toContain("fmenu:sub-move");
     expect(h.calls).not.toContain("fmenu:render"); // parent didn't move
@@ -477,7 +588,7 @@ describe("file menu keys", () => {
       subIdx: null as number | null,
       entries: [{ action: () => calls.push("parent"), submenu: [{ action: () => {} }] }],
     };
-    const h = makeHarness({ getFileMenuState: () => fmenu });
+    const h = makeHarness({ fileMenu: { state: () => fmenu } });
     h.key("return");
     expect(calls).toEqual(["parent"]);
     expect(h.calls).not.toContain("fmenu:sub-open");
@@ -485,9 +596,8 @@ describe("file menu keys", () => {
 });
 
 describe("search keys", () => {
-  const searchOn = (_h: Harness, query: string): Partial<KeyRouterCtx> => ({
-    searchVisible: () => true,
-    searchQuery: () => query,
+  const searchOn = (_h: Harness, query: string): RouterCtxOverride => ({
+    search: { visible: () => true, query: () => query },
   });
 
   test("escape with an empty query clears but does not re-render", () => {
@@ -595,7 +705,7 @@ describe("sidebar keyboard focus", () => {
     // an empty sidebar cannot take the focus: the old code set the "active"
     // flag BEFORE validating the index, so the sidebar swallowed EVERY key
     // with nowhere to go (the whole keyboard went dead)
-    const h = makeHarness({ placesHost: [] });
+    const h = makeHarness({ sidebar: { placesHost: [] } });
     h.key("left");
     expect(h.router.sidebarActive()).toBe(false);
     expect(h.router.placeIdx()).toBe(-1);
@@ -682,7 +792,7 @@ describe("grid keys", () => {
   });
 
   test("backspace in a virtual cwd goes home (URIs have no fs parent)", () => {
-    const h = makeHarness({ isVirtualCwd: () => true, state: { cwd: "recent://", showHidden: false } as any });
+    const h = makeHarness({ nav: { isVirtualCwd: () => true }, state: { cwd: "recent://", showHidden: false } as any });
     h.key("backspace");
     expect(h.calls).toEqual(["navigate:/home/u"]);
   });
@@ -744,7 +854,7 @@ describe("file operation keys", () => {
     h.key("a", { ctrl: true });
     h.key("delete");
     expect(h.calls).toEqual(["trash:a.txt,b.txt,c.txt,d.txt"]);
-    const h2 = makeHarness({ inTrashView: () => true });
+    const h2 = makeHarness({ fileops: { inTrashView: () => true } });
     h2.key("a", { ctrl: true });
     h2.key("delete");
     expect(h2.calls).toEqual(["deleteForever:a.txt,b.txt,c.txt,d.txt"]);
@@ -761,7 +871,7 @@ describe("file operation keys", () => {
     h.key("down");
     h.key("f2");
     expect(h.calls).toEqual(["rename:a.txt"]);
-    const h2 = makeHarness({ inTrashView: () => true });
+    const h2 = makeHarness({ fileops: { inTrashView: () => true } });
     h2.key("down");
     h2.key("f2");
     expect(h2.calls).toEqual(["restore:a.txt"]);
@@ -775,7 +885,7 @@ describe("file operation keys", () => {
   });
 
   test("multi-selection f2 in the trash view is a no-op (restore stays single)", () => {
-    const h = makeHarness({ inTrashView: () => true });
+    const h = makeHarness({ fileops: { inTrashView: () => true } });
     h.key("a", { ctrl: true });
     h.key("f2");
     expect(h.calls).toEqual([]);
@@ -858,26 +968,26 @@ describe("file operation keys", () => {
   });
 
   test("ctrl+d in a virtual cwd or trash reports it can't duplicate", () => {
-    const h = makeHarness({ isVirtualCwd: () => true });
+    const h = makeHarness({ nav: { isVirtualCwd: () => true } });
     h.key("a", { ctrl: true });
     h.key("d", { ctrl: true });
     expect(h.calls).toEqual(["notify:duplicate:error:Can't duplicate here"]);
     h.calls.length = 0;
-    const h2 = makeHarness({ inTrashView: () => true });
+    const h2 = makeHarness({ fileops: { inTrashView: () => true } });
     h2.key("a", { ctrl: true });
     h2.key("d", { ctrl: true });
     expect(h2.calls).toEqual(["notify:duplicate:error:Can't duplicate here"]);
   });
 
   test("ctrl+v in a virtual cwd reports it can't paste there", () => {
-    const h = makeHarness({ isVirtualCwd: () => true });
+    const h = makeHarness({ nav: { isVirtualCwd: () => true } });
     h.key("a", { ctrl: true });
     h.key("v", { ctrl: true });
     expect(h.calls).toEqual(["notify:paste:error:Can't paste here"]);
   });
 
   test("ctrl+v in trash view reports it can't paste there (no trashinfo on paste)", () => {
-    const h = makeHarness({ inTrashView: () => true });
+    const h = makeHarness({ fileops: { inTrashView: () => true } });
     h.key("a", { ctrl: true });
     h.key("v", { ctrl: true });
     expect(h.calls).toEqual(["notify:paste:error:Can't paste here"]);
@@ -934,9 +1044,8 @@ describe("cursor vs selection (arrow movement keeps the set)", () => {
 });
 
 describe("type-to-search no longer swallows every key", () => {
-  const searching = (query: string): Partial<KeyRouterCtx> => ({
-    searchVisible: () => true,
-    searchQuery: () => query,
+  const searching = (query: string): RouterCtxOverride => ({
+    search: { visible: () => true, query: () => query },
   });
 
   test("printable keys stay with the box (typing-to-filter)", () => {
@@ -987,7 +1096,7 @@ describe("sidebar focus (hide + escape)", () => {
   });
 
   test("a hidden sidebar is not enterable; grid arrows keep working", () => {
-    const h = makeHarness({ sidebarVisible: () => false });
+    const h = makeHarness({ sidebar: { visible: () => false } });
     h.key("left");
     expect(h.router.sidebarActive()).toBe(false);
     h.key("down");
@@ -995,7 +1104,7 @@ describe("sidebar focus (hide + escape)", () => {
   });
 
   test("a visible sidebar still takes focus", () => {
-    const h = makeHarness({ sidebarVisible: () => true });
+    const h = makeHarness({ sidebar: { visible: () => true } });
     h.key("left");
     expect(h.router.sidebarActive()).toBe(true);
   });
@@ -1008,7 +1117,7 @@ describe("properties dialog + cursor popup precedence", () => {
       subIdx: null as number | null,
       entries: [{ action: () => {} }, { action: () => {} }],
     };
-    const h = makeHarness({ propsIsOpen: () => true, getFileMenuState: () => fmenu });
+    const h = makeHarness({ props: { isOpen: () => true }, fileMenu: { state: () => fmenu } });
     h.key("down");
     expect(fmenu.idx).toBe(1);
     h.key("escape");
@@ -1017,7 +1126,7 @@ describe("properties dialog + cursor popup precedence", () => {
   });
 
   test("without a popup, esc still closes props", () => {
-    const h = makeHarness({ propsIsOpen: () => true });
+    const h = makeHarness({ props: { isOpen: () => true } });
     h.key("escape");
     expect(h.calls).toEqual(["props:close"]);
   });
@@ -1044,14 +1153,14 @@ describe("conflict dialog keyboard", () => {
 
 describe("terminal focus owns quit/restart", () => {
   test("ctrl+q reaches the shell instead of quitting", () => {
-    const h = makeHarness({ termOwnsKeyboard: () => true });
+    const h = makeHarness({ terminal: { ownsKeyboard: () => true } });
     h.key("q", { ctrl: true });
     expect(h.calls).not.toContain("quit");
     expect(h.calls).toEqual(["notify:terminal:info:Terminal owns keyboard — click the grid to leave"]);
   });
 
   test("quit still works once the terminal is left", () => {
-    const h = makeHarness({ termOwnsKeyboard: () => false });
+    const h = makeHarness({ terminal: { ownsKeyboard: () => false } });
     h.key("q", { ctrl: true });
     expect(h.calls).toEqual(["quit"]);
   });
@@ -1089,7 +1198,12 @@ describe("remappable keybinds", () => {
 
   test("rebinding quit keeps it first in the chain (pre-empts an open conflict)", () => {
     const h = makeHarness({
-      conflict: { isOpen: () => true, closeConflict: (p) => h.calls.push(`conflict:close:${p}`) },
+      conflict: {
+        isOpen: () => true,
+        closeConflict: (p) => h.calls.push(`conflict:close:${p}`),
+        moveFocus: (d) => h.calls.push(`conflict:move:${d}`),
+        submit: () => h.calls.push("conflict:submit"),
+      },
     });
     h.binds.quit = ["ctrl+x"];
     h.key("x", { ctrl: true });
@@ -1104,7 +1218,7 @@ describe("remappable keybinds", () => {
   });
 
   test("remapped trash/delete still respects the trash-view split", () => {
-    const h = makeHarness({ inTrashView: () => true });
+    const h = makeHarness({ fileops: { inTrashView: () => true } });
     h.binds.trash = ["ctrl+d"];
     h.key("a", { ctrl: true });
     h.key("d", { ctrl: true });
@@ -1115,7 +1229,12 @@ describe("remappable keybinds", () => {
 describe("keybind capture precedence", () => {
   test("capture consumes every key, even modals' keys, until it ends", () => {
     const h = makeHarness({
-      conflict: { isOpen: () => true, closeConflict: (p) => h.calls.push(`conflict:close:${p}`) },
+      conflict: {
+        isOpen: () => true,
+        closeConflict: (p) => h.calls.push(`conflict:close:${p}`),
+        moveFocus: (d) => h.calls.push(`conflict:move:${d}`),
+        submit: () => h.calls.push("conflict:submit"),
+      },
     });
     h.escMenuState.capturing = true;
     h.key("q", { ctrl: true }); // would quit without capture — swallowed
@@ -1170,7 +1289,7 @@ describe("remappable action keys", () => {
     const h = makeHarness();
     h.key("return", { meta: true });
     expect(h.calls).toEqual(["props:/tmp/tfm-kb/sub"]);
-    const hv = makeHarness({ isVirtualCwd: () => true });
+    const hv = makeHarness({ nav: { isVirtualCwd: () => true } });
     hv.key("return", { meta: true });
     expect(hv.calls).toEqual([]);
   });
@@ -1295,7 +1414,12 @@ describe("command table (everything is a command)", () => {
     // floats policy normally prevents coexistence, but a confirm opened over
     // pick — or any open race — must not leave esc dead
     const h = makeHarness({
-      conflict: { isOpen: () => true, closeConflict: (p) => h.calls.push(`conflict:close:${p}`) },
+      conflict: {
+        isOpen: () => true,
+        closeConflict: (p) => h.calls.push(`conflict:close:${p}`),
+        moveFocus: (d) => h.calls.push(`conflict:move:${d}`),
+        submit: () => h.calls.push("conflict:submit"),
+      },
     });
     h.pickState.open = true;
     h.key("escape");
@@ -1342,7 +1466,8 @@ describe("plugin commands (keybinds)", () => {
     h.calls.length = 0;
     expect(() => h.key("j", { ctrl: true })).not.toThrow();
     await Bun.sleep(10);
-    expect(h.calls).toEqual([]);
+    // swallowed, but never silently: the failure reaches the log sink
+    expect(h.calls).toEqual(["log:plugin command demo:slow failed: async-boom"]);
   });
 
   test("core wins ties; throwing plugin run is swallowed", () => {
@@ -1363,7 +1488,7 @@ describe("plugin commands (keybinds)", () => {
     expect(h.calls).toEqual(["quit"]);
     h.calls.length = 0;
     expect(() => h.key("j", { ctrl: true })).not.toThrow();
-    expect(h.calls).toEqual([]);
+    expect(h.calls).toEqual(["log:plugin command demo:boom failed: boom"]);
   });
 
   test("core wins over plugin binds for the LATE action group too (ctrl+t newTab)", () => {
@@ -1387,7 +1512,7 @@ describe("file menu with no initial cursor", () => {
       subIdx: null as number | null,
       entries: [{ action: () => calls.push("a") }, { sep: true, action: () => {} }, { action: () => calls.push("b") }],
     };
-    const h = makeHarness({ getFileMenuState: () => fmenu });
+    const h = makeHarness({ fileMenu: { state: () => fmenu } });
     h.key("return"); // no cursor -> nothing runs
     expect(calls).toEqual([]);
     h.key("down"); // first non-sep
@@ -1426,7 +1551,7 @@ describe("remappable grid + menu nav", () => {
 
   test("file menu follows the remapped move binds", () => {
     const fmenu = { idx: 0, subIdx: null as number | null, entries: [{ action: () => {} }, { action: () => {} }] };
-    const h = makeHarness({ getFileMenuState: () => fmenu });
+    const h = makeHarness({ fileMenu: { state: () => fmenu } });
     h.binds.moveDown = ["ctrl+n"];
     h.key("down");
     expect(fmenu.idx).toBe(0);
@@ -1643,7 +1768,7 @@ describe("consumed keys are marked handled", () => {
   });
 
   test("an editor-owned key is delegated, never marked handled", () => {
-    const h = makeHarness({ pathInputVisible: () => true });
+    const h = makeHarness({ pathEdit: { inputVisible: () => true } });
     let prevented = 0;
     h.router.handleKey({ name: "b", preventDefault: () => prevented++ });
     expect(prevented).toBe(0);

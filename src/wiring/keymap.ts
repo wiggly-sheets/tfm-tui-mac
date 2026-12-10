@@ -13,7 +13,7 @@ import { makeKeyRouter } from "../input/keymap";
 import { makePick } from "../ui/ui-pick";
 import { makePrompt } from "../ui/ui-prompt";
 import { makeGoToFolder } from "../ui/ui-goto";
-import { makeQuicklook } from "../ui/ui-quicklook";
+import type { QuicklookSession } from "../ui/ui-quicklook";
 import { themePresetIdx } from "../ui/settings";
 import { makeZoom } from "../ui/zoom";
 import { THEME_PRESETS, loadUserThemes } from "../config/themes";
@@ -25,11 +25,13 @@ import {
   presetKeys,
 } from "../config/keymap-presets";
 import { cycleSortMode } from "../lib/sort";
-import { currentViewSlot, nextViewSlot, setPluginViewId, viewCycle, viewModeFor } from "../app/panes";
+import { currentViewSlot, nextViewSlot, setPluginViewId, viewCycle } from "../app/panes";
 import { activeFacade } from "../app/panes";
 import { leafIds, leafRectsOf, paneInDirection } from "../app/layout";
 import { layoutPreset, type LayoutPresetId } from "../app/layout-presets";
 import { clearListingsCache } from "../fs/listing";
+import { loadSystemPlaces } from "../fs/places";
+import { isAppBundle, isDarwin } from "../fs/darwin";
 import { destroyChildren, errMessage } from "../lib/uiutil";
 import { flattenPluginCommands, getPluginCommandBinds, isPluginEnabled } from "../plugins/plugin-api";
 import { isVirtualUri } from "../fs/uri";
@@ -105,9 +107,11 @@ export const wireKeymap = (deps: {
   fileops: FileopsWiring;
   settings: SettingsWiring;
   plugins: PluginsWiring;
+  // the one quicklook session (built in index.ts, shared with wireGrid's preview)
+  quicklookSession: QuicklookSession;
   getRetheme: () => RethemeWiring;
 }) => {
-  const { core, nav, chrome, gridFoundation, grid, fileops, settings, plugins, getRetheme } = deps;
+  const { core, nav, chrome, gridFoundation, grid, fileops, settings, plugins, quicklookSession, getRetheme } = deps;
   // user themes append after the built-ins so nextTheme cycles through them
   // (settings.ts owns the boot warning for failed files; this is the cycle list)
   const presets = [...THEME_PRESETS, ...loadUserThemes().presets];
@@ -219,9 +223,9 @@ export const wireKeymap = (deps: {
 
   // --- Quick Look float (space-bar Quick Look): a NON-MODAL overlay that
   // previews the selection when the preview pane is hidden. The content is
-  // painted by the preview module through ./ui-quicklook's registry, so this
-  // wiring only builds the widget + routes its keys. ---
-  const quicklook = makeQuicklook({
+  // painted by the preview module through the shared quicklook session, so
+  // this wiring only builds the widget + routes its keys. ---
+  const quicklook = quicklookSession.makeQuicklook({
     byId,
     rootAdd: (node) => chrome.renderer.root.add(node),
     stripSelectable: core.lookup.stripSelectable,
@@ -360,6 +364,12 @@ export const wireKeymap = (deps: {
     keybinds: (action) => core.config.keys[action] ?? [],
     quit: nav.quitApp,
     restart: nav.restartApp,
+    notify: chrome.notify,
+    log: (msg) => dlog(msg),
+    pluginCommands: () =>
+      plugins.plugins
+        .filter(isPluginEnabled)
+        .flatMap((p) => p.commands.map((c) => ({ id: c.id, binds: getPluginCommandBinds(p, c.id), run: c.run }))),
     // layer-open reads go through floats — the single source of truth; the
     // close fns are the widgets' (they route back through floats themselves)
     conflict: {
@@ -374,276 +384,6 @@ export const wireKeymap = (deps: {
       moveFocus: fileops.yesNo.moveFocus,
       submit: fileops.yesNo.submit,
     },
-    typeToSearchEnabled: () => core.config.ui.typeToSearch || sessionTypeToSearch,
-    // startSearch re-arms the filter for THIS run only (the yazi preset leaves
-    // it off) and opens/focuses the search box through the normal opener path.
-    // Session-only on purpose: no applyConfig/scheduleSaveConfig, no config
-    // write (a bare "/" must not permanently flip the user's knob).
-    enableTypeToSearch: () => {
-      sessionTypeToSearch = true;
-      if (!byId(`tfm-${core.panes.activeId}-search`)?.visible) nav.beginTypeToSearch("");
-    },
-    // live sidebar visibility ([ui] sidebar) — the router must not enter a
-    // hidden sidebar; the hover drawer's collapsed width counts as hidden.
-    sidebarVisible: () => core.config.ui.sidebarVisible && core.geometry.sidebarEff > 0,
-    isRenaming: gridFoundation.rename.isRenaming,
-    bulkRename: {
-      isOpen: () => floats.isOpen("bulkrename"),
-      handleKey: gridFoundation.bulkRename.handleKey,
-    },
-    propsIsOpen: () => floats.isOpen("props"),
-    closeProps: grid.props.closeProps,
-    escMenu: { ...settings.escMenu, isOpen: () => floats.isOpen("escmenu") },
-    termOwnsKeyboard: fileops.terminal.ownsKeyboard,
-    pathEditMode: () => chrome.activeToolbar().pathEditMode(),
-    pathInputVisible: () => !!byId(`tfm-${core.panes.activeId}-path-input`)?.visible,
-    searchQuery: () => nav.activeSearch().getQuery(),
-    searchVisible: () => !!byId(`tfm-${core.panes.activeId}-search`)?.visible,
-    clearSearch: nav.clearSearch,
-    exitPathEdit: () => chrome.activeToolbar().exitPathEdit(),
-    beginTypeToSearch: nav.beginTypeToSearch,
-    renderGrid: grid.renderGrid,
-    renderPreview: grid.renderPreview,
-    renderAll: nav.renderAll,
-    selection: gridFoundation.selection,
-    // columns (Miller/Finder) view: the active pane's renderer owns the
-    // column-stack keyboard semantics. Resolved live so switching panes
-    // hands keys to the new side without a rebuild.
-    columns: activeFacade(() => grid.columnsRenderer(core.panes.activeId), {
-      isActive: () =>
-        viewModeFor(core.panes.stateOf(core.panes.activeId), core.config.ui.viewMode, core.isTtyMode) === "columns",
-      handleKey: (ev: KeyEventLike) => grid.columnsRenderer(core.panes.activeId).handleKey(ev),
-      renderColumns: () => grid.columnsRenderer(core.panes.activeId).renderColumns(),
-    }),
-    // toolbar editor (stage B3): edit mode + the palette drawer own esc/arrows.
-    // chrome builds the editor with the strip; the router only delegates.
-    toolbarEdit: {
-      isActive: () => chrome.toolbarEditor.isActive(),
-      handleKey: (ev: KeyEventLike) => chrome.toolbarEditor.handleKey(ev),
-    },
-    placesHost: chrome.chrome.placesHost,
-    normalizePlaces: chrome.chrome.normalizePlaces,
-    mountDevice: chrome.chrome.mountDevice,
-    navigate: nav.navigate,
-    goBack: nav.goBack,
-    goFwd: nav.goFwd,
-    openFileDefault: chrome.openFileDefault,
-    home: core.home,
-    getFileMenuState: chrome.menu.fileMenuState,
-    closeFileMenu: chrome.menu.closeFileMenu,
-    renderFileMenu: chrome.menu.renderFileMenu,
-    openFileSubmenu: chrome.menu.openSubmenu,
-    closeFileSubmenu: chrome.menu.closeSubmenu,
-    moveFileSubmenu: chrome.menu.moveSub,
-    activateFileSubmenu: chrome.menu.activateSub,
-    nextTab: nav.nextTab,
-    prevTab: nav.prevTab,
-    newTab: nav.newTab,
-    // the last tab close = quit, so it asks first too; a normal tab close is
-    // the browser's reversible action and stays immediate.
-    closeTab: () => {
-      const m = nav.tabModels.get(core.panes.activeId);
-      if (!m) return;
-      if (m.list.length === 1) {
-        fileops.yesNo.confirm("Close the last tab and quit?", "Quit", nav.quitApp, true);
-        return;
-      }
-      nav.closeTab();
-    },
-    inTrashView: core.inTrashView,
-    confirmDeleteForever: fileops.confirmDeleteForever,
-    trashPaths: fileops.trash.trashPaths,
-    restoreFromTrash: fileops.trash.restoreFromTrash,
-    startInlineRename: gridFoundation.rename.startInlineRename,
-    startInlineCreate: gridFoundation.rename.startInlineCreate,
-    startBulkRename: gridFoundation.startBulkRename,
-    openProperties: grid.props.openProperties,
-    enterPathEdit: () => chrome.activeToolbar().enterPathEdit(),
-    openTerminal: () => fileops.terminal.openTerminalHere(),
-    connectServer: chrome.connectServer,
-    // config flips go through the single applyConfig -> save path (same as
-    // the settings GUI rows) so geometry repaints and persistence stay in sync
-    togglePreview: () => {
-      const ui = core.config.ui;
-      getRetheme().applyConfig({ ...core.config, ui: { ...ui, previewEnabled: !ui.previewEnabled } });
-      getRetheme().scheduleSaveConfig();
-    },
-    toggleInfoSidebar: () => {
-      const ui = core.config.ui;
-      getRetheme().applyConfig({ ...core.config, ui: { ...ui, infoSidebar: !ui.infoSidebar } });
-      getRetheme().scheduleSaveConfig();
-    },
-    toggleQuicklook: () => quicklook.toggle(),
-    quicklook: {
-      isOpen: () => quicklook.isOpen(),
-      close: () => quicklook.close(),
-      scroll: (lines) => quicklook.scroll(lines),
-      page: (dir) => quicklook.page(dir),
-    },
-    // the drawer owns panel visibility/width, so the flip publishes through
-    // applyConfig -> onConfigApplied -> hover.refresh() like every other knob
-    toggleSidebar: () => {
-      const ui = core.config.ui;
-      getRetheme().applyConfig({ ...core.config, ui: { ...ui, sidebarVisible: !ui.sidebarVisible } });
-      getRetheme().scheduleSaveConfig();
-    },
-    // theme cycler: hand-edited [theme] matches no preset (idx -1), so the
-    // first press lands on the first preset, then the list wraps
-    nextTheme: () => {
-      const idx = themePresetIdx(presets, core.config.theme);
-      const next = presets[(idx + 1) % presets.length];
-      if (!next) return;
-      getRetheme().applyConfig({
-        ...core.config,
-        ui: { ...core.config.ui },
-        theme: { ...next.theme },
-        keys: { ...core.config.keys },
-      });
-      getRetheme().scheduleSaveConfig();
-      chrome.notify(next.name, "theme", "info");
-    },
-    // keymap cycler: hand-edited binds match no preset (idx -1), so the first
-    // press lands on the first preset, then the list wraps. One batch commit
-    // over [keys] + the type-to-search/view flips the preset row owns.
-    nextKeymap: () => {
-      const idx = keymapPresetIdx(core.config.keys);
-      const names: string[] = [...KEYMAP_PRESET_NAMES];
-      const next = names[(idx + 1) % names.length];
-      if (next === undefined) return;
-      const name = next as "tfm" | "yazi";
-      getRetheme().applyConfig({
-        ...core.config,
-        ui: { ...core.config.ui, typeToSearch: PRESET_TYPE_TO_SEARCH[name], viewMode: PRESET_VIEW_MODE[name] },
-        theme: { ...core.config.theme },
-        keys: presetKeys(name),
-      });
-      getRetheme().scheduleSaveConfig();
-      chrome.notify(
-        name === "yazi"
-          ? "yazi keymap on · list view, hjkl move, space toggles, q quits, / searches"
-          : "tfm keymap on · grid view, type-to-search restored",
-        "keymap preset",
-        "info",
-      );
-    },
-    toggleDualPane: () => {
-      const ui = core.config.ui;
-      getRetheme().applyConfig({ ...core.config, ui: { ...ui, dualPane: !ui.dualPane } });
-      getRetheme().scheduleSaveConfig();
-      // applyConfig handles the repaint + its normalizePanes hook resets the
-      // active pane when turning off
-    },
-    toggleSyncBrowsing: () => {
-      const ui = core.config.ui;
-      getRetheme().applyConfig({ ...core.config, ui: { ...ui, syncBrowsing: !ui.syncBrowsing } });
-      getRetheme().scheduleSaveConfig();
-    },
-    toggleViewMode: () => {
-      const s = core.activeState();
-      // cycle = core modes then every registered plugin view (app/panes owns
-      // the order + the tty restriction). Selecting a plugin view clears the
-      // core mode and vice versa, so viewModeFor stays the core fallback.
-      const next = nextViewSlot(
-        viewCycle(core.isTtyMode, plugins.pluginViews()),
-        currentViewSlot(s, core.config.ui.viewMode, core.isTtyMode),
-      );
-      if (typeof next === "string") {
-        setPluginViewId(s, null);
-        s.viewMode = next;
-      } else {
-        setPluginViewId(s, next.pluginView);
-      }
-      void grid.renderGrid();
-      // view mode decides the slider's visibility AND the view-cycle button's
-      // icon — renderGrid (not renderAll) is this path's only repaint
-      chrome.iconSlider.refresh();
-      chrome.toolbarStrip.refresh();
-    },
-    // single-key sort cycle on the ACTIVE pane's state (same nautilus
-    // semantics + renderGrid tail as the sort menu's pick)
-    cycleSort: () => {
-      const s = core.activeState();
-      const next = cycleSortMode(s.sortBy);
-      s.sortBy = next.sortBy;
-      s.sortAsc = next.sortAsc;
-      void grid.renderGrid();
-    },
-    // same-mode flip: the cycle picks a mode's natural direction, this one
-    // reverses whatever the current mode sorts by (grid rebuild only — the
-    // sort state is per-pane and neither key touches config)
-    reverseSort: () => {
-      const s = core.activeState();
-      s.sortAsc = !s.sortAsc;
-      void grid.renderGrid();
-    },
-    zoomTiles: (dir) => {
-      // the zoom owner walks the grid ladder — an empty patch means the zoom
-      // is at its limit
-      const patch = zoom.patch(dir);
-      if (Object.keys(patch).length === 0) return;
-      getRetheme().applyConfig({ ...core.config, ui: { ...core.config.ui, ...patch } });
-      getRetheme().scheduleSaveConfig();
-    },
-    switchPane: () => {
-      if (core.panes.leafIds().length < 2) return;
-      core.panes.cyclePane(1);
-      nav.renderAll();
-    },
-    // directional focus steps by GEOMETRY (nearest pane whose rect center lies
-    // that way), not document order: a stacked split must step down/up and a
-    // side-by-side one left/right, and no direction wraps (tab cycles instead).
-    focusPaneLeft: () => focusPaneIn("left"),
-    focusPaneRight: () => focusPaneIn("right"),
-    focusPaneUp: () => focusPaneIn("up"),
-    focusPaneDown: () => focusPaneIn("down"),
-    splitPaneHorizontal: () => {
-      core.panes.splitPane(core.panes.activeId, "h");
-      nav.renderAll();
-    },
-    splitPaneVertical: () => {
-      core.panes.splitPane(core.panes.activeId, "v");
-      nav.renderAll();
-    },
-    // closing a pane / the last tab is irreversible (the pane's tabs go with
-    // it; the last tab quits), so an open-tabs close asks first — the same
-    // guard/wording the layout presets use.
-    closePane: () => {
-      if (core.panes.leafIds().length < 2) return;
-      const active = core.panes.activeId;
-      const apply = (): void => {
-        core.panes.closePane(active);
-        nav.renderAll();
-      };
-      if ((nav.tabModels.get(active)?.list.length ?? 0) > 1) {
-        fileops.yesNo.confirm("Close 1 pane with open tabs?", "Close panes", apply, true);
-        return;
-      }
-      apply();
-    },
-    presetSingle: () => applyLayoutPreset("preset-single"),
-    presetTwoCol: () => applyLayoutPreset("preset-2col"),
-    presetTwoRow: () => applyLayoutPreset("preset-2row"),
-    presetThreePane: () => applyLayoutPreset("preset-3pane"),
-    // reload the active folder from disk (bust the listing cache first, else
-    // the TTL serves the same scan) then repaint
-    refreshFolder: () => {
-      clearListingsCache(core.state.cwd);
-      nav.renderAll();
-    },
-    copyToOtherPane: () => transferToOtherPane("copy"),
-    moveToOtherPane: () => transferToOtherPane("move"),
-    setClipboard: fileops.fileops.setClipboard,
-    duplicate: (paths) => void fileops.fileops.duplicate(paths),
-    isVirtualCwd: core.isVirtualCwd,
-    pasteSmart: fileops.fileops.pasteSmart,
-    notify: chrome.notify,
-    undoLast: fileops.undo.undoLast,
-    redoLast: fileops.undo.redoLast,
-    pluginCommands: () =>
-      plugins.plugins
-        .filter(isPluginEnabled)
-        .flatMap((p) => p.commands.map((c) => ({ id: c.id, binds: getPluginCommandBinds(p, c.id), run: c.run }))),
-    log: (msg) => dlog(msg),
     pick: {
       isOpen: () => pick.isOpen(),
       handleKey: pick.handleKey,
@@ -652,11 +392,307 @@ export const wireKeymap = (deps: {
       isOpen: () => prompt.isOpen(),
       handleKey: prompt.handleKey,
     },
-    openGoToFolder: () => goToFolder.open(),
-    toggleToolbarEditor: () => chrome.toolbarEditor.toggle(),
     goToFolder: {
       isOpen: () => goToFolder.isOpen(),
       handleKey: goToFolder.handleKey,
+      open: () => goToFolder.open(),
+    },
+    bulkRename: {
+      isOpen: () => floats.isOpen("bulkrename"),
+      handleKey: gridFoundation.bulkRename.handleKey,
+    },
+    escMenu: { ...settings.escMenu, isOpen: () => floats.isOpen("escmenu") },
+    rename: { isActive: gridFoundation.rename.isRenaming },
+    props: {
+      isOpen: () => floats.isOpen("props"),
+      close: grid.props.closeProps,
+      open: grid.props.openProperties,
+    },
+    terminal: {
+      ownsKeyboard: fileops.terminal.ownsKeyboard,
+      open: () => fileops.terminal.openTerminalHere(),
+    },
+    selection: gridFoundation.selection,
+    // columns (Miller/Finder) view: the active pane's renderer owns the
+    // column-stack keyboard semantics. Resolved live so switching panes
+    // hands keys to the new side without a rebuild.
+    columns: activeFacade(() => grid.columnsRenderer(core.panes.activeId), {
+      isActive: () => grid.columnsRenderer(core.panes.activeId).isActive(),
+      handleKey: (ev: KeyEventLike) => grid.columnsRenderer(core.panes.activeId).handleKey(ev),
+      renderColumns: () => grid.columnsRenderer(core.panes.activeId).renderColumns(),
+    }),
+    // toolbar editor (stage B3): edit mode + the palette drawer own esc/arrows.
+    // chrome builds the editor with the strip; the router only delegates.
+    toolbarEdit: {
+      isActive: () => chrome.toolbarEditor.isActive(),
+      handleKey: (ev: KeyEventLike) => chrome.toolbarEditor.handleKey(ev),
+      toggle: () => chrome.toolbarEditor.toggle(),
+    },
+    quicklook: {
+      isOpen: () => quicklook.isOpen(),
+      close: () => quicklook.close(),
+      scroll: (lines) => quicklook.scroll(lines),
+      page: (dir) => quicklook.page(dir),
+      toggle: () => quicklook.toggle(),
+    },
+    nav: {
+      navigate: nav.navigate,
+      goBack: nav.goBack,
+      goFwd: nav.goFwd,
+      openFileDefault: chrome.openFileDefault,
+      // the router decides WHICH entry/key to act on; the fs + platform leaves
+      // own HOW: a directory navigates (macOS .app bundles are directories on
+      // disk that must LAUNCH — Finder semantics)
+      openPath: (p, isDir) => {
+        if (isDir && !(isDarwin() && isAppBundle(p))) {
+          nav.navigate(p);
+          return;
+        }
+        chrome.openFileDefault(p);
+      },
+      home: core.home,
+      isVirtualCwd: core.isVirtualCwd,
+      // reload the active folder from disk (bust the listing cache first, else
+      // the TTL serves the same scan) then repaint
+      refreshFolder: () => {
+        clearListingsCache(core.state.cwd);
+        nav.renderAll();
+      },
+    },
+    search: {
+      visible: () => !!byId(`tfm-${core.panes.activeId}-search`)?.visible,
+      query: () => nav.activeSearch().getQuery(),
+      clear: nav.clearSearch,
+      begin: nav.beginTypeToSearch,
+      // live knob read: [ui] type-to-search or this run's session re-arm
+      enabled: () => core.config.ui.typeToSearch || sessionTypeToSearch,
+      // startSearch re-arms the filter for THIS run only (the yazi preset leaves
+      // it off) and opens/focuses the search box through the normal opener path.
+      // Session-only on purpose: no applyConfig/scheduleSaveConfig, no config
+      // write (a bare "/" must not permanently flip the user's knob).
+      enable: () => {
+        sessionTypeToSearch = true;
+        if (!byId(`tfm-${core.panes.activeId}-search`)?.visible) nav.beginTypeToSearch("");
+      },
+    },
+    pathEdit: {
+      mode: () => chrome.activeToolbar().pathEditMode(),
+      inputVisible: () => !!byId(`tfm-${core.panes.activeId}-path-input`)?.visible,
+      enter: () => chrome.activeToolbar().enterPathEdit(),
+      exit: () => chrome.activeToolbar().exitPathEdit(),
+    },
+    sidebar: {
+      placesHost: chrome.chrome.placesHost,
+      normalizePlaces: chrome.chrome.normalizePlaces,
+      mountDevice: chrome.chrome.mountDevice,
+      // live sidebar visibility ([ui] sidebar) — the router must not enter a
+      // hidden sidebar; the hover drawer's collapsed width counts as hidden.
+      visible: () => core.config.ui.sidebarVisible && core.geometry.sidebarEff > 0,
+      // the drawer owns panel visibility/width, so the flip publishes through
+      // applyConfig -> onConfigApplied -> hover.refresh() like every other knob
+      toggle: () => {
+        const ui = core.config.ui;
+        getRetheme().commitUi({ sidebarVisible: !ui.sidebarVisible });
+      },
+      // reload the sidebar places from the platform (system mounts) then repaint
+      reloadPlaces: () => {
+        void loadSystemPlaces().then(() => nav.renderAll());
+      },
+    },
+    render: {
+      grid: grid.renderGrid,
+      preview: grid.renderPreview,
+      all: nav.renderAll,
+    },
+    fileMenu: {
+      state: chrome.menu.fileMenuState,
+      close: chrome.menu.closeFileMenu,
+      render: chrome.menu.renderFileMenu,
+      openSubmenu: chrome.menu.openSubmenu,
+      closeSubmenu: chrome.menu.closeSubmenu,
+      moveSubmenu: chrome.menu.moveSub,
+      activateSubmenu: chrome.menu.activateSub,
+    },
+    tabs: {
+      next: nav.nextTab,
+      prev: nav.prevTab,
+      newTab: nav.newTab,
+      // the last tab close = quit, so it asks first too; a normal tab close is
+      // the browser's reversible action and stays immediate.
+      close: () => {
+        const m = nav.tabModels.get(core.panes.activeId);
+        if (!m) return;
+        if (m.list.length === 1) {
+          fileops.yesNo.confirm("Close the last tab and quit?", "Quit", nav.quitApp, true);
+          return;
+        }
+        nav.closeTab();
+      },
+    },
+    fileops: {
+      inTrashView: core.inTrashView,
+      confirmDeleteForever: fileops.confirmDeleteForever,
+      trashPaths: fileops.trash.trashPaths,
+      restoreFromTrash: fileops.trash.restoreFromTrash,
+      startInlineRename: gridFoundation.rename.startInlineRename,
+      startInlineCreate: gridFoundation.rename.startInlineCreate,
+      startBulkRename: gridFoundation.startBulkRename,
+      setClipboard: fileops.fileops.setClipboard,
+      duplicate: (paths) => void fileops.fileops.duplicate(paths),
+      pasteSmart: fileops.fileops.pasteSmart,
+      undoLast: fileops.undo.undoLast,
+      redoLast: fileops.undo.redoLast,
+      connectServer: chrome.connectServer,
+      copyToOtherPane: () => transferToOtherPane("copy"),
+      moveToOtherPane: () => transferToOtherPane("move"),
+    },
+    settings: {
+      // config flips go through the single applyConfig -> save path (same as
+      // the settings GUI rows) so geometry repaints and persistence stay in sync
+      togglePreview: () => {
+        const ui = core.config.ui;
+        getRetheme().commitUi({ previewEnabled: !ui.previewEnabled });
+      },
+      toggleInfoSidebar: () => {
+        const ui = core.config.ui;
+        getRetheme().commitUi({ infoSidebar: !ui.infoSidebar });
+      },
+      // theme cycler: hand-edited [theme] matches no preset (idx -1), so the
+      // first press lands on the first preset, then the list wraps
+      nextTheme: () => {
+        const idx = themePresetIdx(presets, core.config.theme);
+        const next = presets[(idx + 1) % presets.length];
+        if (!next) return;
+        getRetheme().applyConfig({
+          ...core.config,
+          ui: { ...core.config.ui },
+          theme: { ...next.theme },
+          keys: { ...core.config.keys },
+        });
+        getRetheme().scheduleSaveConfig();
+        chrome.notify(next.name, "theme", "info");
+      },
+      // keymap cycler: hand-edited binds match no preset (idx -1), so the first
+      // press lands on the first preset, then the list wraps. One batch commit
+      // over [keys] + the type-to-search/view flips the preset row owns.
+      nextKeymap: () => {
+        const idx = keymapPresetIdx(core.config.keys);
+        const names: string[] = [...KEYMAP_PRESET_NAMES];
+        const next = names[(idx + 1) % names.length];
+        if (next === undefined) return;
+        const name = next as "tfm" | "yazi";
+        getRetheme().applyConfig({
+          ...core.config,
+          ui: { ...core.config.ui, typeToSearch: PRESET_TYPE_TO_SEARCH[name], viewMode: PRESET_VIEW_MODE[name] },
+          theme: { ...core.config.theme },
+          keys: presetKeys(name),
+        });
+        getRetheme().scheduleSaveConfig();
+        chrome.notify(
+          name === "yazi"
+            ? "yazi keymap on · list view, hjkl move, space toggles, q quits, / searches"
+            : "tfm keymap on · grid view, type-to-search restored",
+          "keymap preset",
+          "info",
+        );
+      },
+      // single-key sort cycle on the ACTIVE pane's state (same nautilus
+      // semantics + renderGrid tail as the sort menu's pick)
+      cycleSort: () => {
+        const s = core.activeState();
+        const next = cycleSortMode(s.sortBy);
+        s.sortBy = next.sortBy;
+        s.sortAsc = next.sortAsc;
+        void grid.renderGrid();
+      },
+      // same-mode flip: the cycle picks a mode's natural direction, this one
+      // reverses whatever the current mode sorts by (grid rebuild only — the
+      // sort state is per-pane and neither key touches config)
+      reverseSort: () => {
+        const s = core.activeState();
+        s.sortAsc = !s.sortAsc;
+        void grid.renderGrid();
+      },
+      toggleViewMode: () => {
+        const s = core.activeState();
+        // cycle = core modes then every registered plugin view (app/panes owns
+        // the order + the tty restriction). Selecting a plugin view clears the
+        // core mode and vice versa, so viewModeFor stays the core fallback.
+        const next = nextViewSlot(
+          viewCycle(core.isTtyMode, plugins.pluginViews()),
+          currentViewSlot(s, core.config.ui.viewMode, core.isTtyMode),
+        );
+        if (typeof next === "string") {
+          setPluginViewId(s, null);
+          s.viewMode = next;
+        } else {
+          setPluginViewId(s, next.pluginView);
+        }
+        void grid.renderGrid();
+        // view mode decides the slider's visibility AND the view-cycle button's
+        // icon — renderGrid (not renderAll) is this path's only repaint
+        chrome.iconSlider.refresh();
+        chrome.toolbarStrip.refresh();
+      },
+      zoomTiles: (dir) => {
+        // the zoom owner walks the grid ladder — an empty patch means the zoom
+        // is at its limit
+        const patch = zoom.patch(dir);
+        if (Object.keys(patch).length === 0) return;
+        getRetheme().commitUi(patch);
+      },
+    },
+    panes: {
+      toggleDualPane: () => {
+        const ui = core.config.ui;
+        getRetheme().commitUi({ dualPane: !ui.dualPane });
+        // applyConfig handles the repaint + its normalizePanes hook resets the
+        // active pane when turning off
+      },
+      toggleSyncBrowsing: () => {
+        const ui = core.config.ui;
+        getRetheme().commitUi({ syncBrowsing: !ui.syncBrowsing });
+      },
+      splitPaneHorizontal: () => {
+        core.panes.splitPane(core.panes.activeId, "h");
+        nav.renderAll();
+      },
+      splitPaneVertical: () => {
+        core.panes.splitPane(core.panes.activeId, "v");
+        nav.renderAll();
+      },
+      // closing a pane / the last tab is irreversible (the pane's tabs go with
+      // it; the last tab quits), so an open-tabs close asks first — the same
+      // guard/wording the layout presets use.
+      closePane: () => {
+        if (core.panes.leafIds().length < 2) return;
+        const active = core.panes.activeId;
+        const apply = (): void => {
+          core.panes.closePane(active);
+          nav.renderAll();
+        };
+        if ((nav.tabModels.get(active)?.list.length ?? 0) > 1) {
+          fileops.yesNo.confirm("Close 1 pane with open tabs?", "Close panes", apply, true);
+          return;
+        }
+        apply();
+      },
+      presetSingle: () => applyLayoutPreset("preset-single"),
+      presetTwoCol: () => applyLayoutPreset("preset-2col"),
+      presetTwoRow: () => applyLayoutPreset("preset-2row"),
+      presetThreePane: () => applyLayoutPreset("preset-3pane"),
+      switchPane: () => {
+        if (core.panes.leafIds().length < 2) return;
+        core.panes.cyclePane(1);
+        nav.renderAll();
+      },
+      // directional focus steps by GEOMETRY (nearest pane whose rect center lies
+      // that way), not document order: a stacked split must step down/up and a
+      // side-by-side one left/right, and no direction wraps (tab cycles instead).
+      focusPaneLeft: () => focusPaneIn("left"),
+      focusPaneRight: () => focusPaneIn("right"),
+      focusPaneUp: () => focusPaneIn("up"),
+      focusPaneDown: () => focusPaneIn("down"),
     },
   });
 
