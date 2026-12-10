@@ -6,7 +6,14 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["**", "!**/node_modules", "!**/dist", "!**/assets", "!**/docs/tfm.svg", "!**/src/config/themes.ts"]
+    "includes": [
+      "**",
+      "!**/node_modules",
+      "!**/dist",
+      "!**/assets",
+      "!**/docs/tfm.svg",
+      "!**/src/config/themes-presets.ts"
+    ]
   },
   "formatter": {
     "enabled": true,

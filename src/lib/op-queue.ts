@@ -1,3 +1,5 @@
+import { singleton } from "./singleton";
+
 // --- Serial async op queue: destructive file ops (trash/restore/delete,
 // copy/move) must not interleave on the same paths. Every op enqueues behind
 // the previous one; failures reject only their own caller and never break
@@ -28,12 +30,6 @@ export const makeOpQueue = () => {
   return { enqueue, isIdle };
 };
 
-type OpQueue = ReturnType<typeof makeOpQueue>;
-
 // module-level shared queue for all file mutations so trash + transfer +
 // restore (different factories) still serialize against each other
-let shared: OpQueue | null = null;
-export const sharedOpQueue = (): OpQueue => {
-  if (!shared) shared = makeOpQueue();
-  return shared;
-};
+export const sharedOpQueue = singleton(makeOpQueue);

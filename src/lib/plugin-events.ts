@@ -1,3 +1,5 @@
+import { singleton } from "./singleton";
+
 // --- Plugin events: the push channel plugins subscribe to (polling
 // selection()/cwd() is the pull fallback). Core emits, plugins observe —
 // never the reverse. Pure module: no renderer/fs imports, so fs/ and app/
@@ -59,8 +61,4 @@ export const makePluginEvents = (): PluginEvents => {
   };
 };
 
-let shared: PluginEvents | null = null;
-export const sharedPluginEvents = (): PluginEvents => {
-  if (!shared) shared = makePluginEvents();
-  return shared;
-};
+export const sharedPluginEvents = singleton(makePluginEvents);

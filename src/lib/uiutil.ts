@@ -178,3 +178,13 @@ export const advanceCursor = (idx: number, delta: number, count: number, entries
 };
 
 export const clamp01 = (v: number): number => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+// Segment-aware ~ substitution: only replace when p is home or sits under
+// home/ — a prefix collision like /Users/Zebulon with home /Users/Zeb must not
+// become ~/ulon/...
+export const tildePath = (p: string, home: string): string => {
+  if (!home) return p;
+  if (p === home) return "~";
+  if (p.startsWith(`${home}/`)) return `~${p.slice(home.length)}`;
+  return p;
+};

@@ -11,6 +11,7 @@
 // without re-registering them.
 
 import type { PluginView } from "../plugins/plugin-api";
+import { singleton } from "./singleton";
 
 export type RegisteredView = PluginView & { plugin: string; enabled: boolean };
 
@@ -73,8 +74,4 @@ export const makePluginViews = (): PluginViews => {
   };
 };
 
-let shared: PluginViews | null = null;
-export const sharedPluginViews = (): PluginViews => {
-  if (!shared) shared = makePluginViews();
-  return shared;
-};
+export const sharedPluginViews = singleton(makePluginViews);

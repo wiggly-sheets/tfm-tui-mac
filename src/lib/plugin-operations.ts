@@ -11,6 +11,7 @@
 // isolate them into toasts.
 
 import type { PluginOperation } from "../plugins/plugin-api";
+import { singleton } from "./singleton";
 
 export type RegisteredOperation = PluginOperation & { plugin: string; enabled: boolean };
 
@@ -71,8 +72,4 @@ export const makePluginOperations = (): PluginOperations => {
   };
 };
 
-let shared: PluginOperations | null = null;
-export const sharedPluginOperations = (): PluginOperations => {
-  if (!shared) shared = makePluginOperations();
-  return shared;
-};
+export const sharedPluginOperations = singleton(makePluginOperations);

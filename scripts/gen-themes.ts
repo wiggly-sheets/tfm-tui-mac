@@ -1,4 +1,4 @@
-// Steals opencode's TUI theme assets and emits src/config/themes.ts with tfm-shaped
+// Steals opencode's TUI theme assets and emits src/config/themes-presets.ts with tfm-shaped
 // dark palettes. Usage: bun scripts/gen-themes.ts [path-to-opencode-assets]
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -9,7 +9,7 @@ if (!SRC_ARG) {
   process.exit(1);
 }
 const SRC_DIR = SRC_ARG;
-const OUT = new URL("../src/config/themes.ts", import.meta.url).pathname;
+const OUT = new URL("../src/config/themes-presets.ts", import.meta.url).pathname;
 
 // the tfm default palette already IS tokyonight; skip the near-duplicate
 const SKIP = new Set(["tokyonight"]);

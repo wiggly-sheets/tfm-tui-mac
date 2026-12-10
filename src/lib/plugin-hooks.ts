@@ -12,6 +12,7 @@
 // and creates are not file-op vocabulary (no `create` op exists). ---
 
 import type { NotifyLevel } from "./notify-level";
+import { singleton } from "./singleton";
 
 export type FileOpHookPayload = {
   // vocabulary: copy | move | rename | duplicate | extract | compress | trash | delete-forever | empty
@@ -58,11 +59,7 @@ export const makePluginHooks = (): PluginHooks => {
   };
 };
 
-let shared: PluginHooks | null = null;
-export const sharedPluginHooks = (): PluginHooks => {
-  if (!shared) shared = makePluginHooks();
-  return shared;
-};
+export const sharedPluginHooks = singleton(makePluginHooks);
 
 // Shared veto check for the two callers (fileops + trashops): consults the
 // bus, notifies on veto — "first skip wins" lives in beforeFileOp above.

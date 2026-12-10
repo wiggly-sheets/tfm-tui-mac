@@ -6,498 +6,95 @@
 // comments), the example TOML and the settings rows (settings-model.ts) all
 // derive from this table. Adding a knob = adding a row here, nothing else.
 // Pure module: no fs, no renderer. ---
-// The key-spec vocabulary (parse / validate / match / compare) is its own leaf,
-// ./keyspec — imported back only for the KEY_ROWS-driven conflict check below.
+// Split out, then re-exported below so every importer keeps this one entry
+// point: the key-spec vocabulary is ./keyspec, the settings-row type is
+// ./settings-row, the keybind-conflict domain is ./keybinds, the TOML writer
+// is ./serialize.
 
-import { canonicalKeySpec, keySpecEqual, parseKeySpec } from "./keyspec";
-import type { SortMode } from "../lib/sort";
-// Settings-row type lives HERE (a leaf, no imports) so the plugin api can
-// reference plugin-provided rows without importing a ui/ module — ui/settings
-// re-exports it, keeping the layering acyclic.
-// `repaint` rows (theme / ui-style / transparent-bg) change the panel's own
-// colors — their adjust re-renders the panel; other value rows update their
-// value text by id (targeted, no rebuild — see the OOM note in AGENTS.md)
-export type SettingRow =
-  | {
-      kind: "toggle";
-      label: string;
-      blurb?: string;
-      repaint?: boolean;
-      restart?: boolean;
-      get: () => boolean;
-      set: (v: boolean) => void;
-    }
-  | {
-      kind: "stepper";
-      label: string;
-      blurb?: string;
-      repaint?: boolean;
-      restart?: boolean;
-      min: number;
-      max: number;
-      step: number;
-      fmt: (v: number) => string;
-      get: () => number;
-      set: (v: number) => void;
-    }
-  | {
-      kind: "cycle";
-      label: string;
-      blurb?: string;
-      repaint?: boolean;
-      restart?: boolean;
-      names: string[];
-      getIdx: () => number;
-      setIdx: (i: number) => void;
-      // shown when getIdx() is -1 (value matches no preset). Only the theme
-      // row goes custom today — a bare "custom" never says custom *what*,
-      // so the theme row reports "~<nearest preset>" instead.
-      customLabel?: () => string;
-    }
-  // key rows are enter/click-driven (capture flow in ui-settings), not adjustable.
-  // set reports an outcome: the panel offers Enter-to-swap on conflict and
-  // stays in capture on rejection (both already warned or self-explanatory),
-  // so only "applied" ends the capture. swap steals one spec from its owner
-  // (core rows only — plugin binds live in their own store, no cross-store
-  // steals) and is undefined on rows that never conflict (plugin rows).
-  | {
-      kind: "keybind";
-      label: string;
-      blurb?: string;
-      get: () => string[];
-      set: (v: string[]) => undefined | KeybindSetResult;
-      swap?: (spec: string) => void;
-    }
-  | { kind: "action"; label: string; blurb?: string; keepOpen?: boolean; run: () => void }
-  // divider rows split a long category into labeled sections (animations/panes).
-  // Non-interactive: never take the cursor, never adjust/activate — the settings
-  // shell + panel skip them the way the file menu skips separators.
-  | { kind: "header"; label: string };
+import { describeConflicts, findKeybindConflictsIn, keybindConflictIn, type KeybindConflict } from "./keybinds";
+import { parseKeySpec } from "./keyspec";
+import {
+  exampleToml as exampleTomlOf,
+  type SchemaRows,
+  serializeBody as serializeBodyOf,
+  serializeConfig as serializeConfigOf,
+} from "./serialize";
 
-export type SettingGroup = { header?: string; icon?: string; rows: SettingRow[] };
+export { isValidSettingRow, type KeybindSetResult, type SettingGroup, type SettingRow } from "./settings-row";
+export { swapKeybind } from "./keybinds";
+export type { KeybindConflict };
 
-// outcome of a keybind capture commit (see the keybind row above)
-export type KeybindSetResult =
-  | { status: "applied" }
-  | { status: "conflict"; spec: string; owner: KeyAction; ownerLabel: string }
-  | { status: "rejected"; spec: string };
+import type {
+  KeysConfig,
+  Config,
+  DirectoryBarDir,
+  EaseKey,
+  ExitCwdMode,
+  GuiGroup,
+  HoverLiftDirection,
+  HoverLiftOpts,
+  IconMode,
+  IconStyle,
+  KeyAction,
+  KeyRow,
+  PathbarPosition,
+  SchemaRow,
+  SidebarAnimationStyle,
+  SidebarHoverDirection,
+  SidebarHoverOpts,
+  SidebarTitleMode,
+  SlideDir,
+  Theme,
+  ThemeRow,
+  ThumbnailFitMode,
+  TransparentBgMode,
+  TtyMode,
+  UiConfig,
+  UiRow,
+  UiSchemaRow,
+  UiStyle,
+  UpdateConfig,
+  UpdateRow,
+  ViewMode,
+  WrapMode,
+} from "./config-types";
 
-// structural validation for plugin settings rows (mirrors per-entry preview/
-// commands validation): a malformed row like {kind:"toggle"} with no get/set
-// would otherwise crash the settings panel at render or throw out of the
-// keypress handler on adjust — invalid entries drop, the plugin stays.
-export const isValidSettingRow = (r: unknown): boolean => {
-  if (typeof r !== "object" || r === null) return false;
-  const row = r as Record<string, unknown>;
-  if (typeof row.label !== "string") return false;
-  switch (row.kind) {
-    case "toggle":
-      return typeof row.get === "function" && typeof row.set === "function";
-    case "stepper":
-      return (
-        typeof row.min === "number" &&
-        typeof row.max === "number" &&
-        typeof row.step === "number" &&
-        typeof row.fmt === "function" &&
-        typeof row.get === "function" &&
-        typeof row.set === "function"
-      );
-    case "cycle":
-      return (
-        Array.isArray(row.names) &&
-        row.names.every((s) => typeof s === "string") &&
-        typeof row.getIdx === "function" &&
-        typeof row.setIdx === "function"
-      );
-    case "keybind":
-      return typeof row.get === "function" && typeof row.set === "function";
-    case "action":
-      return typeof row.run === "function";
-    case "header":
-      return true; // label already checked above; no handlers to validate
-    default:
-      return false;
-  }
+export type {
+  KeysConfig,
+  Config,
+  DirectoryBarDir,
+  EaseKey,
+  ExitCwdMode,
+  GuiGroup,
+  HoverLiftDirection,
+  HoverLiftOpts,
+  IconMode,
+  IconStyle,
+  KeyAction,
+  KeyRow,
+  PathbarPosition,
+  SchemaRow,
+  SidebarAnimationStyle,
+  SidebarHoverDirection,
+  SidebarHoverOpts,
+  SidebarTitleMode,
+  SlideDir,
+  Theme,
+  ThemeRow,
+  ThumbnailFitMode,
+  TransparentBgMode,
+  TtyMode,
+  UiConfig,
+  UiRow,
+  UiSchemaRow,
+  UiStyle,
+  UpdateConfig,
+  UpdateRow,
+  ViewMode,
+  WrapMode,
 };
 
-export type Theme = {
-  bg: string;
-  sidebarBg: string;
-  sidebarFg: string;
-  sidebarFgMuted: string;
-  accent: string;
-  accentBg: string;
-  hoverBg: string;
-  border: string;
-  divider: string;
-  white: string;
-  syntaxString: string;
-  syntaxNumber: string;
-  syntaxType: string;
-  syntaxFunction: string;
-  syntaxOperator: string;
-  syntaxProperty: string;
-  ansi0: string;
-  ansi1: string;
-  ansi2: string;
-  ansi3: string;
-  ansi4: string;
-  ansi5: string;
-  ansi6: string;
-  ansi7: string;
-  ansi8: string;
-  ansi9: string;
-  ansi10: string;
-  ansi11: string;
-  ansi12: string;
-  ansi13: string;
-  ansi14: string;
-  ansi15: string;
-};
-
-export type ViewMode = "grid" | "list" | "columns";
-
-// breadcrumb-bar placement ([ui] pathbar-position): where the toolbar row sits
-// inside each pane column. Cold-boot only — the pane column DOM order is baked
-// when the leaf is built, so the rows are restart-flagged.
-export type PathbarPosition = "top" | "bottom" | "hidden";
-
-// shell hand-back ([ui] exit-cwd): which directory the wrapper that set
-// $TFM_CWD_FILE lands in once tfm exits. A TUI child can never move its parent
-// shell, so the directory travels through that file. `default` = the launch
-// directory (a no-op for the shell that started tfm); `active-pane` = the
-// active pane's directory. Nothing is written when $TFM_CWD_FILE is unset.
-export type ExitCwdMode = "default" | "active-pane";
-
-// line-wrap vocabulary ([ui] wrap-mode): how over-long lines render
-// everywhere (grid tile labels, code preview, markdown). none cuts,
-// char slices mid-token, word breaks at spaces (spaceless runs still slice).
-export type WrapMode = "none" | "char" | "word";
-
-// surface-style vocabulary — the ui-style key's value type. The solid/outline
-// painting decisions live in ./style (the surface seam), which re-exports this.
-export type UiStyle = "solid" | "outline" | "outline-partial";
-
-// tile hover-lift controls ([ui] file-hover-*): which way the icon moves (one
-// cell, the terminal minimum) and whether the filename rides along. The grid
-// only lifts tiles that have one spare cell; the rest keep the highlight.
-export type HoverLiftDirection = "up" | "down" | "left" | "right";
-export type HoverLiftOpts = {
-  enabled: boolean;
-  direction: HoverLiftDirection;
-  includeLabel: boolean;
-};
-
-// sidebar row hover-nudge controls ([ui] sidebar-hover-*). Rows are one cell
-// tall with icons in a shared column, so a vertical nudge would always paint
-// over a neighbour's icon — only the horizontal pair is offered.
-export type SidebarHoverDirection = "left" | "right";
-export type SidebarHoverOpts = {
-  enabled: boolean;
-  direction: SidebarHoverDirection;
-  includeLabel: boolean;
-};
-
-// terminal-bg vocabulary ([ui] transparent-bg): how the app background relates
-// to the terminal's own bg. `off` forces opaque (bg nudged off the terminal
-// default so kitty background_opacity can't composite through); `on`
-// keeps the faithful theme hex and leaves the renderer transparent (panels
-// still paint their fills); `force` additionally clears every chrome rest
-// fill so the terminal bg shows through regardless of the preset's bg.
-export type TransparentBgMode = "off" | "on" | "force";
-// icon-raster mode. `opaque` flattens every icon onto its surface bg
-// (default); `transparent` keeps alpha everywhere (may fringe on some
-// terminals); `transparent-partial` keeps alpha except inside FLOATING layers
-// (menus/dialogs), whose rasters flatten so an opaque island never blends the
-// desktop through.
-export type IconMode = "opaque" | "transparent" | "transparent-partial";
-// what the block above the places sidebar shows. `tfm` = the original block
-// (accent ASCII wordmark + tagline); `files` = the same wordmark style spelling
-// "Files" in the sidebar white, no tagline; `none` = the block keeps its rows
-// but paints nothing. Was a bool (true = wordmark, false = none) — a boolean
-// value still migrates.
-export type SidebarTitleMode = "tfm" | "files" | "none";
-
-// icon-raster style. `filled` = solid icon rasters (default); `outline` =
-// hollow icon rasters where the set ships an outline sibling (icons with no
-// outline variant — power, sort, pause, content-*, chevrons, … — stay filled,
-// as do close/check whose MDI "outlines" are different busy icons).
-export type IconStyle = "filled" | "outline";
-
-// global thumbnail fitting policy ([ui] thumbnail-fit): fit shows the whole
-// source without distortion, crop fills the area and cuts overflow, stretch
-// fills the area and distorts the source. It applies to every image/video
-// thumbnail surface (grid, list, preview, and the properties hero).
-export type ThumbnailFitMode = "fit" | "crop" | "stretch";
-
-// tty mode for the Linux console / dumb terminals (no kitty graphics, no
-// Nerd-Font PUA): forces list view + ASCII glyphs + no rasters/thumbs and
-// paints one STATIC console palette (dark/light by configured-bg brightness —
-// user [theme] hues are ignored, the VT can't show them). Text-cell anims stay
-// on. `auto` follows the TERM prefix (same rule as gpm mouse), `on`/`off`
-// override. No Linux console exists on macOS, so there `auto` only fires for
-// dumb/vt terms.
-export type TtyMode = "auto" | "on" | "off";
-
-export type UiConfig = {
-  sidebarWidth: number;
-  // places sidebar shown/hidden (the toggleSidebar keybind). Visibility, not
-  // width: the hover drawer still owns the panel's width while auto-hide runs.
-  sidebarVisible: boolean;
-  tileWidth: number;
-  tileHeight: number;
-  iconCells: number;
-  doubleClickMs: number;
-  showHidden: boolean;
-  recursiveSearch: boolean;
-  sortMode: SortMode;
-  previewEnabled: boolean;
-  infoSidebar: boolean;
-  previewWidth: number;
-  terminalHeight: number;
-  dualPane: boolean;
-  vim: boolean;
-  dimInactivePanes: boolean;
-  syncBrowsing: boolean;
-  sidebarAutoHide: boolean;
-  sidebarCollapseStyle: string;
-  previewAutoHide: boolean;
-  previewCollapseStyle: string;
-  terminalAutoHide: boolean;
-  terminalCollapseStyle: string;
-  hoverZoneCells: number;
-  hoverOpenDelayMs: number;
-  hoverCloseDelayMs: number;
-  hoverAnimMs: number;
-  restoreSession: boolean;
-  exitCwd: ExitCwdMode;
-  persistUndo: boolean;
-  followTerminal: boolean;
-  transparentBg: TransparentBgMode;
-  icons: IconMode;
-  thumbnailFit: ThumbnailFitMode;
-  iconStyle: IconStyle;
-  ttyMode: TtyMode;
-  forceGlyph: boolean;
-  sidebarTitle: SidebarTitleMode;
-  sidebarSectionTitles: boolean;
-  sidebarShowRecent: boolean;
-  sidebarShowStarred: boolean;
-  sidebarShowTrash: boolean;
-  sidebarShowUserDirs: boolean;
-  sidebarShowBookmarks: boolean;
-  sidebarShowDevices: boolean;
-  sidebarShowNetwork: boolean;
-  uiStyle: UiStyle;
-  tabBar: boolean;
-  pathbarPosition: PathbarPosition;
-  viewMode: ViewMode;
-  // global toolbar item ids, left to right (parsed by app/toolbar-items.ts)
-  toolbar: string[];
-  // bottom-bar icon-size slider visibility (grid view with live image graphics
-  // only). The slider drives the EXISTING grid zoom (tileW/H + iconCells).
-  iconSizeSlider: boolean;
-  toastDurationMs: number;
-  typeToSearch: boolean;
-  dragThresholdCells: number;
-  mouseResizeSidebar: boolean;
-  mouseResizeSplit: boolean;
-  mouseResizePreview: boolean;
-  listRowHeight: number;
-  wrapMode: WrapMode;
-  fileAnimation: boolean;
-  fileAnimationSlide: boolean;
-  fileAnimationStagger: boolean;
-  fileAnimationMs: number;
-  fileAnimationStaggerPct: number;
-  fileAnimationSlidePct: number;
-  fileAnimationSlideDir: string;
-  fileAnimationEase: string;
-  fileAnimationScrollRevealDelayMs: number;
-  fileAnimationContainerFade: boolean;
-  fileAnimationVisibleOnly: boolean;
-  fileAnimationRowGranularity: boolean;
-  fileAnimationMaxFiles: number;
-  windowedGrid: boolean;
-  loadingDelayMs: number;
-  listingsCache: boolean;
-  listingsCacheStats: boolean;
-  listingsCacheTtl: number;
-  fileHoverAnimation: boolean;
-  fileHoverIncludeLabel: boolean;
-  fileHoverDirection: HoverLiftDirection;
-  sidebarAnimation: boolean;
-  sidebarAnimationStyle: string;
-  sidebarAnimationMs: number;
-  sidebarAnimationSlideCells: number;
-  sidebarAnimationSlideDir: string;
-  sidebarAnimationStaggerPct: number;
-  sidebarAnimationEase: string;
-  sidebarAnimationIncludeTitle: boolean;
-  sidebarHoverAnimation: boolean;
-  sidebarHoverIncludeLabel: boolean;
-  sidebarHoverDirection: SidebarHoverDirection;
-  topbarAnimation: boolean;
-  topbarAnimationStyle: string;
-  topbarAnimationMs: number;
-  topbarAnimationSlideCells: number;
-  topbarAnimationSlideDir: string;
-  topbarAnimationStaggerPct: number;
-  topbarAnimationEase: string;
-  directoryBarAnimation: boolean;
-  directoryBarStyle: string;
-  directoryBarMs: number;
-  directoryBarSlideCells: number;
-  directoryBarDir: string;
-  directoryBarStaggerPct: number;
-  directoryBarEase: string;
-  showLaunchTime: boolean;
-};
-
-// --- keybind actions (section [keys], kebab-case in TOML, camel props here) ---
-// Directional nav (move*/openSelected/extend*/page*/first/last) is one shared
-// vocabulary read in every context (grid, sidebar focus, file menu, esc menu,
-// search commit) — one row moves everywhere, so no cross-action conflicts.
-export type KeyAction =
-  | "quit"
-  | "restart"
-  | "openMenu"
-  | "toggleHelp"
-  | "toggleHidden"
-  | "reloadPlaces"
-  | "newTab"
-  | "closeTab"
-  | "nextTab"
-  | "prevTab"
-  | "selectAll"
-  | "trash"
-  | "renameOrRestore"
-  | "copy"
-  | "cut"
-  | "duplicate"
-  | "paste"
-  | "undo"
-  | "redo"
-  | "parentDir"
-  | "histBack"
-  | "histForward"
-  | "showProps"
-  | "newFolder"
-  | "newFile"
-  | "pathEdit"
-  | "togglePreview"
-  | "toggleInfoSidebar"
-  | "toggleSidebar"
-  | "openTerminal"
-  | "connectServer"
-  | "toggleView"
-  | "refresh"
-  | "zoomIn"
-  | "zoomOut"
-  | "nextTheme"
-  | "nextKeymap"
-  | "toggleDualPane"
-  | "toggleSyncBrowsing"
-  | "splitPaneHorizontal"
-  | "splitPaneVertical"
-  | "closePane"
-  | "presetSingle"
-  | "presetTwoCol"
-  | "presetTwoRow"
-  | "presetThreePane"
-  | "switchPane"
-  | "focusPaneLeft"
-  | "focusPaneRight"
-  | "focusPaneUp"
-  | "focusPaneDown"
-  | "copyToOtherPane"
-  | "moveToOtherPane"
-  | "moveUp"
-  | "moveDown"
-  | "moveLeft"
-  | "moveRight"
-  | "openSelected"
-  | "extendUp"
-  | "extendDown"
-  | "extendLeft"
-  | "extendRight"
-  | "pageUp"
-  | "pageDown"
-  | "firstItem"
-  | "lastItem"
-  | "toggleFocused"
-  | "invertSelection"
-  | "startSearch"
-  | "cycleSort"
-  | "reverseSort"
-  | "goHome"
-  | "goToFolder"
-  | "toggleQuicklook"
-  | "editToolbar";
-
-type KeysConfig = Record<KeyAction, string[]>;
-
-// [update] self-update knobs. Config-file only: there is deliberately no
-// settings-GUI row (a self-updater is not something to flip mid-session).
-export type UpdateConfig = { check: boolean };
-
-export type Config = { ui: UiConfig; theme: Theme; keys: KeysConfig; update: UpdateConfig };
-
-// --- schema ---
-
-type GuiGroup = "appearance" | "layout" | "animations" | "optimization" | "behavior" | "files" | "advanced" | "keys";
-
-type RowCommon = {
-  tomlKey: string;
-  prop: string;
-  doc: string;
-  label: string;
-  group?: GuiGroup;
-  // GUI-only section divider (ignored by parse/serialize): when set on
-  // consecutive rows, settings-model renders one header row where the
-  // subsection name changes. Rows without one belong to the group's namesake.
-  subsection?: string;
-  // cold-boot-only keys (sidebar/topbar intros, session restore, launch
-  // toast): nothing re-runs them mid-session, so the settings GUI badges
-  // these rows ("needs restart" footer + one toast on adjust) and the
-  // serializer appends "(needs restart)" to their TOML doc comments.
-  restart?: boolean;
-  // progressive disclosure: the row renders only while this holds (read live
-  // against the current ui config on every panel build). Same-section only,
-  // except reveal-delay's windowed-grid gate (documented allowlist) — a
-  // hidden row must always be one glance from its master toggle, never in
-  // another category. Masters themselves are always visible.
-  showWhen?: (ui: UiConfig) => boolean;
-};
-
-type SchemaRow =
-  | (RowCommon & {
-      kind: "int";
-      section: "ui";
-      min: number;
-      max: number;
-      step: number;
-      def: number;
-      blurb: string;
-      // shown after the number in the settings GUI (never in the TOML comment,
-      // which carries its own range text): "26 cells", "12 rows". The blurb
-      // stays unit-free by design (plain language — pinned by
-      // settings-model.test.ts), so the unit lives HERE.
-      unit?: string;
-    })
-  | (RowCommon & { kind: "bool"; section: "ui"; def: boolean; blurb: string })
-  | (RowCommon & { kind: "enum"; section: "ui"; values: readonly string[]; def: string; blurb: string })
-  | (RowCommon & { kind: "strarray"; section: "ui"; def: string[]; blurb: string })
-  | (RowCommon & { kind: "key"; section: "keys"; action: KeyAction; def: string[]; blurb: string })
-  | (RowCommon & { kind: "hex"; section: "theme"; def: string; group?: undefined })
-  | (RowCommon & { kind: "bool"; section: "update"; def: boolean });
-
-type KeyRow = Extract<SchemaRow, { kind: "key" }>;
-type ThemeRow = Extract<SchemaRow, { kind: "hex" }>;
-type UpdateRow = Extract<SchemaRow, { section: "update" }>;
-export type UiSchemaRow = Extract<SchemaRow, { section: "ui" }>;
-
-const UI_ROWS: SchemaRow[] = [
+const UI_ROWS = [
   {
     kind: "enum",
     section: "ui",
@@ -823,6 +420,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "terminal-height",
     prop: "terminalHeight",
+    apply: "live",
     min: 4,
     max: 30,
     step: 1,
@@ -979,6 +577,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "hover-zone-cells",
     prop: "hoverZoneCells",
+    apply: "live",
     min: 1,
     max: 8,
     step: 1,
@@ -996,6 +595,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "hover-open-delay-ms",
     prop: "hoverOpenDelayMs",
+    apply: "live",
     min: 0,
     max: 1000,
     step: 25,
@@ -1013,6 +613,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "hover-close-delay-ms",
     prop: "hoverCloseDelayMs",
+    apply: "live",
     min: 0,
     max: 2000,
     step: 25,
@@ -1030,6 +631,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "hover-anim-ms",
     prop: "hoverAnimMs",
+    apply: "live",
     min: 0,
     max: 600,
     step: 20,
@@ -1047,6 +649,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "type-to-search",
     prop: "typeToSearch",
+    apply: "live",
     def: true,
     doc: "true = typing filters the folder (bare keys); false = bare keys never filter (yazi preset flips it off, startSearch re-arms on demand)",
     label: "type to search",
@@ -1059,6 +662,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "toast-duration-ms",
     prop: "toastDurationMs",
+    apply: "live",
     min: 1000,
     max: 10000,
     step: 500,
@@ -1075,6 +679,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "double-click-ms",
     prop: "doubleClickMs",
+    apply: "live",
     min: 100,
     max: 2000,
     step: 50,
@@ -1091,6 +696,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "drag-threshold-cells",
     prop: "dragThresholdCells",
+    apply: "live",
     min: 1,
     max: 5,
     step: 1,
@@ -1245,6 +851,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "file-animation",
     prop: "fileAnimation",
+    apply: "live",
     def: false,
     doc: "true = animate files appearing in the content area (style derived from file-animation-slide + file-animation-stagger)",
     label: "file animation",
@@ -1257,6 +864,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "file-animation-slide",
     prop: "fileAnimationSlide",
+    apply: "live",
     def: false,
     doc: "true = files rise up into place (distance = file-animation-slide-pct)",
     label: "slide in",
@@ -1270,6 +878,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "file-animation-stagger",
     prop: "fileAnimationStagger",
+    apply: "live",
     def: false,
     doc: "true = top-to-bottom cascade instead of one wave",
     label: "stagger cascade",
@@ -1283,6 +892,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "file-animation-ms",
     prop: "fileAnimationMs",
+    apply: "live",
     min: 0,
     max: 800,
     step: 20,
@@ -1300,6 +910,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "file-animation-stagger-pct",
     prop: "fileAnimationStaggerPct",
+    apply: "live",
     min: 0,
     max: 300,
     step: 5,
@@ -1317,6 +928,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "file-animation-slide-pct",
     prop: "fileAnimationSlidePct",
+    apply: "live",
     min: 0,
     max: 150,
     step: 5,
@@ -1334,6 +946,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "file-animation-slide-dir",
     prop: "fileAnimationSlideDir",
+    apply: "live",
     values: ["up", "down", "left", "right"],
     def: "up",
     doc: '"up"/"down" = files rise/drop vertically; "left"/"right" = files slide in horizontally',
@@ -1348,6 +961,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "file-animation-ease",
     prop: "fileAnimationEase",
+    apply: "live",
     values: ["linear", "ease-out", "ease-in-out"],
     def: "ease-out",
     doc: '"linear" = constant velocity; "ease-out" = fast start, soft landing; "ease-in-out" = soft both ends',
@@ -1390,6 +1004,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "listings-cache",
     prop: "listingsCache",
+    apply: "live",
     def: true,
     doc: "true = reuse a folder's file list across repaints until the folder itself changes (back/forward and selection changes skip the disk; some network/fuse mounts freeze the folder timestamp, so entries refresh after ~2s regardless)",
     label: "cache folder listings",
@@ -1402,6 +1017,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "listings-cache-stats",
     prop: "listingsCacheStats",
+    apply: "live",
     def: true,
     doc: "true = keep file sizes/dates inside the cached folder listing too, so size/date sorts stop re-stating every file on every repaint (displayed stats can lag a live edit by up to the cache ttl)",
     label: "cache file stats",
@@ -1415,6 +1031,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "listings-cache-ttl",
     prop: "listingsCacheTtl",
+    apply: "live",
     min: 1,
     max: 300,
     step: 1,
@@ -1444,6 +1061,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "file-hover-include-label",
     prop: "fileHoverIncludeLabel",
+    apply: "live",
     def: false,
     doc: "true = the filename rides along with the hover lift",
     label: "lift labels",
@@ -1471,6 +1089,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "sidebar-animation",
     prop: "sidebarAnimation",
+    apply: "live",
     def: false,
     doc: "true = animate the places sidebar on boot (style = sidebar-animation-style)",
     label: "sidebar animation",
@@ -1484,6 +1103,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "sidebar-animation-style",
     prop: "sidebarAnimationStyle",
+    apply: "live",
     values: ["fade", "slide", "stagger", "stagger-slide"],
     def: "fade",
     doc: '"fade" = the whole sidebar fades in; "slide" = it slides in from the edge; "stagger" = places rows cascade in; "stagger-slide" = each row slides+fades in, files-style',
@@ -1499,6 +1119,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "sidebar-animation-ms",
     prop: "sidebarAnimationMs",
+    apply: "live",
     min: 0,
     max: 800,
     step: 20,
@@ -1517,6 +1138,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "sidebar-animation-slide-cells",
     prop: "sidebarAnimationSlideCells",
+    apply: "live",
     min: 0,
     max: 32,
     step: 1,
@@ -1535,6 +1157,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "sidebar-animation-slide-dir",
     prop: "sidebarAnimationSlideDir",
+    apply: "live",
     values: ["left", "right", "up", "down"],
     def: "left",
     doc: '"left"/"right" = slides in horizontally from the edge; "up"/"down" = slides vertically',
@@ -1550,6 +1173,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "sidebar-animation-stagger-pct",
     prop: "sidebarAnimationStaggerPct",
+    apply: "live",
     min: 0,
     max: 300,
     step: 5,
@@ -1568,6 +1192,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "sidebar-animation-ease",
     prop: "sidebarAnimationEase",
+    apply: "live",
     values: ["linear", "ease-out", "ease-in-out"],
     def: "ease-out",
     doc: '"linear" = constant velocity; "ease-out" = fast start, soft landing; "ease-in-out" = soft both ends',
@@ -1583,6 +1208,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "sidebar-animation-include-title",
     prop: "sidebarAnimationIncludeTitle",
+    apply: "live",
     def: false,
     doc: "true = the sidebar title joins the boot cascade first (stagger/stagger-slide only; fade/slide already move it with the whole panel)",
     label: "include logo",
@@ -1597,6 +1223,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "sidebar-hover-animation",
     prop: "sidebarHoverAnimation",
+    apply: "live",
     def: false,
     doc: "true = hovering a sidebar row nudges its icon one cell (rest layout unchanged; the cwd-selected row keeps its paint only)",
     label: "nudge icons",
@@ -1609,6 +1236,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "sidebar-hover-include-label",
     prop: "sidebarHoverIncludeLabel",
+    apply: "live",
     def: false,
     doc: "true = the row label rides along with the hover nudge",
     label: "nudge labels",
@@ -1622,6 +1250,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "sidebar-hover-direction",
     prop: "sidebarHoverDirection",
+    apply: "live",
     values: ["left", "right"],
     def: "left",
     doc: '"left" = the icon nudges into the row padding; "right" = it nudges toward the label',
@@ -1636,6 +1265,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "topbar-animation",
     prop: "topbarAnimation",
+    apply: "live",
     def: false,
     doc: "true = cascade each top bar button + crumb in on boot (style = topbar-animation-style)",
     label: "top bar animation",
@@ -1649,6 +1279,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "topbar-animation-style",
     prop: "topbarAnimationStyle",
+    apply: "live",
     values: ["fade", "slide", "stagger", "stagger-slide"],
     def: "fade",
     doc: '"fade" = all items fade in together; "slide" = they slide in from the edge as one wave; "stagger" = buttons + crumbs cascade left-to-right; "stagger-slide" = each item slides+fades in, files-style',
@@ -1664,6 +1295,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "topbar-animation-ms",
     prop: "topbarAnimationMs",
+    apply: "live",
     min: 0,
     max: 800,
     step: 20,
@@ -1682,6 +1314,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "topbar-animation-slide-cells",
     prop: "topbarAnimationSlideCells",
+    apply: "live",
     min: 0,
     max: 32,
     step: 1,
@@ -1700,6 +1333,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "topbar-animation-slide-dir",
     prop: "topbarAnimationSlideDir",
+    apply: "live",
     values: ["left", "right", "up", "down"],
     def: "down",
     doc: '"down"/"up" = slides in vertically from the edge; "left"/"right" = slides horizontally',
@@ -1715,6 +1349,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "topbar-animation-stagger-pct",
     prop: "topbarAnimationStaggerPct",
+    apply: "live",
     min: 0,
     max: 300,
     step: 5,
@@ -1733,6 +1368,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "topbar-animation-ease",
     prop: "topbarAnimationEase",
+    apply: "live",
     values: ["linear", "ease-out", "ease-in-out"],
     def: "ease-out",
     doc: '"linear" = constant velocity; "ease-out" = fast start, soft landing; "ease-in-out" = soft both ends',
@@ -1748,6 +1384,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "directory-bar-animation",
     prop: "directoryBarAnimation",
+    apply: "live",
     def: false,
     doc: "true = rebuilt crumbs cascade in on every directory change (not just boot)",
     label: "directory bar animation",
@@ -1760,6 +1397,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "directory-bar-style",
     prop: "directoryBarStyle",
+    apply: "live",
     values: ["fade", "slide", "stagger", "stagger-slide"],
     def: "stagger",
     doc: '"stagger" = crumbs cascade in left-to-right; "fade"/"slide" = one wave; "stagger-slide" = each crumb slides+fades in, files-style',
@@ -1774,6 +1412,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "directory-bar-ms",
     prop: "directoryBarMs",
+    apply: "live",
     min: 0,
     max: 800,
     step: 20,
@@ -1791,6 +1430,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "directory-bar-slide-cells",
     prop: "directoryBarSlideCells",
+    apply: "live",
     min: 0,
     max: 32,
     step: 1,
@@ -1808,6 +1448,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "directory-bar-dir",
     prop: "directoryBarDir",
+    apply: "live",
     values: ["left", "right", "up", "down"],
     def: "right",
     doc: '"right"/"left" = crumbs slide in horizontally; "down"/"up" = slides vertically',
@@ -1822,6 +1463,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "directory-bar-stagger-pct",
     prop: "directoryBarStaggerPct",
+    apply: "live",
     min: 0,
     max: 300,
     step: 5,
@@ -1839,6 +1481,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "directory-bar-ease",
     prop: "directoryBarEase",
+    apply: "live",
     values: ["linear", "ease-out", "ease-in-out"],
     def: "ease-out",
     doc: '"linear" = constant velocity; "ease-out" = fast start, soft landing; "ease-in-out" = soft both ends',
@@ -1853,6 +1496,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "file-animation-container-fade",
     prop: "fileAnimationContainerFade",
+    apply: "live",
     def: true,
     doc: "true = fade the grid as one layer instead of per tile (same look, one opacity update per frame instead of one per file)",
     label: "one-layer fade",
@@ -1866,6 +1510,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "file-animation-visible-only",
     prop: "fileAnimationVisibleOnly",
+    apply: "live",
     def: true,
     doc: "true = only animate the files inside the viewport; off-screen files appear instantly (keeps very large folders cheap)",
     label: "visible only",
@@ -1879,6 +1524,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "file-animation-row-granularity",
     prop: "fileAnimationRowGranularity",
+    apply: "live",
     def: false,
     doc: "true = cascades animate grid rows instead of each file (same look at a distance, far cheaper on huge folders; tiles in one row appear together)",
     label: "row cascade",
@@ -1892,6 +1538,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "file-animation-max-files",
     prop: "fileAnimationMaxFiles",
+    apply: "live",
     min: 0,
     max: 50000,
     step: 100,
@@ -1909,6 +1556,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "file-animation-scroll-reveal-delay-ms",
     prop: "fileAnimationScrollRevealDelayMs",
+    apply: "live",
     min: 0,
     max: 1000,
     step: 10,
@@ -1967,6 +1615,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "restore-session",
     prop: "restoreSession",
+    apply: "live",
     def: false,
     doc: "true = reopen the folder from the last quit instead of the launch cwd",
     label: "restore session",
@@ -1980,6 +1629,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "persist-undo",
     prop: "persistUndo",
+    apply: "live",
     def: false,
     doc: "true = undo history survives restarts (journal under $XDG_STATE_HOME/tfm/, entries expire after 7 days)",
     label: "persistent undo",
@@ -2005,6 +1655,7 @@ const UI_ROWS: SchemaRow[] = [
     section: "ui",
     tomlKey: "show-launch-time",
     prop: "showLaunchTime",
+    apply: "live",
     def: false,
     doc: "true = show a notification with the app launch time in ms (debug aid); also enabled by --debug",
     label: "launch time",
@@ -2012,7 +1663,7 @@ const UI_ROWS: SchemaRow[] = [
     group: "advanced",
     restart: true,
   },
-];
+] as const satisfies readonly UiRow[];
 
 // [update] — config-file only (no GUI row). One key today: the daily startup
 // check for a newer release.
@@ -2188,79 +1839,43 @@ const KEY_ROWS: KeyRow[] = (
   def: [...def],
   blurb,
 }));
-
 export const SCHEMA: SchemaRow[] = [...UI_ROWS, ...THEME_ROWS, ...KEY_ROWS, ...UPDATE_ROWS];
 
-export const UI_SCHEMA = UI_ROWS;
+// pinned to the ui row union (not the const literal types) so consumers keep
+// one element type no matter how the table is declared
+export const UI_SCHEMA: readonly UiRow[] = UI_ROWS;
 export const KEY_SCHEMA = KEY_ROWS;
 
+// compile-time coverage: a UiConfig key with no row leaves MissingUiRow as
+// that key's name, which AssertNever rejects
+type AssertNever<T extends never> = T;
+type MissingUiRow = Exclude<keyof UiConfig, (typeof UI_ROWS)[number]["prop"]>;
+export type UiRowsCoverEveryConfigKey = AssertNever<MissingUiRow>;
+
+// the row tables are the source of every default. Object.fromEntries can only
+// promise Record<string, V>, so the assertion below is the one place the rows
+// meet the config object's shape; array defaults are copied so callers never
+// share a row's array.
+const defaultsFor = <T, K extends keyof T>(rows: readonly { prop: K; def: T[K] | readonly string[] }[]): T =>
+  Object.fromEntries(rows.map((r) => [r.prop, Array.isArray(r.def) ? [...r.def] : r.def])) as T;
+
 export const defaultConfig: Config = {
-  ui: Object.fromEntries(UI_ROWS.map((r) => [r.prop, Array.isArray(r.def) ? [...r.def] : r.def])),
-  theme: Object.fromEntries(THEME_ROWS.map((r) => [r.prop, r.def])),
-  keys: Object.fromEntries(KEY_ROWS.map((r) => [r.prop, [...r.def]])),
-  update: Object.fromEntries(UPDATE_ROWS.map((r) => [r.prop, r.def])),
-} as Config;
-
-// first OTHER action that already owns this spec, for conflict checks
-export const keybindConflict = (cfg: Config, action: KeyAction, specStr: string): KeyAction | null => {
-  if (!parseKeySpec(specStr)) return null;
-  for (const row of KEY_ROWS) {
-    if (row.action === action) continue;
-    for (const s of cfg.keys[row.action] ?? []) {
-      if (keySpecEqual(s, specStr)) return row.action;
-    }
-  }
-  return null;
+  ui: defaultsFor<UiConfig, keyof UiConfig>(UI_ROWS),
+  theme: defaultsFor<Theme, keyof Theme>(THEME_ROWS),
+  keys: defaultsFor<KeysConfig, KeyAction>(KEY_ROWS),
+  update: defaultsFor<UpdateConfig, keyof UpdateConfig>(UPDATE_ROWS),
 };
 
-// every spec owned by more than one action (the whole-table scan behind the
-// boot/live-reload conflict toast — keybindConflict above is the single-spec
-// check behind the settings capture flow)
-export type KeybindConflict = { spec: string; actions: KeyAction[] };
+// --- keybind conflict / swap (domain in ./keybinds, bound to the [keys] rows) ---
 
-export const findKeybindConflicts = (cfg: Config): KeybindConflict[] => {
-  // O(1) lookup by canonical spec string: the old groups.find() linear-scanned
-  // a growing array per spec (~60 actions = ~1800 comparisons, negligible
-  // today, but the pattern degrades linearly per added keybind — plugins
-  // multiply specs). canonicalKeySpec (keyspec.ts) folds enter==return and
-  // normalizes modifier order, so two equivalent specs share one group.
-  const groups = new Map<string, KeybindConflict>();
-  for (const row of KEY_ROWS) {
-    for (const s of cfg.keys[row.action] ?? []) {
-      const k = canonicalKeySpec(s);
-      if (!k) continue;
-      const existing = groups.get(k);
-      if (existing) {
-        if (!existing.actions.includes(row.action)) existing.actions.push(row.action);
-      } else groups.set(k, { spec: s, actions: [row.action] });
-    }
-  }
-  return [...groups.values()].filter((g) => g.actions.length > 1);
-};
+export const keybindConflict = (cfg: Config, action: KeyAction, specStr: string): KeyAction | null =>
+  keybindConflictIn(KEY_ROWS, cfg.keys, action, specStr);
 
-// steal one spec: the owner loses exactly that bind (possibly unbinding it —
-// an explicit [] is a legal unbind) and the target takes it alone, matching
-// the capture flow's single-bind replace
-export const swapKeybind = (
-  keys: Record<KeyAction, string[]>,
-  from: KeyAction,
-  to: KeyAction,
-  spec: string,
-): Record<KeyAction, string[]> => ({
-  ...keys,
-  [from]: (keys[from] ?? []).filter((s) => !keySpecEqual(s, spec)),
-  [to]: [spec],
-});
+export const findKeybindConflicts = (cfg: Config): KeybindConflict[] => findKeybindConflictsIn(KEY_ROWS, cfg.keys);
 
-// one human line per clash for toasts/logs (empty when clean)
-export const describeKeybindConflicts = (cfg: Config): string =>
-  findKeybindConflicts(cfg)
-    .map(
-      (c) => `"${c.spec}" on ${c.actions.map((a) => KEY_SCHEMA.find((r) => r.action === a)?.label ?? a).join(" + ")}`,
-    )
-    .join("; ");
+export const describeKeybindConflicts = (cfg: Config): string => describeConflicts(findKeybindConflicts(cfg), KEY_ROWS);
 
-// --- parse / serialize ---
+// --- parse ---
 
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;
 
@@ -2268,6 +1883,12 @@ const clampInt = (v: unknown, min: number, max: number, fallback: number): numbe
   const n = typeof v === "number" ? Math.round(v) : NaN;
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, n));
+};
+
+// the row's kind already validated the value; Object.assign keeps the value
+// side untyped while the prop stays a real key of the object written to
+const setAt = (target: object, prop: string, value: unknown): void => {
+  Object.assign(target, { [prop]: value });
 };
 
 // per-row coercion of one raw TOML value; undefined = keep default
@@ -2320,10 +1941,10 @@ export function parseConfigDoc(doc: unknown): Config {
     if (raw === undefined) continue;
     const { ok, value } = coerceRow(row, raw);
     if (!ok) continue;
-    if (row.section === "theme") (cfg.theme as Record<string, unknown>)[row.prop] = value;
-    else if (row.section === "keys") (cfg.keys as Record<string, unknown>)[row.prop] = value;
-    else if (row.section === "update") (cfg.update as Record<string, unknown>)[row.prop] = value;
-    else (cfg.ui as Record<string, unknown>)[row.prop] = value;
+    if (row.section === "theme") setAt(cfg.theme, row.prop, value);
+    else if (row.section === "keys") setAt(cfg.keys, row.prop, value);
+    else if (row.section === "update") setAt(cfg.update, row.prop, value);
+    else setAt(cfg.ui, row.prop, value);
   }
   // renamed key: the old `word-wrap` bool migrates to `wrap-mode`
   // (true = char, false = none) and only applies when the new key is
@@ -2351,64 +1972,13 @@ export function parseConfigDoc(doc: unknown): Config {
   return cfg;
 }
 
-const tomlString = (s: string): string => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n")}"`;
+// --- serialize (writer in ./serialize, bound to the row tables) ---
 
-const tomlValue = (v: string | number | boolean | string[]): string => {
-  if (Array.isArray(v)) return `[${v.map(tomlString).join(", ")}]`;
-  if (typeof v === "string") return tomlString(v);
-  return String(v);
-};
+const ROW_SECTIONS: SchemaRows = { ui: UI_ROWS, theme: THEME_ROWS, keys: KEY_ROWS, update: UPDATE_ROWS };
 
-const valueFor = (cfg: Config, row: SchemaRow): string | number | boolean | string[] => {
-  if (row.section === "theme") return (cfg.theme as Record<string, unknown>)[row.prop] as string;
-  if (row.section === "keys") return ((cfg.keys as Record<string, unknown>)[row.prop] as string[]) ?? row.def;
-  if (row.section === "update") return (cfg.update as Record<string, unknown>)[row.prop] as boolean;
-  return (cfg.ui as Record<string, unknown>)[row.prop] as string | number | boolean | string[];
-};
+export const serializeBody = (cfg: Config): string => serializeBodyOf(ROW_SECTIONS, cfg);
 
-// hand-built TOML (all values are scalars) so each key's doc comment is
-// regenerated — smol-toml can't round-trip comments, but the schema knows
-// them. Column-aligned within each section.
-export function serializeBody(cfg: Config): string {
-  const sections: Array<{ name: string; rows: SchemaRow[] }> = [
-    { name: "ui", rows: UI_ROWS },
-    { name: "theme", rows: THEME_ROWS },
-    { name: "keys", rows: KEY_ROWS },
-    { name: "update", rows: UPDATE_ROWS },
-  ];
-  let out = "";
-  for (const sec of sections) {
-    out += `\n[${sec.name}]\n`;
-    const keyW = Math.max(...sec.rows.map((r) => r.tomlKey.length));
-    const valW = Math.max(...sec.rows.map((r) => tomlValue(valueFor(cfg, r)).length));
-    for (const row of sec.rows) {
-      const val = tomlValue(valueFor(cfg, row));
-      const doc = row.restart ? `${row.doc} (needs restart)` : row.doc;
-      out += `${row.tomlKey.padEnd(keyW)} = ${val.padEnd(valW)}  # ${doc}\n`;
-    }
-  }
-  return out;
-}
+export const serializeConfig = (cfg: Config): string => serializeConfigOf(ROW_SECTIONS, cfg);
 
-export function serializeConfig(cfg: Config): string {
-  return (
-    "# tfm configuration\n" +
-    "# Also editable live: press esc -> Settings in the app.\n" +
-    "# Per-key comments below are regenerated from the app's schema on save.\n" +
-    serializeBody(cfg)
-  );
-}
-
-export function exampleToml(): string {
-  return (
-    "# tfm configuration\n" +
-    "# Location: ~/.config/tfm/config.toml (or $XDG_CONFIG_HOME/tfm/config.toml)\n" +
-    "# Override path with $TFM_CONFIG. Missing file = all defaults.\n" +
-    "# Invalid values are ignored per-key (falls back to default), never fatal.\n" +
-    "# [keys]: every action can carry several binds. Bare letters/numbers are\n" +
-    "# loadable here and in presets (bound bare keys navigate before the\n" +
-    "# type-to-search catch-all); [ui] type-to-search=off stops unbound ones\n" +
-    "# from filtering. The settings capture UI still reserves them.\n" +
-    serializeBody(defaultConfig)
-  );
-}
+// the shipped example is the defaults, serialized
+export const exampleToml = (): string => exampleTomlOf(ROW_SECTIONS, defaultConfig);
