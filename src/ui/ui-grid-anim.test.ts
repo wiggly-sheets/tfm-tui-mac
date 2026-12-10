@@ -734,7 +734,8 @@ describe("makeTileHoverAnim (engine)", () => {
       colors: () => ({ hoverBg: "#3b4261", bg: "#1a1b26", sidebarFgMuted: "#565f89", white: "#ffffff" }) as any,
       uiStyle: () => "solid" as const,
       setIconState: (_spec, idx) => void iconCalls.push(idx),
-      isCutKey,
+      isCutKey: isCutKey ?? (() => false),
+      transparentForce: () => false,
       hoverLiftOpts: () => ({
         enabled,
         direction: (vector.direction ?? "up") as any,
@@ -788,6 +789,8 @@ describe("makeTileHoverAnim (engine)", () => {
       colors: () => ({ hoverBg: "#3b4261", bg: "#1a1b26", sidebarFgMuted: "#565f89", white: "#ffffff" }) as any,
       uiStyle: () => "solid" as const,
       setIconState: () => {},
+      isCutKey: () => false,
+      transparentForce: () => false,
       hoverLiftOpts: () => ({ enabled: true, direction: "up", includeLabel: false }),
     });
     anim.playHover(key, true);
@@ -972,6 +975,8 @@ describe("makeTileHoverAnim (engine)", () => {
       colors: () => ({ hoverBg: "#3b4261", bg: "#1a1b26", sidebarFgMuted: "#565f89", white: "#ffffff" }) as any,
       uiStyle: () => "solid" as const,
       setIconState: () => {},
+      isCutKey: () => false,
+      transparentForce: () => false,
       hoverLiftOpts: () => ({ enabled: true, direction: "up", includeLabel: false }),
     });
     anim.playHover("/w/a-thumb", true);

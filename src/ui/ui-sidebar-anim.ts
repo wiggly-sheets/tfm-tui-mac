@@ -91,7 +91,7 @@ export const sidebarFrameAt = (
   return { opacity: e(t), dx: 0, dy: 0 };
 };
 
-export type SidebarAnimOpts = {
+export type IntroOpts = {
   enabled: boolean;
   style: string;
   ms: number;
@@ -99,9 +99,197 @@ export type SidebarAnimOpts = {
   dir: SlideDir;
   staggerPct: number;
   ease: EaseKey;
+};
+
+export type SidebarAnimOpts = IntroOpts & {
   includeTitle: boolean;
 };
 
+export type TopbarAnimOpts = IntroOpts;
+
+type IntroCtx<O extends IntroOpts> = {
+  renderer: CliRenderer;
+  byId(id: string): MaybeNode;
+  opts(): O;
+  // virtual-clock seam for the 100ms start fallback (Bun has no fake timers)
+  sched?: Scheduler;
+};
+
+// what one play animates: the ids to resolve plus whether they cascade
+// (stagger styles spread across the list; fade/slide move every node as one
+// wave at i=0/n=1). `fallback` is the container to fade when a cascade
+// resolves to nothing — a sidebar whose rows are gone still fades in.
+type IntroTarget = { ids: string[]; cascade: boolean; fallback?: () => string };
+
+// one shared intro engine: a reused timeline plus the 2nd-frame + 100ms start
+// gate. The sidebar and topbar intros differ only in which ids they resolve
+// and whether they cascade, so both call this with a target resolver.
+const makeIntroAnim = <O extends IntroOpts>(
+  ctx: IntroCtx<O>,
+  target: (st: SidebarAnimStyle, o: O, rawIds?: string[]) => IntroTarget,
+): { run: (rawIds?: string[]) => void; stop: () => void } => {
+  let tl: ReturnType<typeof createTimeline> | null = null;
+  let usedMs = -1;
+  const holder = { p: 0 };
+  let entries: Array<{ node: NodeLike; i: number; n: number }> = [];
+  let cfg: SidebarAnimCfg = {};
+  let style: SidebarAnimStyle = "fade";
+  const sched: Scheduler = ctx.sched ?? globalThis;
+
+  let frameCb: ((dt: number) => Promise<void>) | null = null;
+  let fallback: unknown = null;
+  const cancelGate = (): void => {
+    if (frameCb) {
+      try {
+        ctx.renderer?.removeFrameCallback?.(frameCb);
+      } catch {}
+      frameCb = null;
+    }
+    if (fallback !== null && fallback !== undefined) {
+      try {
+        sched.clearTimeout(fallback);
+      } catch {}
+      fallback = null;
+    }
+  };
+
+  const write = (node: NodeLike, f: SidebarAnimFrame): void => {
+    try {
+      node.opacity = Number.isFinite(f.opacity) ? f.opacity : 1;
+      node.translateX = quantizeDy(f.dx);
+      node.translateY = quantizeDy(f.dy);
+    } catch {}
+  };
+
+  const apply = (raw: number): void => {
+    for (const { node, i, n } of entries) {
+      if (!node) continue;
+      write(node, sidebarFrameAt(style, raw, i, n, cfg));
+    }
+  };
+
+  const settle = (): void => {
+    if (!entries.length) return;
+    for (const { node } of entries) if (node) write(node, { opacity: 1, dx: 0, dy: 0 });
+  };
+
+  const stop = (): void => {
+    cancelGate();
+    if (tl) {
+      try {
+        engine.unregister(tl);
+      } catch {}
+    }
+    tl = null;
+    usedMs = -1;
+    settle();
+    entries = [];
+  };
+
+  const ensure = (ms: number): void => {
+    if (tl && usedMs === ms) return;
+    if (tl) {
+      try {
+        engine.unregister(tl);
+      } catch {}
+    }
+    usedMs = ms;
+    tl = createTimeline({ autoplay: false });
+    tl.add(holder, {
+      p: 1,
+      duration: ms,
+      ease: "linear",
+      onUpdate: (a: JSAnimation) => apply(a.progress),
+      onComplete: settle,
+    });
+  };
+
+  const run = (rawIds?: string[]): void => {
+    try {
+      cancelGate();
+      const o = ctx.opts();
+      if (!o.enabled || !(o.ms > 0)) {
+        stop();
+        return;
+      }
+      const st = sidebarStyleFrom(o.style);
+      const t = target(st, o, rawIds);
+      const seen = new Set<unknown>();
+      const resolve = (ids: string[]): NodeLike[] => {
+        const out: NodeLike[] = [];
+        for (const id of ids) {
+          if (!id) continue;
+          let n: MaybeNode = null;
+          try {
+            n = ctx.byId(id);
+          } catch {
+            n = null;
+          }
+          if (n && !seen.has(n)) {
+            seen.add(n);
+            out.push(n);
+          }
+        }
+        return out;
+      };
+      let nodes = resolve(t.ids);
+      if (!nodes.length && t.fallback) {
+        seen.clear();
+        nodes = resolve([t.fallback()]);
+      }
+      if (!nodes.length) {
+        stop();
+        return;
+      }
+      entries = nodes.map((node, i, arr) => (t.cascade ? { node, i, n: arr.length } : { node, i: 0, n: 1 }));
+      style = st;
+      cfg = {
+        dist: Number.isFinite(o.slideCells) && o.slideCells > 0 ? Math.round(o.slideCells) : 0,
+        span: o.staggerPct / 100,
+        ease: o.ease,
+        dir: o.dir,
+      };
+      ensure(o.ms);
+      apply(0);
+      let frames = 0;
+      const cb = async (_dt: number): Promise<void> => {
+        frames++;
+        if (frames >= 2) {
+          cancelGate();
+          try {
+            tl?.restart();
+          } catch {}
+        }
+      };
+      if (typeof ctx.renderer?.setFrameCallback === "function") {
+        frameCb = cb;
+        try {
+          ctx.renderer.setFrameCallback(cb);
+        } catch {
+          frameCb = null;
+        }
+      }
+      fallback = sched.setTimeout(() => {
+        cancelGate();
+        try {
+          tl?.restart();
+        } catch {}
+      }, 100);
+    } catch {
+      stop();
+    }
+  };
+
+  try {
+    if (typeof ctx.renderer?.setFrameCallback === "function") engine.attach(ctx.renderer);
+  } catch {}
+
+  return { run, stop };
+};
+
+// --- Sidebar intro: wraps the shared engine. Rows cascade in stagger styles;
+// fade/slide move the whole panel as one root node (the cascade falls back
+// to the root when there is nothing to cascade over).
 type SidebarAnimCtx = {
   renderer: CliRenderer;
   byId(id: string): MaybeNode;
@@ -116,219 +304,20 @@ type SidebarAnimCtx = {
 };
 
 export const makeSidebarAnim = (ctx: SidebarAnimCtx) => {
-  let tl: ReturnType<typeof createTimeline> | null = null;
-  let usedMs = -1;
-  const holder = { p: 0 };
-  let entries: Array<{ node: NodeLike; i: number; n: number }> = [];
-  let cfg: SidebarAnimCfg = {};
-  let style: SidebarAnimStyle = "fade";
-  const sched: Scheduler = ctx.sched ?? globalThis;
-
-  // pending start gate: the renderer frame callback + the timeout fallback.
-  // Both are cancelled by replay/stop so a stale gate can never start a
-  // timeline retargeted at newer nodes.
-  let frameCb: ((dt: number) => Promise<void>) | null = null;
-  let fallback: unknown = null;
-  const cancelGate = (): void => {
-    if (frameCb) {
-      try {
-        ctx.renderer?.removeFrameCallback?.(frameCb);
-      } catch {}
-      frameCb = null;
-    }
-    if (fallback !== null && fallback !== undefined) {
-      try {
-        sched.clearTimeout(fallback);
-      } catch {}
-      fallback = null;
-    }
-  };
-
-  const write = (node: NodeLike, f: SidebarAnimFrame): void => {
-    try {
-      node.opacity = Number.isFinite(f.opacity) ? f.opacity : 1;
-      // whole cells only: a fractional translate propagates to child image
-      // placements and OpenTUI's buffer.drawImage rejects them
-      node.translateX = quantizeDy(f.dx);
-      node.translateY = quantizeDy(f.dy);
-    } catch {}
-  };
-
-  const apply = (raw: number): void => {
-    for (const { node, i, n } of entries) {
-      if (!node) continue;
-      write(node, sidebarFrameAt(style, raw, i, n, cfg));
-    }
-  };
-
-  const settle = (): void => {
-    if (!entries.length) return;
-    for (const { node } of entries) if (node) write(node, { opacity: 1, dx: 0, dy: 0 });
-    // NO Bun.gc here (same reason as file-anim): a synchronous full GC inside
-    // the settle frame stalls the render loop for no measurable gain.
-  };
-
-  // cancel a running intro: drop the gate, unregister, snap the current nodes
-  // back to rest, and forget the timeline so the next play re-registers it
-  const stop = (): void => {
-    cancelGate();
-    if (tl) {
-      try {
-        engine.unregister(tl);
-      } catch {}
-    }
-    tl = null;
-    usedMs = -1;
-    settle();
-    entries = [];
-  };
-
-  // one item, recreated only when the duration changes (duration is baked at
-  // add time); restart() retargets the node list without accumulating items
-  const ensure = (ms: number): void => {
-    if (tl && usedMs === ms) return;
-    if (tl) {
-      try {
-        engine.unregister(tl);
-      } catch {}
-    }
-    usedMs = ms;
-    tl = createTimeline({ autoplay: false });
-    tl.add(holder, {
-      p: 1,
-      duration: ms,
-      ease: "linear",
-      onUpdate: (a: JSAnimation) => apply(a.progress),
-      onComplete: settle,
-    });
-  };
-
-  const play = (): void => {
-    try {
-      cancelGate();
-      const o = ctx.opts();
-      if (!o.enabled || !(o.ms > 0)) {
-        stop();
-        return;
-      }
-      const st = sidebarStyleFrom(o.style);
-      const lookup = (id: string): MaybeNode => {
-        try {
-          return ctx.byId(id);
-        } catch {
-          return null;
-        }
+  const anim = makeIntroAnim<SidebarAnimOpts>(ctx, (st, o) => {
+    if (st === "stagger" || st === "stagger-slide")
+      return {
+        ids: [...(o.includeTitle ? [ctx.titleId()] : []), ...(ctx.rowIds() ?? [])],
+        cascade: true,
+        fallback: ctx.rootId,
       };
-      // only resolvable ids come back: an unresolvable one has nothing to animate
-      const deduped = (ids: string[]): NodeLike[] => {
-        const seen = new Set<unknown>();
-        const out: NodeLike[] = [];
-        for (const id of ids) {
-          const n = lookup(id);
-          if (n && !seen.has(n)) {
-            seen.add(n);
-            out.push(n);
-          }
-        }
-        return out;
-      };
-      if (st === "stagger" || st === "stagger-slide") {
-        // rows cascade (opacity, or each row's own slide+fade), the title
-        // leading at index 0 when opted in; the root animates alone (reads
-        // as a plain fade) only when there is nothing to cascade over
-        const head = o.includeTitle ? [ctx.titleId()] : [];
-        const items = deduped([...head, ...(ctx.rowIds() ?? [])]);
-        const animated = items.length ? items : deduped([ctx.rootId()]);
-        if (!animated.length) {
-          stop();
-          return;
-        }
-        entries = animated.map((node, i, arr) => ({ node, i, n: arr.length }));
-      } else {
-        // fade/slide move the whole sidebar as one root node
-        const animated = deduped([ctx.rootId()]);
-        if (!animated.length) {
-          stop();
-          return;
-        }
-        const only = animated[0];
-        if (!only) {
-          stop();
-          return;
-        }
-        entries = [{ node: only, i: 0, n: 1 }];
-      }
-      style = st;
-      cfg = {
-        dist: Number.isFinite(o.slideCells) && o.slideCells > 0 ? Math.round(o.slideCells) : 0,
-        span: o.staggerPct / 100,
-        ease: o.ease,
-        dir: o.dir,
-      };
-      ensure(o.ms);
-      // stage frame 0 synchronously so the first presented frame never flashes
-      // the finished sidebar before the intro starts
-      apply(0);
-      let frames = 0;
-      const cb = async (_dt: number): Promise<void> => {
-        frames++;
-        if (frames >= 2) {
-          cancelGate();
-          try {
-            tl?.restart();
-          } catch {}
-        }
-      };
-      if (typeof ctx.renderer?.setFrameCallback === "function") {
-        frameCb = cb;
-        try {
-          ctx.renderer.setFrameCallback(cb);
-        } catch {
-          frameCb = null;
-        }
-      }
-      fallback = sched.setTimeout(() => {
-        cancelGate();
-        try {
-          tl?.restart();
-        } catch {}
-      }, 100);
-    } catch {
-      stop();
-    }
-  };
-
-  // A renderer without a frame loop (unit-test fakes) must never reach
-  // engine.attach: attach overwrites the singleton's renderer BEFORE calling
-  // setFrameCallback, so a fake wedges the shared engine — every later
-  // attach (including other test files in the same process) throws out of
-  // detach and no timeline ever advances again.
-  try {
-    if (typeof ctx.renderer?.setFrameCallback === "function") engine.attach(ctx.renderer);
-  } catch {}
-
-  return { play, stop };
+    return { ids: [ctx.rootId()], cascade: false };
+  });
+  return { play: () => anim.run(), stop: anim.stop };
 };
 
-// --- Top bar intro: cold-boot fade/slide/stagger over the pane toolbars'
-// contents (buttons + crumbs), plus the per-navigate crumbs replay. Same
-// timeline engine + curves as the sidebar intro (`sidebarFrameAt`/
-// `sidebarStyleFrom` above); only the node resolution is new. `fade`/`slide`
-// move the entries as ONE wave (each runs i=0/n=1, so `slide` never staggers
-// the set apart), while the stagger styles cascade across them in list order.
-// Render-only props (opacity + whole-cell translates), same as the sidebar
-// intro, so rethemeChrome can never collide with a running intro. ---
-
-export type TopbarAnimOpts = {
-  enabled: boolean;
-  style: string;
-  ms: number;
-  slideCells: number;
-  dir: SlideDir;
-  staggerPct: number;
-  ease: EaseKey;
-};
-
+// --- Top bar intro: wraps the shared engine. play() animates barIds(); playIds()
+// animates an explicit subset (per-navigate: only the newly appeared crumbs).
 type TopbarAnimCtx = {
   renderer: CliRenderer;
   byId(id: string): MaybeNode;
@@ -339,172 +328,9 @@ type TopbarAnimCtx = {
 };
 
 export const makeTopbarAnim = (ctx: TopbarAnimCtx) => {
-  let tl: ReturnType<typeof createTimeline> | null = null;
-  let usedMs = -1;
-  const holder = { p: 0 };
-  let entries: Array<{ node: NodeLike; i: number; n: number }> = [];
-  let cfg: SidebarAnimCfg = {};
-  let style: SidebarAnimStyle = "fade";
-  const sched: Scheduler = ctx.sched ?? globalThis;
-
-  // pending start gate: same 2nd-frame + 100ms-fallback shape as the sidebar
-  // intro (a wall-clock start can run a short intro before the terminal
-  // presents its first frame on cold boot, finishing unseen)
-  let frameCb: ((dt: number) => Promise<void>) | null = null;
-  let fallback: unknown = null;
-  const cancelGate = (): void => {
-    if (frameCb) {
-      try {
-        ctx.renderer?.removeFrameCallback?.(frameCb);
-      } catch {}
-      frameCb = null;
-    }
-    if (fallback !== null && fallback !== undefined) {
-      try {
-        sched.clearTimeout(fallback);
-      } catch {}
-      fallback = null;
-    }
-  };
-
-  const write = (node: NodeLike, f: SidebarAnimFrame): void => {
-    try {
-      node.opacity = Number.isFinite(f.opacity) ? f.opacity : 1;
-      // whole cells only: a fractional translate propagates to child image
-      // placements and OpenTUI's buffer.drawImage rejects them
-      node.translateX = quantizeDy(f.dx);
-      node.translateY = quantizeDy(f.dy);
-    } catch {}
-  };
-
-  const apply = (raw: number): void => {
-    for (const { node, i, n } of entries) {
-      if (!node) continue;
-      write(node, sidebarFrameAt(style, raw, i, n, cfg));
-    }
-  };
-
-  const settle = (): void => {
-    if (!entries.length) return;
-    for (const { node } of entries) if (node) write(node, { opacity: 1, dx: 0, dy: 0 });
-    // NO Bun.gc here (same reason as file-anim): a synchronous full GC inside
-    // the settle frame stalls the render loop for no measurable gain.
-  };
-
-  const stop = (): void => {
-    cancelGate();
-    if (tl) {
-      try {
-        engine.unregister(tl);
-      } catch {}
-    }
-    tl = null;
-    usedMs = -1;
-    settle();
-    entries = [];
-  };
-
-  // one item, recreated only when the duration changes (duration is baked at
-  // add time); restart() retargets the node list without accumulating items
-  const ensure = (ms: number): void => {
-    if (tl && usedMs === ms) return;
-    if (tl) {
-      try {
-        engine.unregister(tl);
-      } catch {}
-    }
-    usedMs = ms;
-    tl = createTimeline({ autoplay: false });
-    tl.add(holder, {
-      p: 1,
-      duration: ms,
-      ease: "linear",
-      onUpdate: (a: JSAnimation) => apply(a.progress),
-      onComplete: settle,
-    });
-  };
-
-  // shared start: resolve + dedupe the id list, stage frame 0, arm the
-  // 2nd-frame/timeout start gate. `play()` animates the ctx id list (boot
-  // intro); `playIds()` animates an explicit subset (per-navigate: only the
-  // newly appeared crumbs — the shared prefix stays put).
-  const run = (rawIds: string[]): void => {
-    try {
-      cancelGate();
-      const o = ctx.opts();
-      if (!o.enabled || !(o.ms > 0)) {
-        stop();
-        return;
-      }
-      const st = sidebarStyleFrom(o.style);
-      const seen = new Set<unknown>();
-      const bars: NodeLike[] = [];
-      for (const id of rawIds) {
-        let n: MaybeNode = null;
-        try {
-          n = ctx.byId(id);
-        } catch {
-          n = null;
-        }
-        if (n && !seen.has(n)) {
-          seen.add(n);
-          bars.push(n);
-        }
-      }
-      if (!bars.length) {
-        stop();
-        return;
-      }
-      // fade/slide move the entries as one wave (i=0/n=1 each — `slide` must
-      // not stagger the set apart); the stagger styles cascade across them
-      const cascade = st === "stagger" || st === "stagger-slide";
-      entries = bars.map((node, i, arr) => (cascade ? { node, i, n: arr.length } : { node, i: 0, n: 1 }));
-      style = st;
-      cfg = {
-        dist: Number.isFinite(o.slideCells) && o.slideCells > 0 ? Math.round(o.slideCells) : 0,
-        span: o.staggerPct / 100,
-        ease: o.ease,
-        dir: o.dir,
-      };
-      ensure(o.ms);
-      // stage frame 0 synchronously so the first presented frame never flashes
-      // the finished bars before the intro starts
-      apply(0);
-      let frames = 0;
-      const cb = async (_dt: number): Promise<void> => {
-        frames++;
-        if (frames >= 2) {
-          cancelGate();
-          try {
-            tl?.restart();
-          } catch {}
-        }
-      };
-      if (typeof ctx.renderer?.setFrameCallback === "function") {
-        frameCb = cb;
-        try {
-          ctx.renderer.setFrameCallback(cb);
-        } catch {
-          frameCb = null;
-        }
-      }
-      fallback = sched.setTimeout(() => {
-        cancelGate();
-        try {
-          tl?.restart();
-        } catch {}
-      }, 100);
-    } catch {
-      stop();
-    }
-  };
-
-  const play = (): void => run(ctx.barIds() ?? []);
-  const playIds = (ids: string[]): void => run(ids ?? []);
-
-  try {
-    if (typeof ctx.renderer?.setFrameCallback === "function") engine.attach(ctx.renderer);
-  } catch {}
-
-  return { play, playIds, stop };
+  const anim = makeIntroAnim<TopbarAnimOpts>(ctx, (st, _o, rawIds) => ({
+    ids: rawIds ?? ctx.barIds() ?? [],
+    cascade: st === "stagger" || st === "stagger-slide",
+  }));
+  return { play: () => anim.run(ctx.barIds() ?? []), playIds: (ids: string[]) => anim.run(ids ?? []), stop: anim.stop };
 };

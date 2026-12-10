@@ -14,12 +14,12 @@ import type { Stats } from "node:fs";
 import { opendir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { destroyChildren, debounced, type Scheduler } from "../lib/uiutil";
-import { slotBg, type UiStyle } from "./style";
+import { dividerRow, slotBg, type UiStyle } from "./style";
 import { extOf, fileIconFor, fileIsAudio, fileIsGif, fileIsImage, fileIsVideo, gifFrameCount } from "../fs/filetype";
 import { isPrivilegeError } from "../fs/elevate";
 import { errCode } from "../fs/fsutil";
 import { detectArchiveFormat } from "../fs/archive";
-import { readArchiveEntries, type ArchiveEntryInfo } from "../fs/archive-read";
+import { type ArchiveListEntry, readArchiveEntries } from "../fs/archive-read";
 import { fmtBytes } from "../fs/propsinfo";
 import { canThumbVideo } from "./icons";
 import type { ThumbJob } from "./ui-slots";
@@ -28,7 +28,7 @@ import type { Theme } from "../config/config";
 import type { WrapMode } from "../config/config-schema";
 import { scrollbarTrackColors } from "./ui-boot-layout";
 import type { MaybeNode } from "../lib/node-like";
-import { refreshQuicklook, setQuicklookRenderer, type QuicklookGeometry } from "./ui-quicklook";
+import type { QuicklookGeometry, QuicklookSession } from "./ui-quicklook";
 
 // --- Preview pane (right sidebar): image thumbs go through the shared
 // thumb-job sink, text files render via CodeRenderable + tree-sitter
@@ -53,39 +53,43 @@ type PreviewCtx = {
   // Is the preview ACTUALLY on screen? With auto-hide on it is collapsed most
   // of the time, yet every selection move would still rebuild the pane (and
   // allocate its native Text/Code buffers) — pure wasted churn that OOMs this
-  // app. Skip the rebuild entirely while hidden/collapsed. Absent = visible.
+  // app. Skip the rebuild entirely while hidden/collapsed. Wiring always
+  // supplies it.
   // The quicklook float ignores these gates on purpose: it exists to preview
   // while the pane is hidden.
-  visible?(): boolean;
+  visible(): boolean;
   // coalesce rapid selection-driven rebuilds (arrow keys, rubber band) instead
   // of clearing + re-allocating the pane per step; injectable for tests
-  sched?: Scheduler;
+  sched: Scheduler;
   termH(): number; // renderer.terminalHeight — LIVE read
   focusKey(): string | null; // focused tile's key, else null
   tileRefs: Map<string, { selected: boolean }>; // tileRefsByKey — shared by ref; only .forEach read here
   pushThumbJob(job: ThumbJob): void; // thumbJobs is SWAPPED (reassigned) by drainThumbs — never capture the array
+  // the one quicklook session this instance registers its float renderer on
+  // (built once in index.ts, shared with the keymap quicklook widget)
+  quicklookSession: QuicklookSession;
   drainThumbs(): void;
   drainIconQueue(): void;
   nextIconId(): string; // `tfm-icon-${iconSeq++}`
   fallbackGlyphFor(name: string): string; // glyph[name] ?? glyph.file!
   // tty mode (linux console): skip the image raster branch, no graphics
   // protocol, so the slot would sit empty. force-glyph does the same for
-  // buggy kitty impls. Optional so test fakes keep working.
-  isTtyMode?(): boolean;
-  forceGlyph?(): boolean;
+  // buggy kitty impls. Wiring always supplies both.
+  isTtyMode(): boolean;
+  forceGlyph(): boolean;
   // global wrap mode ([ui] wrap-mode): code bodies and markdown fences
   // render in this mode; prose (.txt bodies, markdown paragraphs) always
-  // word-wraps. Optional so test fakes keep working; absent = none (clip).
-  wrapMode?(): WrapMode;
+  // word-wraps.
+  wrapMode(): WrapMode;
   // plugin preview text (first matching ext wins in load order). Null/empty =
   // fall through to core. Throwing never breaks the pane. Stale guarded by
   // the same gen-counter as core file reads.
-  pluginPreview?: (path: string) => Promise<string | null>;
+  pluginPreview: (path: string) => Promise<string | null>;
   // root preview: non-interactive `sudo -n cat` only (cached timestamp) — a
   // preview must never pop a password prompt on every focus move. Null =
   // keep the blank pane, same as an unreadable file today. Files only:
   // unreadable directories still show "can't list this folder".
-  sudoCat?: (path: string) => Promise<string | null>;
+  sudoCat: (path: string) => Promise<string | null>;
 };
 
 // which container the shared render paints into: one gen counter and one
@@ -135,7 +139,7 @@ const countDirEntries = async (dir: string): Promise<number> => {
 
 // one archive listing row: the name clipped so the size column stays
 // right-aligned (the tail is kept — the file name lives there)
-const archiveRow = (e: ArchiveEntryInfo, w: number): string => {
+const archiveRow = (e: ArchiveListEntry, w: number): string => {
   const size = fmtBytes(e.size);
   const nameW = Math.max(1, w - 4 - size.length);
   const name = e.name.length > nameW ? `…${e.name.slice(-(nameW - 1))}` : e.name;
@@ -280,7 +284,7 @@ export const makePreview = (ctx: PreviewCtx) => {
     const isDirTarget = st.isDirectory();
 
     target.add(Text({ content: ` ${path.basename(key)}${isDirTarget ? "/" : ""}`, fg: colors.white }));
-    target.add(Text({ content: "~".repeat(Math.max(0, geo.w - 2)), fg: colors.divider }));
+    target.add(Text({ content: dividerRow("~", geo.w), fg: colors.divider }));
 
     // directories show a count + pointer instead of a blank pane under a
     // header (full stats live in right-click → Properties…)
@@ -304,20 +308,18 @@ export const makePreview = (ctx: PreviewCtx) => {
 
     // plugin previews win over core (csv viewers, log colorizers…) — first
     // matching ext in load order. Empty/throwing falls through to core.
-    if (ctx.pluginPreview) {
-      try {
-        const text = await ctx.pluginPreview(key);
-        if (gen !== s.gen) return;
-        if (typeof text === "string" && text.length) {
-          const maxLines = Math.max(4, geo.h - 8);
-          for (const line of text.split("\n").slice(0, maxLines)) {
-            target.add(Text({ content: ` ${line}`.slice(0, Math.max(0, geo.w - 1)), fg: colors.white }));
-          }
-          return;
-        }
-      } catch {}
+    try {
+      const text = await ctx.pluginPreview(key);
       if (gen !== s.gen) return;
-    }
+      if (typeof text === "string" && text.length) {
+        const maxLines = Math.max(4, geo.h - 8);
+        for (const line of text.split("\n").slice(0, maxLines)) {
+          target.add(Text({ content: ` ${line}`.slice(0, Math.max(0, geo.w - 1)), fg: colors.white }));
+        }
+        return;
+      }
+    } catch {}
+    if (gen !== s.gen) return;
 
     // archives: a READ-ONLY listing (name + size rows) — nothing is extracted
     // and nothing is entered (browsing inside an archive is its own feature).
@@ -355,8 +357,8 @@ export const makePreview = (ctx: PreviewCtx) => {
     // of nothing (skipped in tty / force-glyph mode, no working graphics)
     const isVideo = fileIsVideo(key);
     if (
-      !ctx.isTtyMode?.() &&
-      !ctx.forceGlyph?.() &&
+      !ctx.isTtyMode() &&
+      !ctx.forceGlyph() &&
       (fileIsImage(key) || (isVideo && canThumbVideo())) &&
       st.size > 0 &&
       st.size <= 26214400
@@ -417,7 +419,7 @@ export const makePreview = (ctx: PreviewCtx) => {
     } catch (err) {
       // privileged file: one quiet non-interactive attempt (never prompts —
       // focus moves constantly, a password popup per move is unusable)
-      if (!isPrivilegeError(err) || !ctx.sudoCat) return;
+      if (!isPrivilegeError(err)) return;
       const elevated = await ctx.sudoCat(key).catch(() => null);
       if (gen !== s.gen) return;
       if (!elevated) return;
@@ -441,7 +443,7 @@ export const makePreview = (ctx: PreviewCtx) => {
       // code. Files without a tree-sitter filetype render as unstyled code
       // and follow the mode too (they used to force word wrap as "prose",
       // which char-sliced long key=value config lines).
-      const wrap: WrapMode = ctx.wrapMode?.() ?? "none";
+      const wrap: WrapMode = ctx.wrapMode();
       const cache = s.code;
       if (cache && cache.key === key && cache.mtimeMs === mtimeMs && cache.size === size && cache.wrap === wrap) {
         target.add(cache.node);
@@ -529,7 +531,7 @@ export const makePreview = (ctx: PreviewCtx) => {
 
   const renderPreviewNow = async (): Promise<void> => {
     if (!ctx.previewEnabled()) return;
-    if (ctx.visible && !ctx.visible()) return;
+    if (!ctx.visible()) return;
     const pane = ctx.byId("tfm-preview");
     if (!pane) return;
     await renderInto(pane, "pane", { w: ctx.previewWidth(), h: ctx.termH() });
@@ -543,18 +545,18 @@ export const makePreview = (ctx: PreviewCtx) => {
     () => {
       void renderPreviewNow();
     },
-    ctx.sched ?? globalThis,
+    ctx.sched,
   );
   const renderPreview = (): void => {
     schedulePreview();
     // the quicklook float follows the selection like the pane (no-op while
     // closed); it debounces itself
-    refreshQuicklook();
+    ctx.quicklookSession.refresh();
   };
 
   // the quicklook float renders this same content into its own container —
   // registered once per preview instance (the app has exactly one)
-  setQuicklookRenderer((target, geo) => {
+  ctx.quicklookSession.setRenderer((target, geo) => {
     void renderInto(target, "float", geo);
   });
 

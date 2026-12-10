@@ -63,6 +63,8 @@ const harness = async (opts: { toolbar: string[]; viewMode?: ViewMode; commands?
     viewMode: () => mode,
     commands: () => opts.commands ?? [],
     setStatus: (m) => status.push(m),
+    transparentForce: () => false,
+    setPointer: () => {},
   });
   await t.renderOnce();
   const node = (id: string): any => t.renderer.root.findDescendantById(id);

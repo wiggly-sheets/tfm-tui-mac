@@ -1,8 +1,9 @@
 import { Box, type MouseEvent, Text } from "@opentui/core";
-import { floatSurface, type UiStyle } from "./style";
+import { dividerRow, floatSurface, type UiStyle } from "./style";
 import type { Theme } from "../config/config";
 import { advanceCursor, destroyChildren } from "../lib/uiutil";
 import { FLOAT_Z, type Floats } from "./floats";
+import { makeFloatPanel } from "./float-panel";
 import type { MaybeNode } from "../lib/node-like";
 import type { PointerStyle } from "../lib/pointer";
 import type { IconSlotHandle } from "./ui-slots";
@@ -10,8 +11,8 @@ import type { IconSlotHandle } from "./ui-slots";
 // --- Floating menu widget: right-click context menu + the file-menu panel row
 // renderer. Ids tfm-filemenu / tfm-filemenu-panel stay byte-identical for
 // rethemeChrome; theme/renderer access arrives via ctx (same seam as
-// ui-dialogs). Open/close state routes through ./floats (the single source of
-// truth): this module keeps only rendering + the raw teardown.
+// ui-dialogs). Open/close lifecycle lives in ./float-panel (policy in
+// ./floats): this module keeps only rendering + its own state reset.
 //
 // Submenus: an entry with `submenu` renders a rasterized chevron and opens a
 // sibling flyout panel (`tfm-filemenu-sub`) aligned to its row — flipped to the
@@ -46,8 +47,7 @@ type MenuCtx = {
   menuW: number;
   floats: Floats;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
   makeIconSlot(
     name: string,
     states: { fg: string; bg: string }[],
@@ -70,27 +70,24 @@ type MenuState = {
 export const makeMenu = (ctx: MenuCtx) => {
   let state: MenuState | null = null;
 
-  // raw teardown — registered with floats at open time, invoked by floats
-  // (public closeFileMenu is floats.close("filemenu"))
   const removeSub = (): void => {
     const sub = ctx.byId("tfm-filemenu-sub");
     sub?.parent?.remove(sub);
-  };
-  const rawCloseMenu = () => {
-    removeSub();
-    const scrim = ctx.byId("tfm-filemenu");
-    scrim?.parent?.remove(scrim);
-    state = null;
-    // the hovered row's out never fires (its node is gone) — restore here or
-    // the pointer sticks until the next move (same stale-until-move rule as
-    // the highlight paint)
-    ctx.setPointer?.("default");
   };
 
   const subEntries = (): ListEntry[] | null =>
     state && state.subIdx !== null ? (state.entries[state.idx]?.submenu ?? null) : null;
 
   // shared row builder for the main panel and its flyout
+  // one shape for the per-row icon/chevron/hint slots: rest fg on the panel
+  // bg, hover fg on the accent bg — the third state (hover) is shared
+  const menuSlotStates = (restFg: string, active: boolean): { fg: string; bg: string }[] => {
+    const colors = ctx.colors();
+    return [
+      { fg: restFg, bg: active ? colors.accentBg : colors.sidebarBg },
+      { fg: colors.white, bg: colors.accentBg },
+    ];
+  };
   const rowNode = (entry: ListEntry, active: boolean, onHover: () => void, onActivate: () => void) => {
     const colors = ctx.colors();
     if (entry.sep) return Box({ width: "100%", height: 1 });
@@ -111,45 +108,13 @@ export const makeMenu = (ctx: MenuCtx) => {
         },
         onMouseMove: onHover,
       },
-      ...(entry.icon
-        ? [
-            ctx.makeIconSlot(
-              entry.icon,
-              [
-                { fg: colors.white, bg: active ? colors.accentBg : colors.sidebarBg },
-                { fg: colors.white, bg: colors.accentBg },
-              ],
-              1,
-              active ? 1 : 0,
-            ).el,
-          ]
-        : []),
+      ...(entry.icon ? [ctx.makeIconSlot(entry.icon, menuSlotStates(colors.white, active), 1, active ? 1 : 0).el] : []),
       Text({ content: entry.label, fg: colors.white }),
       Box({ flexGrow: 1 }),
       ...(entry.submenu
-        ? [
-            ctx.makeIconSlot(
-              "chevron-right",
-              [
-                { fg: colors.sidebarFgMuted, bg: active ? colors.accentBg : colors.sidebarBg },
-                { fg: colors.white, bg: colors.accentBg },
-              ],
-              1,
-              active ? 1 : 0,
-            ).el,
-          ]
+        ? [ctx.makeIconSlot("chevron-right", menuSlotStates(colors.sidebarFgMuted, active), 1, active ? 1 : 0).el]
         : entry.hintIcon
-          ? [
-              ctx.makeIconSlot(
-                entry.hintIcon,
-                [
-                  { fg: colors.sidebarFgMuted, bg: active ? colors.accentBg : colors.sidebarBg },
-                  { fg: colors.white, bg: colors.accentBg },
-                ],
-                1,
-                active ? 1 : 0,
-              ).el,
-            ]
+          ? [ctx.makeIconSlot(entry.hintIcon, menuSlotStates(colors.sidebarFgMuted, active), 1, active ? 1 : 0).el]
           : entry.hint
             ? [Text({ content: `${entry.hint} `, fg: colors.sidebarFgMuted })]
             : []),
@@ -190,7 +155,7 @@ export const makeMenu = (ctx: MenuCtx) => {
     livePanel.add(
       Box(
         { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
-        Text({ content: ` ${"~".repeat(w - 2)}`, fg: colors.divider }),
+        Text({ content: ` ${dividerRow("~", w)}`, fg: colors.divider }),
       ),
     );
     items.forEach((e, i) => {
@@ -202,7 +167,7 @@ export const makeMenu = (ctx: MenuCtx) => {
             // position truth (pointer) before change truth (highlight): the
             // keyboard cursor may already sit here, in which case no repaint
             // runs but the shape must still set
-            ctx.setPointer?.("pointer");
+            ctx.setPointer("pointer");
             if (state && state.subIdx !== i) {
               state.subIdx = i;
               renderSubMenu();
@@ -227,7 +192,7 @@ export const makeMenu = (ctx: MenuCtx) => {
     panel.add(
       Box(
         { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
-        Text({ content: ` ${"~".repeat(ctx.menuW - 2)}`, fg: colors.divider }),
+        Text({ content: ` ${dividerRow("~", ctx.menuW)}`, fg: colors.divider }),
       ),
     );
     state.entries.forEach((e, i) => {
@@ -240,7 +205,7 @@ export const makeMenu = (ctx: MenuCtx) => {
             // same rule as the submenu hover above. Hovering another row
             // swaps/closes the flyout; a freshly opened flyout has NO cursor
             // until the next move/hover
-            ctx.setPointer?.("pointer");
+            ctx.setPointer("pointer");
             if (state && state.idx !== i) {
               state.idx = i;
               state.subIdx = e.submenu ? -1 : null;
@@ -287,51 +252,70 @@ export const makeMenu = (ctx: MenuCtx) => {
     if (it && !it.sep) it.action();
   };
 
-  // small unscoped box spawned at the cursor — no scrim. floats.open replaces
-  // any open popup (the raw teardown removes the old node first)
-  const openContextMenu = (x: number, y: number, _title: string, entries: ListEntry[]): void => {
-    const colors = ctx.colors();
-    ctx.floats.open("filemenu", rawCloseMenu);
-    const w = ctx.menuW;
-    const h = entries.length + 2;
-    let px = x,
-      py = y;
-    if (px + w > ctx.termW() - 1) px = Math.max(0, ctx.termW() - w - 1);
-    if (py + h > ctx.termH() - 1) py = Math.max(0, ctx.termH() - h - 1);
-    // no cursor on open — the first arrow/hover selects (Nautilus-style). The
-    // key router's step() treats idx -1 as "fill first (down) / last (up)".
-    state = {
-      idx: -1,
-      entries,
-      subIdx: null,
-      px,
-      py,
-    };
-    const menu = Box(
-      {
-        id: "tfm-filemenu",
-        position: "absolute",
-        left: px,
-        top: py,
-        width: w,
-        // above every modal (props/prompt/conflict/toast) — context menus can be
-        // spawned from inside any of them
-        zIndex: FLOAT_Z.filemenu,
-        ...floatSurface(ctx.uiStyle(), colors, colors.sidebarBg),
-        flexDirection: "column",
+  // lifecycle (open flag, node removal, pointer restore) lives in the
+  // shared panel factory; this surface is anchored at the cursor with no
+  // scrim, so the panel node itself is the factory's removal/surface id.
+  // Re-opening replaces (factory default), matching floats' non-modal rule.
+  const panel = makeFloatPanel<{ x: number; y: number; entries: ListEntry[] }, void>(
+    { floats: ctx.floats, byId: ctx.byId, uiStyle: ctx.uiStyle, colors: ctx.colors, setPointer: ctx.setPointer },
+    {
+      kind: "filemenu",
+      id: "tfm-filemenu",
+      surfaceId: "tfm-filemenu",
+      onClose: () => {
+        removeSub();
+        state = null;
       },
-      Box({ id: "tfm-filemenu-panel", width: "100%", flexDirection: "column" }),
-    );
-    ctx.rootAdd(menu);
-    renderFileMenu();
-    ctx.stripSelectable();
+      mount: ({ x, y, entries }) => {
+        const colors = ctx.colors();
+        const w = ctx.menuW;
+        const h = entries.length + 2;
+        let px = x,
+          py = y;
+        if (px + w > ctx.termW() - 1) px = Math.max(0, ctx.termW() - w - 1);
+        if (py + h > ctx.termH() - 1) py = Math.max(0, ctx.termH() - h - 1);
+        // no cursor on open — the first arrow/hover selects (Nautilus-style). The
+        // key router's step() treats idx -1 as "fill first (down) / last (up)".
+        state = {
+          idx: -1,
+          entries,
+          subIdx: null,
+          px,
+          py,
+        };
+        const menu = Box(
+          {
+            id: "tfm-filemenu",
+            position: "absolute",
+            left: px,
+            top: py,
+            width: w,
+            // above every modal (props/prompt/conflict/toast) — context menus can be
+            // spawned from inside any of them
+            zIndex: FLOAT_Z.filemenu,
+            ...floatSurface(ctx.uiStyle(), colors, colors.sidebarBg),
+            flexDirection: "column",
+          },
+          Box({ id: "tfm-filemenu-panel", width: "100%", flexDirection: "column" }),
+        );
+        ctx.rootAdd(menu);
+        renderFileMenu();
+        ctx.stripSelectable();
+      },
+    },
+  );
+
+  // small unscoped box spawned at the cursor — no scrim. panel.open replaces
+  // any open popup (the factory teardown removes the old-node first)
+  const openContextMenu = (x: number, y: number, _title: string, entries: ListEntry[]): void => {
+    panel.open({ x, y, entries });
   };
 
   // fileMenuState() returns the LIVE mutable state object — ./keymap's
   // keyboard nav mutates idx/subIdx in place (no setter) and calls
   // renderFileMenu() afterwards; do not snapshot it.
   return {
-    closeFileMenu: () => ctx.floats.close("filemenu"),
+    closeFileMenu: () => panel.close(),
     renderFileMenu,
     openContextMenu,
     openSubmenu,

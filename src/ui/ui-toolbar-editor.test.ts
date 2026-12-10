@@ -67,6 +67,7 @@ const harness = async (opts: { toolbar: ToolbarItemId[] }) => {
     stripLeft: () => 0,
     panelLeft: () => 2,
     setPointer: () => {},
+    transparentForce: () => false,
     repaint: () => repaint(),
   });
   const strip = makeToolbarStrip({
@@ -81,6 +82,7 @@ const harness = async (opts: { toolbar: ToolbarItemId[] }) => {
     commands: () => [],
     setStatus: () => {},
     setPointer: () => {},
+    transparentForce: () => false,
     editor,
   });
   repaint = () => strip.refresh();

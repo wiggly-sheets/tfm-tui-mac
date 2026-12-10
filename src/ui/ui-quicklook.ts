@@ -1,5 +1,6 @@
 import { Box, ScrollBoxRenderable, Text } from "@opentui/core";
 import { FLOAT_Z, type Floats } from "./floats";
+import { makeFloatPanel } from "./float-panel";
 import { makeModalScrim } from "./ui-dialogs";
 import type { Theme } from "../config/config";
 import type { UiStyle } from "../config/config-schema";
@@ -10,7 +11,7 @@ import type { SlotElement } from "./ui-slots";
 // --- Quick Look: a floating, NON-MODAL preview overlay (macOS space-bar Quick
 // Look) that shows the current selection when the preview pane and the info
 // sidebar are both hidden. The CONTENT is not rendered here: the preview
-// module owns it and registers a renderer through setQuicklookRenderer below,
+// module owns it and registers a renderer on its quicklook session,
 // so the pane and the float paint the same thing through one implementation.
 //
 // Keys while open: esc (or the toggle bind) closes, up/down/… scroll the
@@ -20,26 +21,20 @@ import type { SlotElement } from "./ui-slots";
 export type QuicklookGeometry = { w: number; h: number };
 export type QuicklookRenderer = (target: MaybeNode, geo: QuicklookGeometry) => void;
 
-// The preview instance is built by the grid wiring, which this feature must
-// not reach into (another worktree owns it) and which cannot see this module
-// either — so the single live preview instance registers its float renderer
-// here at boot instead of the keymap wiring passing it down.
-let renderer: QuicklookRenderer | null = null;
-export const setQuicklookRenderer = (fn: QuicklookRenderer | null): void => {
-  // A second preview instance (test harness, hot reload) overwrites the
-  // module-level slot with no say from the first. Reject rather than silently
-  // orphan: the first instance's float would keep its overlay open while
-  // refreshQuicklook() started driving the new one, so the old overlay stops
-  // following selection changes forever.
-  if (fn && renderer) return;
-  renderer = fn;
+// Factory: each session owns its renderer slot + live instance, so multiple
+// (test harness, hot reload) instances no longer clobber a module global.
+// Wiring builds ONE session and injects it into both the preview (renderer
+// side) and the keymap quicklook widget.
+export type QuicklookSession = {
+  setRenderer(fn: QuicklookRenderer | null): void;
+  refresh(): void;
+  makeQuicklook(ctx: QuicklookCtx): Quicklook;
 };
 
-// the open float, if any: the preview module calls refreshQuicklook() on every
-// selection change so the overlay follows the cursor like the pane does.
-// makeQuicklook assigns this once at boot; refreshQuicklook reads it live.
-let live: Quicklook | null = null;
-export const refreshQuicklook = (): void => live?.refresh();
+const ID = "tfm-quicklook";
+const BODY_ID = "tfm-quicklook-body";
+const REFRESH_MS = 60;
+const ROW_OVERHEAD = 6;
 
 export type Quicklook = {
   open(): void;
@@ -47,6 +42,8 @@ export type Quicklook = {
   toggle(): void;
   isOpen(): boolean;
   refresh(): void;
+  /** theme-switch repaint while open: panel surface + title + body re-render */
+  repaint(): void;
   /** scroll the rendered body by `lines` (negative = up) */
   scroll(lines: number): void;
   /** scroll by roughly one viewport (dir -1 = up) */
@@ -67,130 +64,159 @@ type QuicklookCtx = {
   drainIconQueue(): void | Promise<void>;
   // injectable for headless tests (absent = the real 60ms debounce)
   schedule?(fn: () => void): void;
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
 };
 
-const ID = "tfm-quicklook";
-const BODY_ID = "tfm-quicklook-body";
-const REFRESH_MS = 60;
-// geometry the shared render expects (mirrors the pane's): body height is
-// termH - 6 and the media fit is termH - 8, so the float passes its own rows + 6
-const ROW_OVERHEAD = 6;
+export const makeQuicklookSession = (): QuicklookSession => {
+  let renderer: QuicklookRenderer | null = null;
+  let live: Quicklook | null = null;
 
-export const makeQuicklook = (ctx: QuicklookCtx): Quicklook => {
-  // Re-creation (test harness, hot reload) silently overwrites the module-
-  // level `live` slot: the second instance's refreshQuicklook() then drives the
-  // new float while any still-open overlay from the first stops following
-  // selection changes. Reject rather than orphan the previous instance.
-  if (live) return live;
-  let opened = false;
-
-  const panelWidth = (): number => Math.max(24, Math.min(ctx.previewWidth() + 2, ctx.termW() - 4));
-  const bodyRows = (): number => Math.max(4, ctx.termH() - ROW_OVERHEAD - 2);
-
-  // the float renders into a plain box: it needs no scrim plumbing of its own,
-  // only the shared skeleton (panel chrome + click-outside dismissal)
-  const bodyNode = (): MaybeNode => ctx.byId(BODY_ID);
-
-  const render = (): void => {
-    const body = bodyNode();
-    if (!body || !renderer) return;
-    renderer(body, { w: Math.max(8, panelWidth() - 2), h: bodyRows() + ROW_OVERHEAD });
-  };
-
-  let pending: ReturnType<typeof setTimeout> | null = null;
-  const refresh = (): void => {
-    if (!opened) return;
-    if (ctx.schedule) {
-      ctx.schedule(render);
-      return;
+  const setRenderer = (fn: QuicklookRenderer | null): void => {
+    // Reject a second renderer rather than silently orphaning the first:
+    // a second registration is a wiring bug, and silently keeping the first
+    // renderer would paint new content through the old closure. Clear with
+    // setRenderer(null) first when a swap is intentional.
+    if (fn && renderer) {
+      throw new Error(
+        "quicklookSession.setRenderer: renderer already registered; clear it with setRenderer(null) or use a fresh makeQuicklookSession()",
+      );
     }
-    if (pending) clearTimeout(pending);
-    pending = setTimeout(() => {
-      pending = null;
-      render();
-    }, REFRESH_MS);
+    renderer = fn;
   };
 
-  const rawClose = (): void => {
-    opened = false;
-    if (pending) {
-      clearTimeout(pending);
-      pending = null;
+  const refresh = (): void => live?.refresh();
+
+  const makeQuicklook = (ctx: QuicklookCtx): Quicklook => {
+    // One session owns exactly one widget (production wires it once). A
+    // second call with a new ctx is a wiring bug, not a rebind: fail loud
+    // instead of silently keeping the first ctx.
+    if (live) {
+      throw new Error(
+        "quicklookSession.makeQuicklook: session already has a live Quicklook; use a fresh makeQuicklookSession() instead of reusing one",
+      );
     }
-    ctx.setPointer?.("default");
-    const scrim = ctx.byId(ID);
-    scrim?.parent?.remove(scrim);
-  };
+    let opened = false;
 
-  const close = (): void => {
-    ctx.floats.close("quicklook");
-  };
+    const panelWidth = (): number => Math.max(24, Math.min(ctx.previewWidth() + 2, ctx.termW() - 4));
+    const bodyRows = (): number => Math.max(4, ctx.termH() - ROW_OVERHEAD - 2);
 
-  const open = (): void => {
-    if (opened) return;
-    ctx.floats.open("quicklook", rawClose);
-    opened = true;
-    const c = ctx.colors();
-    const scrim = makeModalScrim(
-      { uiStyle: ctx.uiStyle, colors: ctx.colors },
-      { id: ID, zIndex: FLOAT_Z.quicklook, panelWidth: panelWidth(), onClose: () => close() },
-      Box(
-        { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, paddingRight: 1 },
-        Text({ id: `${ID}-title`, content: "Quick Look", fg: c.accent }),
-        Box({ flexGrow: 1 }),
-        ctx.escHintBtn(`${ID}-esc`, () => close()),
-      ),
-      // the preview body: the shared render adds its own scroller for the
-      // content that needs one (code/markdown bodies), which scroll() finds;
-      // plain cards (info, listings) just clip
-      Box({ id: BODY_ID, width: "100%", height: bodyRows(), flexDirection: "column", marginTop: 1 }),
-    );
-    ctx.rootAdd(scrim);
-    ctx.stripSelectable();
-    void ctx.drainIconQueue();
-    render();
-  };
+    const bodyNode = (): MaybeNode => ctx.byId(BODY_ID);
 
-  // the scrollbox the shared render mounted inside the body (code/markdown
-  // bodies carry one; plain cards do not, and then scrolling is a no-op).
-  // Iterative BFS, not recursion: a plugin view could nest renderables
-  // arbitrarily deep, and the old recursive walk risked a stack overflow.
-  const SCROLLER_DEPTH_CAP = 64;
-  const scroller = (node: MaybeNode): ScrollBoxRenderable | null => {
-    let queue: MaybeNode[] = [node];
-    let depth = 0;
-    while (queue.length && depth < SCROLLER_DEPTH_CAP) {
-      const next: MaybeNode[] = [];
-      for (const k of queue) {
-        for (const c of (k as { getChildren?: () => unknown[] })?.getChildren?.() ?? []) {
-          if (c instanceof ScrollBoxRenderable) return c;
-          next.push(c as MaybeNode);
-        }
+    const render = (): void => {
+      const body = bodyNode();
+      if (!body || !renderer) return;
+      renderer(body, { w: Math.max(8, panelWidth() - 2), h: bodyRows() + ROW_OVERHEAD });
+    };
+
+    let pending: ReturnType<typeof setTimeout> | null = null;
+    const refreshFn = (): void => {
+      if (!opened) return;
+      if (ctx.schedule) {
+        ctx.schedule(render);
+        return;
       }
-      queue = next;
-      depth++;
-    }
-    return null;
+      if (pending) clearTimeout(pending);
+      pending = setTimeout(() => {
+        pending = null;
+        render();
+      }, REFRESH_MS);
+    };
+
+    const panel = makeFloatPanel<void, void>(
+      { floats: ctx.floats, byId: ctx.byId, uiStyle: ctx.uiStyle, colors: ctx.colors, setPointer: ctx.setPointer },
+      {
+        kind: "quicklook",
+        id: ID,
+        reopens: "ignore",
+        onClose: () => {
+          opened = false;
+          if (pending) {
+            clearTimeout(pending);
+            pending = null;
+          }
+        },
+        mount: () => {
+          opened = true;
+          const c = ctx.colors();
+          const scrim = makeModalScrim(
+            { uiStyle: ctx.uiStyle, colors: ctx.colors },
+            { id: ID, zIndex: FLOAT_Z.quicklook, panelWidth: panelWidth(), onClose: () => close() },
+            Box(
+              { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, paddingRight: 1 },
+              Text({ id: `${ID}-title`, content: "Quick Look", fg: c.accent }),
+              Box({ flexGrow: 1 }),
+              ctx.escHintBtn(`${ID}-esc`, () => close()),
+            ),
+            Box({ id: BODY_ID, width: "100%", height: bodyRows(), flexDirection: "column", marginTop: 1 }),
+          );
+          ctx.rootAdd(scrim);
+          ctx.stripSelectable();
+          void ctx.drainIconQueue();
+          render();
+        },
+      },
+    );
+
+    const close = (): void => {
+      panel.close();
+    };
+
+    const open = (): void => {
+      if (opened) return;
+      panel.open();
+    };
+
+    const SCROLLER_DEPTH_CAP = 64;
+    const scroller = (node: MaybeNode): ScrollBoxRenderable | null => {
+      let queue: MaybeNode[] = [node];
+      let depth = 0;
+      while (queue.length && depth < SCROLLER_DEPTH_CAP) {
+        const next: MaybeNode[] = [];
+        for (const k of queue) {
+          for (const c of (k as { getChildren?: () => unknown[] })?.getChildren?.() ?? []) {
+            if (c instanceof ScrollBoxRenderable) return c;
+            next.push(c as MaybeNode);
+          }
+        }
+        queue = next;
+        depth++;
+      }
+      return null;
+    };
+
+    const scroll = (lines: number): void => {
+      const sc = scroller(bodyNode());
+      if (!sc) return;
+      sc.scrollTop = Math.max(0, sc.scrollTop + lines);
+    };
+
+    const page = (dir: -1 | 1): void => scroll(dir * Math.max(1, bodyRows() - 2));
+
+    const api: Quicklook = {
+      open,
+      close,
+      toggle: () => (opened ? close() : open()),
+      isOpen: () => opened,
+      refresh: refreshFn,
+      // theme-switch repaint (wiring/settings floatRepaints): panel surface
+      // via the shared repaint, then title fg + a synchronous body re-render
+      // (render() directly, not the debounced refreshFn)
+      repaint: () =>
+        panel.repaint(() => {
+          try {
+            const t = ctx.byId(`${ID}-title`);
+            if (t) t.fg = ctx.colors().accent;
+          } catch {}
+          try {
+            render();
+          } catch {}
+        }),
+      scroll,
+      page,
+    };
+    live = api;
+    return api;
   };
 
-  const scroll = (lines: number): void => {
-    const sc = scroller(bodyNode());
-    if (!sc) return;
-    sc.scrollTop = Math.max(0, sc.scrollTop + lines);
-  };
-
-  const page = (dir: -1 | 1): void => scroll(dir * Math.max(1, bodyRows() - 2));
-
-  const api: Quicklook = {
-    open,
-    close,
-    toggle: () => (opened ? close() : open()),
-    isOpen: () => opened,
-    refresh,
-    scroll,
-    page,
-  };
-  live = api;
-  return api;
+  return { setRenderer, refresh, makeQuicklook };
 };

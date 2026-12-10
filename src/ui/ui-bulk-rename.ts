@@ -6,15 +6,16 @@
 
 import { Box, type CliRenderer, Input, type MouseEvent, Text } from "@opentui/core";
 import path from "node:path";
-import { applySurface, btnSurface, floatSurface } from "./style";
-import { makeModalScrim } from "./ui-dialogs";
+import { applySurface, btnSurface, fit, floatSurface } from "./style";
+import { makeFloatPanel } from "./float-panel";
+import { openModalScrim } from "./ui-dialogs";
 import { bulkRenameNames, planBulkRename, type BulkRenamePair, type BulkRenameStyle } from "../fs/bulk-rename";
 import type { Theme } from "../config/config";
 import type { UiStyle } from "../config/config-schema";
 import { FLOAT_Z, type Floats } from "./floats";
 import type { MaybeNode } from "../lib/node-like";
 import type { PointerStyle } from "../lib/pointer";
-import { hoverEvents, type SlotElement } from "./ui-slots";
+import { pointerOnly, textButton, type SlotElement } from "./ui-slots";
 
 type BulkRenameCtx = {
   renderer(): CliRenderer;
@@ -29,8 +30,7 @@ type BulkRenameCtx = {
   floats: Floats;
   performBulkRename(pairs: BulkRenamePair[]): void | Promise<void>;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
 };
 
 const PANEL_W = 76;
@@ -45,14 +45,12 @@ const STYLE_LABELS: Record<BulkRenameStyle, string> = { plain: "1", pad: "01", p
 export const bulkRenamePanelWidth = (termW: number): number => Math.max(24, Math.min(PANEL_W, termW - 2));
 export const bulkRenameRows = (termH: number): number => Math.max(1, Math.min(MAX_PREVIEW, termH - 10));
 
-const trunc = (s: string, w: number): string => (s.length > w ? `${s.slice(0, w - 1)}…` : s);
+const trunc = (s: string, w: number): string => fit(s, w);
 
 export const makeBulkRename = (ctx: BulkRenameCtx) => {
-  let opened = false;
   let items: Array<{ path: string }> = [];
   let value = "";
   let style: BulkRenameStyle = "plain";
-  let focusTimer: ReturnType<typeof setTimeout> | null = null;
   let panelW = PANEL_W;
   let previewRows = MAX_PREVIEW;
 
@@ -129,25 +127,94 @@ export const makeBulkRename = (ctx: BulkRenameCtx) => {
     setStyle(STYLES[(i + 1) % STYLES.length] ?? "plain");
   };
 
-  const rawClose = (): void => {
-    opened = false;
-    items = [];
-    value = "";
-    if (focusTimer !== null) {
-      clearTimeout(focusTimer);
-      focusTimer = null;
-    }
-    try {
-      ctx.byId("tfm-bulkrename-input")?.blur?.();
-    } catch {}
-    const scrim = ctx.byId("tfm-bulkrename");
-    scrim?.parent?.remove(scrim);
-    // the input is gone — default (stale-until-move, same rule as menus)
-    ctx.setPointer?.("default");
-  };
+  // lifecycle (open flag, scrim removal, pointer restore, deferred focus)
+  // lives in the shared panel factory
+  const panel = makeFloatPanel<string[], void>(
+    { floats: ctx.floats, byId: ctx.byId, uiStyle: ctx.uiStyle, colors: ctx.colors, setPointer: ctx.setPointer },
+    {
+      kind: "bulkrename",
+      id: "tfm-bulkrename",
+      surfaceId: "tfm-bulkrename-panel",
+      blurId: "tfm-bulkrename-input",
+      focusId: () => "tfm-bulkrename-input",
+      pointer: "text",
+      onClose: () => {
+        items = [];
+        value = "";
+      },
+      mount: (paths: string[]) => {
+        if (!paths.length) return;
+        items = paths.map((p) => ({ path: p }));
+        value = "";
+        style = "plain";
+        panelW = bulkRenamePanelWidth(ctx.renderer().terminalWidth);
+        previewRows = bulkRenameRows(ctx.renderer().terminalHeight);
+        const c = ctx.colors();
+        const inputW = panelW - 2 - 2 - LABEL_W - 1;
+        openModalScrim(
+          { rootAdd: ctx.rootAdd, stripSelectable: ctx.stripSelectable, uiStyle: ctx.uiStyle, colors: ctx.colors },
+          { id: "tfm-bulkrename", zIndex: FLOAT_Z.bulkrename, panelWidth: panelW, onClose: () => close() },
+          Box(
+            { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, paddingRight: 1 },
+            Text({ id: "tfm-bulkrename-title", content: `Rename ${items.length} items`, fg: c.accent }),
+            Box({ flexGrow: 1 }),
+            ctx.escHintBtn("tfm-bulkrename-esc", () => close()),
+          ),
+          Box({ width: "100%", height: 1 }, Text({ content: "\u00A0", fg: c.sidebarFgMuted })),
+          Box(
+            { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, columnGap: 1 },
+            Text({ id: "tfm-bulkrename-label-name", content: "New name", width: LABEL_W, fg: c.sidebarFgMuted }),
+            Input({
+              id: "tfm-bulkrename-input",
+              width: inputW,
+              placeholder: "New name…",
+              backgroundColor: c.accentBg,
+              focusedBackgroundColor: c.accentBg,
+              textColor: c.white,
+            }),
+          ),
+          Box(
+            { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, columnGap: 1 },
+            Text({ id: "tfm-bulkrename-label-number", content: "Number", width: LABEL_W, fg: c.sidebarFgMuted }),
+            ...STYLES.map((s) => chip(s)),
+          ),
+          Box({ width: "100%", height: 1 }, Text({ content: "\u00A0", fg: c.sidebarFgMuted })),
+          Box(
+            { width: "100%", height: 1, paddingLeft: 2 },
+            Text({ id: "tfm-bulkrename-label-preview", content: "Preview", fg: c.sidebarFgMuted }),
+          ),
+          Box({ id: "tfm-bulkrename-preview", width: "100%", flexDirection: "column" }),
+          Box(
+            { width: "100%", height: 1, paddingLeft: 2, paddingRight: 2 },
+            Text({ id: "tfm-bulkrename-error", content: EMPTY_ERROR, fg: c.ansi1 }),
+          ),
+          Box({ width: "100%", height: 1 }, Text({ content: "\u00A0", fg: c.sidebarFgMuted })),
+          Box(
+            { width: "100%", height: 1, flexDirection: "row", columnGap: 2, paddingLeft: 2, paddingRight: 2 },
+            btn("tfm-bulkrename-cancel", "[ Cancel ]", c.white, () => close()),
+            btn("tfm-bulkrename-ok", "[ Rename ]", c.accent, () => apply()),
+          ),
+        );
+        const input = ctx.byId("tfm-bulkrename-input");
+        if (typeof input?.on === "function") {
+          input.on("input", () => {
+            try {
+              value = String(input.value ?? "");
+            } catch {}
+            renderPreview();
+          });
+        }
+        ctx.stripSelectable();
+        void Promise.resolve(ctx.drainIconQueue()).catch(() => {});
+        setError("");
+        repaintStyles();
+        renderPreview();
+      },
+    },
+  );
 
   const close = (): void => {
-    ctx.floats.close("bulkrename");
+    panel.close();
   };
 
   const apply = (): void => {
@@ -169,25 +236,9 @@ export const makeBulkRename = (ctx: BulkRenameCtx) => {
     return true;
   };
 
+  // pointer only — no hover paint by design (textButton default)
   const btn = (id: string, label: string, fg: string, onPick: () => void): SlotElement =>
-    Box(
-      {
-        id,
-        height: 1,
-        flexGrow: 1,
-        flexDirection: "row",
-        justifyContent: "center",
-        onMouseDown: (ev: MouseEvent) => {
-          try {
-            ev.stopPropagation?.();
-          } catch {}
-          onPick();
-        },
-        // pointer only — the buttons carry no hover paint by design
-        ...hoverEvents(() => {}, ctx.setPointer),
-      },
-      Text({ content: label, fg }),
-    );
+    textButton({ id, label, fg, onPick, setPointer: ctx.setPointer });
 
   const chip = (s: BulkRenameStyle): SlotElement =>
     Box(
@@ -203,102 +254,21 @@ export const makeBulkRename = (ctx: BulkRenameCtx) => {
           setStyle(s);
         },
         // pointer only — the chips repaint through setStyle, not hover
-        ...hoverEvents(() => {}, ctx.setPointer),
+        ...pointerOnly(ctx.setPointer),
       },
       Text({ id: `tfm-bulkrename-style-label-${s}`, content: STYLE_LABELS[s], fg: ctx.colors().white }),
     );
 
   const open = (paths: string[]): void => {
     if (!paths.length) return;
-    if (opened) close();
-    ctx.floats.open("bulkrename", rawClose);
-    opened = true;
-    items = paths.map((p) => ({ path: p }));
-    // the input owns the keyboard now — text pointer until it settles
-    ctx.setPointer?.("text");
-    value = "";
-    style = "plain";
-    panelW = bulkRenamePanelWidth(ctx.renderer().terminalWidth);
-    previewRows = bulkRenameRows(ctx.renderer().terminalHeight);
-    const c = ctx.colors();
-    const inputW = panelW - 2 - 2 - LABEL_W - 1;
-    const scrim = makeModalScrim(
-      { uiStyle: ctx.uiStyle, colors: ctx.colors },
-      {
-        id: "tfm-bulkrename",
-        zIndex: FLOAT_Z.bulkrename,
-        panelWidth: panelW,
-        onClose: () => close(),
-      },
-      Box(
-        { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, paddingRight: 1 },
-        Text({ id: "tfm-bulkrename-title", content: `Rename ${items.length} items`, fg: c.accent }),
-        Box({ flexGrow: 1 }),
-        ctx.escHintBtn("tfm-bulkrename-esc", () => close()),
-      ),
-      Box({ width: "100%", height: 1 }, Text({ content: "\u00A0", fg: c.sidebarFgMuted })),
-      Box(
-        { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, columnGap: 1 },
-        Text({ id: "tfm-bulkrename-label-name", content: "New name", width: LABEL_W, fg: c.sidebarFgMuted }),
-        Input({
-          id: "tfm-bulkrename-input",
-          width: inputW,
-          placeholder: "New name…",
-          backgroundColor: c.accentBg,
-          focusedBackgroundColor: c.accentBg,
-          textColor: c.white,
-        }),
-      ),
-      Box(
-        { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, columnGap: 1 },
-        Text({ id: "tfm-bulkrename-label-number", content: "Number", width: LABEL_W, fg: c.sidebarFgMuted }),
-        ...STYLES.map((s) => chip(s)),
-      ),
-      Box({ width: "100%", height: 1 }, Text({ content: "\u00A0", fg: c.sidebarFgMuted })),
-      Box(
-        { width: "100%", height: 1, paddingLeft: 2 },
-        Text({ id: "tfm-bulkrename-label-preview", content: "Preview", fg: c.sidebarFgMuted }),
-      ),
-      Box({ id: "tfm-bulkrename-preview", width: "100%", flexDirection: "column" }),
-      Box(
-        { width: "100%", height: 1, paddingLeft: 2, paddingRight: 2 },
-        Text({ id: "tfm-bulkrename-error", content: EMPTY_ERROR, fg: c.ansi1 }),
-      ),
-      Box({ width: "100%", height: 1 }, Text({ content: "\u00A0", fg: c.sidebarFgMuted })),
-      Box(
-        { width: "100%", height: 1, flexDirection: "row", columnGap: 2, paddingLeft: 2, paddingRight: 2 },
-        btn("tfm-bulkrename-cancel", "[ Cancel ]", c.white, () => close()),
-        btn("tfm-bulkrename-ok", "[ Rename ]", c.accent, () => apply()),
-      ),
-    );
-    ctx.rootAdd(scrim);
-    const input = ctx.byId("tfm-bulkrename-input");
-    if (typeof input?.on === "function") {
-      input.on("input", () => {
-        try {
-          value = String(input.value ?? "");
-        } catch {}
-        renderPreview();
-      });
-    }
-    ctx.stripSelectable();
-    void Promise.resolve(ctx.drainIconQueue()).catch(() => {});
-    setError("");
-    repaintStyles();
-    renderPreview();
-    focusTimer = setTimeout(() => {
-      focusTimer = null;
-      try {
-        ctx.byId("tfm-bulkrename-input")?.focus?.();
-      } catch {}
-    }, 10);
+    panel.open(paths);
   };
 
   // theme-switch repaint while open: panel + input + title + error by id,
   // chips + preview through their live renderers. No rebuild — the typed
   // value + style + focus survive (the Input node itself is untouched).
   const repaint = (): void => {
-    if (!opened) return;
+    if (!panel.isOpen()) return;
     const c = ctx.colors();
     try {
       const panel = ctx.byId("tfm-bulkrename-panel");
@@ -339,7 +309,7 @@ export const makeBulkRename = (ctx: BulkRenameCtx) => {
     close,
     apply,
     handleKey,
-    isOpen: (): boolean => opened,
+    isOpen: (): boolean => panel.isOpen(),
     repaint,
     // test seam: drive the input without native key events
     setValue: (v: string): void => {

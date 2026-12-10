@@ -8,7 +8,8 @@
 
 import { Box, type CliRenderer, Input, Text } from "@opentui/core";
 import { applySurface, floatSurface } from "./style";
-import { makeModalScrim } from "./ui-dialogs";
+import { makeFloatPanel } from "./float-panel";
+import { openModalScrim } from "./ui-dialogs";
 import { advanceCursor, invokeIsolated } from "../lib/uiutil";
 import type { Theme } from "../config/config";
 import type { UiStyle } from "../config/config-schema";
@@ -41,8 +42,7 @@ type PickCtx = {
   // runtime isolation for plugin-contributed items (optional; silent when absent)
   onError?: (err: unknown) => void;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
 };
 
 // subsequence score, case-insensitive; lower = better. Null when query is
@@ -85,7 +85,6 @@ export const pickPanelWidth = (termW: number): number => Math.max(20, Math.min(P
 export const pickRows = (termH: number): number => Math.max(1, Math.min(MAX_ROWS, termH - 8));
 
 export const makePick = (ctx: PickCtx) => {
-  let opened = false;
   let items: PickItem[] = [];
   let title = "";
   let query = "";
@@ -93,29 +92,69 @@ export const makePick = (ctx: PickCtx) => {
   let results: PickItem[] = [];
   let maxRows = MAX_ROWS;
 
-  let focusTimer: ReturnType<typeof setTimeout> | null = null;
-
-  const rawClose = (): void => {
-    if (focusTimer) {
-      clearTimeout(focusTimer);
-      focusTimer = null;
-    }
-    opened = false;
-    query = "";
-    idx = -1;
-    results = [];
-    try {
-      const input = ctx.byId("tfm-pick-input");
-      input?.blur?.();
-    } catch {}
-    const scrim = ctx.byId("tfm-pick");
-    scrim?.parent?.remove(scrim);
-    // hovered rows have no out (their nodes are gone) — restore here
-    ctx.setPointer?.("default");
-  };
+  // lifecycle (open flag, scrim removal, pointer restore, deferred focus)
+  // lives in the shared panel factory
+  const panel = makeFloatPanel<{ title: string; items?: PickItem[]; placeholder?: string }, void>(
+    { floats: ctx.floats, byId: ctx.byId, uiStyle: ctx.uiStyle, colors: ctx.colors, setPointer: ctx.setPointer },
+    {
+      kind: "pick",
+      id: "tfm-pick",
+      surfaceId: "tfm-pick-panel",
+      blurId: "tfm-pick-input",
+      focusId: () => "tfm-pick-input",
+      onClose: () => {
+        query = "";
+        idx = -1;
+        results = [];
+      },
+      mount: (opts) => {
+        title = opts.title;
+        items = opts.items ?? ctx.commands();
+        query = "";
+        idx = -1;
+        const colors = ctx.colors();
+        const panelW = pickPanelWidth(ctx.renderer().terminalWidth);
+        maxRows = pickRows(ctx.renderer().terminalHeight);
+        openModalScrim(
+          { rootAdd: ctx.rootAdd, stripSelectable: ctx.stripSelectable, uiStyle: ctx.uiStyle, colors: ctx.colors },
+          { id: "tfm-pick", zIndex: 3700, panelWidth: panelW, onClose: () => close() },
+          Box(
+            { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, paddingRight: 1 },
+            Text({ id: "tfm-pick-title", content: title, fg: colors.accent }),
+            Box({ flexGrow: 1 }),
+            ctx.escHintBtn("tfm-pick-close", () => close()),
+          ),
+          Box(
+            { width: "100%", paddingLeft: 2, paddingRight: 2, paddingTop: 1 },
+            Input({
+              id: "tfm-pick-input",
+              width: panelW - 6,
+              placeholder: opts.placeholder ?? "Type a command…",
+              backgroundColor: colors.accentBg,
+              focusedBackgroundColor: colors.accentBg,
+              textColor: colors.white,
+            }),
+          ),
+          Box({ id: "tfm-pick-list", width: "100%", flexDirection: "column", paddingTop: 1 }),
+        );
+        void Promise.resolve(ctx.drainIconQueue()).catch(() => {});
+        const input = ctx.byId("tfm-pick-input");
+        if (typeof input?.on === "function") {
+          input.on("input", () => {
+            try {
+              query = String(input.value ?? "");
+            } catch {}
+            idx = 0;
+            renderList();
+          });
+        }
+        renderList();
+      },
+    },
+  );
 
   const close = (): void => {
-    ctx.floats.close("pick");
+    panel.close();
   };
 
   const renderList = (): void => {
@@ -148,13 +187,8 @@ export const makePick = (ctx: PickCtx) => {
             paddingRight: 1,
             backgroundColor: active ? colors.accentBg : undefined,
             onMouseDown: () => activate(i),
-            // move, not over: OpenTUI re-fires synthetic "over" after every
-            // hit-grid-changing render (recheckHoverState), which would snap
-            // the cursor back to the row under a stationary mouse and fight
-            // arrow-key nav. Real motion dispatches "move".
             onMouseMove: () => {
-              // position truth (pointer) before change truth (highlight)
-              ctx.setPointer?.("pointer");
+              ctx.setPointer("pointer");
               if (idx !== i) {
                 idx = i;
                 renderList();
@@ -167,71 +201,6 @@ export const makePick = (ctx: PickCtx) => {
         ),
       );
     });
-  };
-
-  const open = (opts: { title: string; items?: PickItem[]; placeholder?: string }): void => {
-    // re-invoking while open replaces title/items (palette re-run with fresh
-    // commands) — routed through close() so the floats stack never holds two
-    // pick entries (a stale entry would keep isOpen true after closing).
-    if (opened) close();
-    ctx.floats.open("pick", rawClose);
-    opened = true;
-    title = opts.title;
-    items = opts.items ?? ctx.commands();
-    query = "";
-    idx = -1;
-    const colors = ctx.colors();
-    const panelW = pickPanelWidth(ctx.renderer().terminalWidth);
-    maxRows = pickRows(ctx.renderer().terminalHeight);
-    const scrim = makeModalScrim(
-      { uiStyle: ctx.uiStyle, colors: ctx.colors },
-      {
-        id: "tfm-pick",
-        zIndex: 3700,
-        panelWidth: panelW,
-        onClose: () => close(),
-      },
-      Box(
-        { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, paddingRight: 1 },
-        Text({ id: "tfm-pick-title", content: title, fg: colors.accent }),
-        Box({ flexGrow: 1 }),
-        ctx.escHintBtn("tfm-pick-close", () => close()),
-      ),
-      Box(
-        // no fixed height: height 1 + paddingTop 1 overflows a 1-row box
-        { width: "100%", paddingLeft: 2, paddingRight: 2, paddingTop: 1 },
-        Input({
-          id: "tfm-pick-input",
-          width: panelW - 6,
-          placeholder: opts.placeholder ?? "Type a command…",
-          backgroundColor: colors.accentBg,
-          focusedBackgroundColor: colors.accentBg,
-          textColor: colors.white,
-        }),
-      ),
-      Box({ id: "tfm-pick-list", width: "100%", flexDirection: "column", paddingTop: 1 }),
-    );
-    ctx.rootAdd(scrim);
-    ctx.stripSelectable();
-    void Promise.resolve(ctx.drainIconQueue()).catch(() => {});
-    const input = ctx.byId("tfm-pick-input");
-    if (typeof input?.on === "function") {
-      input.on("input", () => {
-        try {
-          query = String(input.value ?? "");
-        } catch {}
-        idx = 0;
-        renderList();
-      });
-    }
-    // focus after mount (same deferred pattern as type-to-search: focusing a
-    // pre-mount node is a silent no-op); best-effort, never throws
-    focusTimer = setTimeout(() => {
-      try {
-        ctx.byId("tfm-pick-input")?.focus?.();
-      } catch {}
-    }, 10);
-    renderList();
   };
 
   const move = (delta: number): void => {
@@ -268,7 +237,7 @@ export const makePick = (ctx: PickCtx) => {
   // list rebuild (live colors, same query/idx — the Input node itself is
   // untouched, so focus and typed text survive). No-op when closed.
   const repaint = (): void => {
-    if (!opened) return;
+    if (!panel.isOpen()) return;
     const c = ctx.colors();
     try {
       const panel = ctx.byId("tfm-pick-panel");
@@ -291,13 +260,17 @@ export const makePick = (ctx: PickCtx) => {
     } catch {}
   };
 
+  const open = (opts: { title: string; items?: PickItem[]; placeholder?: string }): void => {
+    void panel.open(opts);
+  };
+
   return {
     open,
     close,
     move,
     activate,
     handleKey,
-    isOpen: (): boolean => opened,
+    isOpen: (): boolean => panel.isOpen(),
     repaint,
     // test seam: drive the filter without Input events
     setFilter: (q: string): void => {

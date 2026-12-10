@@ -110,7 +110,7 @@ export const makeToolbarStrip = (ctx: ToolbarStripCtx) => {
   const editButtonFor = (itemId: ToolbarItemId, index: number) => {
     const item = TOOLBAR_ITEMS[itemId];
     const id = `${TOOLBAR_STRIP_ID}-${itemId}`;
-    const tForce = () => (ctx.transparentForce?.() ? "force" : undefined);
+    const tForce = () => (ctx.transparentForce() ? "force" : undefined);
     const focused = ctx.editor?.focusIndex() === index;
     const states = () => [
       { fg: ctx.colors().sidebarFg, bg: ctx.colors().bg },
@@ -196,7 +196,7 @@ export const makeToolbarStrip = (ctx: ToolbarStripCtx) => {
       ctx.viewMode(),
       ctx.uiStyle(),
       ctx.colors(),
-      ctx.transparentForce?.() ?? false,
+      ctx.transparentForce(),
     ]);
     if (sig === lastRefreshSig && strip === lastStrip) return;
     lastRefreshSig = sig;

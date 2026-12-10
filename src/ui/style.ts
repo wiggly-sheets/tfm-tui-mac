@@ -15,7 +15,7 @@
 //     TextareaRenderable and has no border support)
 import type { IconMode, Theme, TransparentBgMode, UiStyle } from "../config/config-schema";
 import type { MaybeNode } from "../lib/node-like";
-import { shadeHex } from "../config/color";
+import { intToHex, shadeHex } from "../config/color";
 
 export type { UiStyle };
 
@@ -29,6 +29,20 @@ export const iconTransparent = (mode: IconMode, floatChild: boolean, transparent
   mode === "transparent" ||
   (mode === "transparent-partial" && !floatChild) ||
   (transparentBg !== undefined && transparentBg !== "off" && !floatChild);
+
+// scale a #rrggbb color toward black by f (1 = unchanged, unparseable input
+// unchanged): the icon-raster dimming math, living with the other color
+// vocabulary instead of inside the slot factory that consumes it
+export const dimHex = (hex: string, f: number): string => {
+  if (f === 1) return hex;
+  const m = hex.match(/^#([0-9a-fA-F]{6})$/);
+  if (!m?.[1]) return hex;
+  const n = parseInt(m[1], 16);
+  const r = Math.round(((n >> 16) & 255) * f);
+  const g = Math.round(((n >> 8) & 255) * f);
+  const b = Math.round((n & 255) * f);
+  return intToHex((r << 16) | (g << 8) | b);
+};
 
 // outline-partial shares every BACKGROUND-chrome decision with outline —
 // only floating layers differ (floatSurface below). Branch background-chrome
@@ -169,6 +183,20 @@ export const btnSurface = (
 export type SlotFillRole = "chrome" | "float";
 export const slotBg = (style: UiStyle, c: Theme, panelBg: string, role: SlotFillRole = "chrome"): string =>
   role === "float" || !isOutlineVariant(style) ? panelBg : c.bg;
+
+// single-row text helpers. Every chrome surface that needs a rule or a cut
+// line used to hand-roll the math, and the copies disagreed at the edges
+// (a negative repeat count throws; a missing ellipsis cell overflows the row).
+
+// truncate to `width` cells with an ellipsis INSIDE the budget, passing the
+// text through untouched when it already fits. Dominant helper across tiles,
+// info rows and toasts — migrate call sites here rather than re-deriving it.
+export const fit = (text: string, width: number): string =>
+  text.length > width ? `${text.slice(0, Math.max(0, width - 1))}…` : text;
+
+// a panel's divider rule: `width - 2` cells, so the rule stops one cell short
+// of each edge. Clamps (never throws) on a panel too narrow to hold a rule.
+export const dividerRow = (char: string, width: number): string => char.repeat(Math.max(0, width - 2));
 
 // buttons/hover targets that live INSIDE an always-filled floating island (the
 // toast stack keeps its accentBg fill in EVERY style — there is no border-ring

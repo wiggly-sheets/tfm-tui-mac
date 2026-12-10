@@ -11,6 +11,7 @@ import { errCode, fsErrText, splitStemExt, uniqueTarget } from "../fs/fsutil";
 import type { NotifyLevel } from "../lib/notify-level";
 import type { Theme } from "../config/config";
 import type { MaybeNode } from "../lib/node-like";
+import { fit } from "./style";
 import type { PointerStyle } from "../lib/pointer";
 
 type RenameEdit = { key: string; inputId: string; createKind?: "file" | "folder" };
@@ -52,7 +53,7 @@ export const uniqueUntitledName = (dir: string, base: string): string => {
 };
 
 export const tileLabelFor = (name: string, maxW: number): string =>
-  name.length > maxW - 2 ? `${name.slice(0, maxW - 5)}…` : name;
+  name.length > maxW - 2 ? fit(name, maxW - 4) : name;
 
 export const makeRename = (ctx: RenameCtx) => {
   let renameEdit: RenameEdit | null = null;

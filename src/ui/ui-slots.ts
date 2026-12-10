@@ -23,8 +23,7 @@ import { iconPng, brandPng, svgAspect, thumbPng, THUMB_MAX_BYTES } from "./icons
 import { swallow } from "../app/log";
 import type { IconMode, IconStyle, Theme } from "../config/config";
 import type { ThumbnailFitMode, TransparentBgMode } from "../config/config-schema";
-import { intToHex } from "../config/color";
-import { applySurface, btnSurface, iconTransparent, slotBg, type UiStyle } from "./style";
+import { applySurface, btnSurface, dimHex, iconTransparent, slotBg, type UiStyle } from "./style";
 import type { MaybeNode } from "../lib/node-like";
 import type { PointerStyle } from "../lib/pointer";
 import { destroyChildren } from "../lib/uiutil";
@@ -72,6 +71,63 @@ export const selectIconState = (selected: boolean, hover: boolean): number =>
 //   that swaps only the bg leaves the raster's own square on top; in glyph mode
 //   the raster doesn't exist at all and only the wrapper bg can highlight.
 //   See escHintBtn (ui-slots) for the reference implementation.
+export const pointerOnly = (setPointer?: (style: PointerStyle) => void) => hoverEvents(() => {}, setPointer);
+
+export const iconButton = (o: {
+  id: string;
+  slot: SlotElement;
+  width?: number;
+  surface: Record<string, unknown>;
+  paint: (on: boolean) => void;
+  setPointer?: (style: PointerStyle) => void;
+  onMouseDown?: (ev: MouseEvent) => void;
+}): SlotElement =>
+  Box(
+    {
+      id: o.id,
+      height: 1,
+      width: o.width ?? 3,
+      justifyContent: "center",
+      ...o.surface,
+      ...(o.onMouseDown ? { onMouseDown: o.onMouseDown } : {}),
+      ...hoverEvents(o.paint, o.setPointer),
+    },
+    o.slot,
+  );
+
+// Text counterpart to iconButton: the shared 1-row label button (dialog /
+// prompt / bulk-rename). Surface + paint stay caller-owned and live: dialog
+// hover repaints by id from the CURRENT theme, so the paint closure reads
+// ctx at hover time. No paint = pointer-only hover (prompt/bulk buttons
+// carry no hover paint by design) — hoverEvents' guarded move still applies.
+export const textButton = (o: {
+  id: string;
+  label: string;
+  fg: string;
+  onPick: () => void;
+  surface?: Record<string, unknown>;
+  paint?: (on: boolean) => void;
+  setPointer?: (style: PointerStyle) => void;
+}): ReturnType<typeof Box> =>
+  Box(
+    {
+      id: o.id,
+      height: 1,
+      flexGrow: 1,
+      flexDirection: "row",
+      justifyContent: "center",
+      ...o.surface,
+      onMouseDown: (ev: MouseEvent) => {
+        try {
+          ev.stopPropagation?.();
+        } catch {}
+        o.onPick();
+      },
+      ...(o.paint ? hoverEvents(o.paint, o.setPointer) : pointerOnly(o.setPointer)),
+    },
+    Text({ content: o.label, fg: o.fg }),
+  );
+
 export const hoverEvents = (
   paint: (hover: boolean) => void,
   // mouse pointer shape alongside the paint: set on the guarded first move,
@@ -316,11 +372,10 @@ export type SlotsCtx = {
   // [ui] icons — read live like uiStyle (mode flip re-rasters)
   iconsMode(): IconMode;
   // [ui] thumbnail-fit — read live for every drain and for the mounted-image
-  // update path. Optional so test fakes keep working (absent = fit).
-  thumbnailFit?(): ThumbnailFitMode;
+  // update path.
+  thumbnailFit(): ThumbnailFitMode;
   // [ui] icon-style — read live (toggle re-rasters via resetIconQueue).
-  // Optional so test fakes keep working (absent = filled).
-  iconStyle?(): IconStyle;
+  iconStyle(): IconStyle;
   // default thumb height in cells (the ICON_CELLS_H geometry let)
   iconCells(): number;
   // true while a modal menu/scrim owns the screen (drain re-applies scrim)
@@ -328,33 +383,23 @@ export type SlotsCtx = {
   glyphFor(name: string): string;
   // tty mode (linux console): skip every raster/thumb spawn, glyphs only.
   // force-glyph does the same on modern terminals with buggy kitty graphics
-  // (view/anims/transparency untouched). Optional so test fakes keep working.
-  isTtyMode?(): boolean;
-  forceGlyph?(): boolean;
+  // (view/anims/transparency untouched).
+  isTtyMode(): boolean;
+  forceGlyph(): boolean;
   // transparent-bg force: chrome rasters keep alpha (they sit on the terminal
-  // bg); float islands stay solid so their rasters keep flattening. Optional
-  // so test fakes keep working; read live like iconsMode (a flip re-rasters
-  // through the theme sig).
-  transparentForce?(): boolean;
+  // bg); float islands stay solid so their rasters keep flattening. Read live
+  // like iconsMode (a flip re-rasters through the theme sig).
+  transparentForce(): boolean;
   // full transparent-bg mode for icon rasters: `on` keeps alpha too, because
-  // outline chrome has no rest fill to flatten onto. Absent falls back to
-  // transparentForce (old fakes).
-  transparentBg?(): TransparentBgMode;
+  // outline chrome has no rest fill to flatten onto.
+  transparentBg(): TransparentBgMode;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
 };
 
-export const dimHex = (hex: string, f: number): string => {
-  if (f === 1) return hex;
-  const m = hex.match(/^#([0-9a-fA-F]{6})$/);
-  if (!m?.[1]) return hex;
-  const n = parseInt(m[1], 16);
-  const r = Math.round(((n >> 16) & 255) * f);
-  const g = Math.round(((n >> 8) & 255) * f);
-  const b = Math.round((n & 255) * f);
-  return intToHex((r << 16) | (g << 8) | b);
-};
+// dimHex lives in ./style (color vocabulary); re-exported here so existing
+// importers of this module keep working unchanged
+export { dimHex };
 
 export const makeSlots = (ctx: SlotsCtx) => {
   // registry of every queued slot, drained or not: setScrim must reach
@@ -408,7 +453,7 @@ export const makeSlots = (ctx: SlotsCtx) => {
   // for a re-raster even if an in-flight pass already claimed it
   let iconForceRedrain = false;
 
-  const currentThumbFit = (): ImageFit => thumbImageFit(ctx.thumbnailFit?.() ?? "fit");
+  const currentThumbFit = (): ImageFit => thumbImageFit(ctx.thumbnailFit());
 
   const cellMetrics = () => {
     const r = ctx.renderer();
@@ -508,7 +553,7 @@ export const makeSlots = (ctx: SlotsCtx) => {
     const jobs = thumbJobs;
     thumbJobs = [];
     // drop the backlog (a rebuild re-queues what it needs if tty mode flips off)
-    if (ctx.isTtyMode?.() || ctx.forceGlyph?.()) return;
+    if (ctx.isTtyMode() || ctx.forceGlyph()) return;
     // NO pixel-resolution gate. A terminal that never answers OpenTUI's
     // pixel-size query (stable iTerm2, some multiplexer frontends) leaves
     // `resolution` null FOREVER, and the old `!resolution` bail produced ZERO
@@ -678,7 +723,7 @@ export const makeSlots = (ctx: SlotsCtx) => {
     const transparent = iconTransparent(
       ctx.iconsMode(),
       isFloatChild(mountedSlot ?? ctx.byId(slotId)),
-      ctx.transparentBg?.() ?? (ctx.transparentForce?.() ? "force" : undefined),
+      ctx.transparentBg(),
     );
     const imgs: ImageRenderable[] = [];
     for (let si = 0; si < states.length; si++) {
@@ -699,7 +744,7 @@ export const makeSlots = (ctx: SlotsCtx) => {
               pxH,
               // bg arrives ignored in transparent mode (the key drops it, so all
               // states share one raster) — kept in the signature for call-site compat
-              { transparent, style: ctx.iconStyle?.() ?? "filled" },
+              { transparent, style: ctx.iconStyle() },
             );
         const img = new ImageRenderable(ctx.renderer(), {
           id: `${slotId}-${idPrefix}${si}`,
@@ -837,7 +882,7 @@ export const makeSlots = (ctx: SlotsCtx) => {
   // plus at most one rerun, so a spec is never left done-but-unrastered (the
   // old per-drain supersession token stranded exactly those).
   const drainIconQueue = (): Promise<void> => {
-    if (ctx.isTtyMode?.() || ctx.forceGlyph?.()) return Promise.resolve();
+    if (ctx.isTtyMode() || ctx.forceGlyph()) return Promise.resolve();
     // NO pixel-resolution gate (see drainThumbs): a null `resolution` means the
     // terminal never answered the pixel query, not that there are no pixels to
     // raster into — cellMetrics falls back to 10x20 for exactly this case.
@@ -938,7 +983,7 @@ export const makeSlots = (ctx: SlotsCtx) => {
   // so without this the padding cell paints one opaque square in a bare bar
   // (safe for float callers — the island fill shows through).
   const escHintBtn = (id: string, onClose: () => void, opts?: { chrome?: boolean }): SlotElement => {
-    const tForce = ctx.transparentForce?.() ? ("force" as const) : undefined;
+    const tForce = ctx.transparentForce() ? ("force" as const) : undefined;
     const states = (): IconState[] => [
       {
         fg: ctx.colors().sidebarFgMuted,
@@ -954,19 +999,15 @@ export const makeSlots = (ctx: SlotsCtx) => {
         if (n) applySurface(n, btnSurface(ctx.uiStyle(), ctx.colors(), on, ctx.colors().sidebarBg, tForce));
       } catch {}
     };
-    return Box(
-      {
-        id,
-        // extra cell keeps the X off the panel edge
-        width: 3,
-        height: 1,
-        justifyContent: "center",
-        ...btnSurface(ctx.uiStyle(), ctx.colors(), false, ctx.colors().sidebarBg, tForce),
-        onMouseDown: () => onClose(),
-        ...hoverEvents(paint, ctx.setPointer),
-      },
-      slot.el,
-    );
+    return iconButton({
+      id,
+      slot: slot.el,
+      width: 3,
+      surface: btnSurface(ctx.uiStyle(), ctx.colors(), false, ctx.colors().sidebarBg, tForce),
+      paint,
+      setPointer: ctx.setPointer,
+      onMouseDown: () => onClose(),
+    });
   };
 
   return {
@@ -1002,7 +1043,7 @@ export const makeSlots = (ctx: SlotsCtx) => {
       if (iconDrain) iconDrainAgain = true;
     },
     pushThumbJob: (job: ThumbJob): void => {
-      if (ctx.isTtyMode?.() || ctx.forceGlyph?.()) return;
+      if (ctx.isTtyMode() || ctx.forceGlyph()) return;
       thumbOwners.set(job.slotId, thumbJobKey(job));
       // Leak backstop, only while nothing is queued: a queued batch's ownership
       // keys are what its rasters validate against, so evicting one would reject

@@ -11,7 +11,6 @@ import {
   buildPaneTree,
   buildTitle,
   scrollbarTrackColors,
-  setPathbarPosition,
 } from "./ui-boot-layout";
 
 // the grid scrollers' bars must wear the theme (not the upstream gray
@@ -61,7 +60,7 @@ describe("tab strip containers", () => {
       (id) => {
         let col = cols.get(id);
         if (!col) {
-          col = buildPaneColumn({ id, toolbarShell: Box({}), tabBarVisible: true }).col;
+          col = buildPaneColumn({ id, toolbarShell: Box({}), tabBarVisible: true, pathbarPosition: () => "top" }).col;
           cols.set(id, col);
         }
         return col;
@@ -80,23 +79,19 @@ describe("tab strip containers", () => {
 
 describe("pathbar position", () => {
   const childIds = (pos: "top" | "bottom" | "hidden"): string[] => {
-    setPathbarPosition(() => pos);
     const { col } = buildPaneColumn({
       id: "p0",
       toolbarShell: Box({ id: "tfm-p0-toolbar" }),
       tabBarVisible: false,
+      pathbarPosition: () => pos,
     });
     return ((col as any).children ?? []).map((c: any) => c.props?.id ?? c.id);
   };
 
   test("top keeps the legacy order; bottom moves the bar below the grid; hidden drops it", () => {
-    try {
-      expect(childIds("top")).toEqual(["tfm-p0-toolbar", "tfm-p0-tabbar", "tfm-pane-0"]);
-      expect(childIds("bottom")).toEqual(["tfm-p0-tabbar", "tfm-pane-0", "tfm-p0-toolbar"]);
-      expect(childIds("hidden")).toEqual(["tfm-p0-tabbar", "tfm-pane-0"]);
-    } finally {
-      setPathbarPosition(() => "top");
-    }
+    expect(childIds("top")).toEqual(["tfm-p0-toolbar", "tfm-p0-tabbar", "tfm-pane-0"]);
+    expect(childIds("bottom")).toEqual(["tfm-p0-tabbar", "tfm-pane-0", "tfm-p0-toolbar"]);
+    expect(childIds("hidden")).toEqual(["tfm-p0-tabbar", "tfm-pane-0"]);
   });
 });
 
@@ -143,7 +138,12 @@ describe("grid scrollbar theming", () => {
   test("both boot scrollers build their bars in theme colors", async () => {
     const theme = { ...defaultConfig.theme };
     const mkScroller = (id: "p0" | "p1") => {
-      const { host } = buildPaneColumn({ id, toolbarShell: Box({}), tabBarVisible: false });
+      const { host } = buildPaneColumn({
+        id,
+        toolbarShell: Box({}),
+        tabBarVisible: false,
+        pathbarPosition: () => "top",
+      });
       t.renderer.root.add(host);
       const s = buildPaneScroller({
         renderer: t.renderer,
@@ -241,7 +241,12 @@ describe("pane tree geometry", () => {
         (id) => {
           let col = cols.get(id);
           if (!col) {
-            col = buildPaneColumn({ id, toolbarShell: Box({}), tabBarVisible: false }).col;
+            col = buildPaneColumn({
+              id,
+              toolbarShell: Box({}),
+              tabBarVisible: false,
+              pathbarPosition: () => "top",
+            }).col;
             cols.set(id, col);
           }
           return col;

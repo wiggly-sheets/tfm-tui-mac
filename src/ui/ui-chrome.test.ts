@@ -117,6 +117,11 @@ beforeAll(async () => {
     sw: () => 20,
     sideInnerW: () => 20,
     tabBar: () => tabBar,
+    sidebarSections: () => ({}),
+    transparentForce: () => false,
+    notify: () => {},
+    setPointer: () => {},
+    resizePress: () => false,
     // [ui] sidebar-section-titles (absent in the old fakes = dividers only)
     sectionTitles: () => sectionTitles,
     // empty system snapshot: the sidebar groups must not depend on the ambient
@@ -213,6 +218,19 @@ describe("renderSidebar", () => {
     expect(frame).toContain("Trash");
     expect(frame).toContain("This Device"); // devices group always renders
     expect(chrome.placesHost.length).toBeGreaterThanOrEqual(5);
+  });
+
+  test("renderSidebar(sys) paints the given snapshot over the ctx snapshot", async () => {
+    chrome.renderSidebar({
+      userDirs: [{ key: "XDG_DOCUMENTS_DIR", label: "DocsX", p: "/tmp" }],
+      bookmarks: [],
+      mounts: [],
+      network: [],
+    });
+    await t.renderOnce();
+    expect(t.captureCharFrame()).toContain("DocsX");
+    chrome.renderSidebar();
+    await t.renderOnce();
   });
 
   test("the cwd place row paints selected (accent), others rest", async () => {

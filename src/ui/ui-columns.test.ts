@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { makeColumnsModel, makeColumnsRenderer } from "../ui/ui-columns";
+import { Box } from "@opentui/core";
+import { createTestRenderer } from "@opentui/core/testing";
+import { makeColumnsModel, makeColumnsRenderer, type ColumnsRendererCtx } from "../ui/ui-columns";
 import type { Entry } from "../fs/listing";
 import type { KeyAction } from "../config/config-schema";
-import type { GridRendererCtx } from "../ui/ui-grid-types";
 
 // Fake listing backend: a simple in-memory tree rooted at /root.
 const makeFs = () => {
@@ -107,64 +110,69 @@ describe("columns selection sink (status/preview/actions)", () => {
   });
 });
 
-describe("columns key claims (modifiers/remaps fall through)", () => {
-  const COLORS: any = {
-    bg: "#111111",
-    hoverBg: "#222222",
-    accent: "#7aa2f7",
-    accentBg: "#333333",
-    sidebarFg: "#aaaaaa",
-    sidebarFgMuted: "#666666",
-    divider: "#333333",
+const COLORS: any = {
+  bg: "#111111",
+  hoverBg: "#222222",
+  accent: "#7aa2f7",
+  accentBg: "#333333",
+  sidebarFg: "#aaaaaa",
+  sidebarFgMuted: "#666666",
+  divider: "#333333",
+};
+const defaults: Record<string, string[]> = {
+  moveLeft: ["left"],
+  moveRight: ["right"],
+  moveUp: ["up"],
+  moveDown: ["down"],
+  openSelected: ["return", "enter"],
+  parentDir: ["backspace"],
+};
+// `over` swaps the live bits a test must drive (state, scroller) on top of the
+// fixture defaults.
+const makeRenderer = (binds: Record<string, string[]> | null, over: Partial<ColumnsRendererCtx> = {}) => {
+  const ctx: ColumnsRendererCtx = {
+    termW: () => 80,
+    termH: () => 24,
+    scroller: () => null,
+    openFileDefault: () => {},
+    navigate: () => {},
+    state: { cwd: "/root", showHidden: false, sortBy: "name", sortAsc: true },
+    searchQuery: () => "",
+    recursiveSearch: () => false,
+    pathEditMode: () => false,
+    sw: () => 0,
+    tileW: () => 10,
+    tileH: () => 3,
+    iconCells: () => 2,
+    listRowH: () => 1,
+    uiStyle: () => "solid",
+    colors: () => COLORS,
+    previewEnabled: () => false,
+    previewWidth: () => 0,
+    viewMode: () => "columns",
+    wrapMode: () => "none",
+    reservedRight: () => 0,
+    cellMetrics: () => ({ cellW: 10, cellH: 20, aspect: 0.5 }),
+    makeIconSlot: () => ({ el: null, slotId: "s", spec: {} }) as any,
+    pushThumbJob: () => {},
+    nextIconId: () => "x",
+    drainIconQueue: () => {},
+    drainThumbs: () => {},
+    stripSelectable: () => {},
+    waitForResolution: async () => {},
+    clearRenameEdit: () => {},
+    selection: {} as any,
+    entryMouseHandlers: () => ({}) as any,
+    isCutKey: () => false,
+    fileAnim: () => null,
+    fileAnimVisibleOnly: () => false,
+    ...(binds ? { keybinds: (a: KeyAction) => binds[a] ?? [] } : {}),
+    ...over,
   };
-  const defaults: Record<string, string[]> = {
-    moveLeft: ["left"],
-    moveRight: ["right"],
-    moveUp: ["up"],
-    moveDown: ["down"],
-    openSelected: ["return", "enter"],
-    parentDir: ["backspace"],
-  };
-  const makeRenderer = (binds: Record<string, string[]> | null) => {
-    const ctx: GridRendererCtx = {
-      termW: () => 80,
-      termH: () => 24,
-      scroller: () => null,
-      state: { cwd: "/root", showHidden: false, sortBy: "name", sortAsc: true },
-      searchQuery: () => "",
-      recursiveSearch: () => false,
-      pathEditMode: () => false,
-      sw: () => 0,
-      tileW: () => 10,
-      tileH: () => 3,
-      iconCells: () => 2,
-      listRowH: () => 1,
-      uiStyle: () => "solid",
-      colors: () => COLORS,
-      previewEnabled: () => false,
-      previewWidth: () => 0,
-      viewMode: () => "columns",
-      wrapMode: () => "none",
-      reservedRight: () => 0,
-      cellMetrics: () => ({ cellW: 10, cellH: 20, aspect: 0.5 }),
-      makeIconSlot: () => ({ el: null, slotId: "s", spec: {} }) as any,
-      pushThumbJob: () => {},
-      nextIconId: () => "x",
-      drainIconQueue: () => {},
-      drainThumbs: () => {},
-      stripSelectable: () => {},
-      waitForResolution: async () => {},
-      clearRenameEdit: () => {},
-      selection: {} as any,
-      entryMouseHandlers: () => ({}) as any,
-      isCutKey: () => false,
-      fileAnim: () => null,
-      fileAnimVisibleOnly: () => false,
-      ...(binds ? { keybinds: (a: KeyAction) => binds[a] ?? [] } : {}),
-    };
-    return makeColumnsRenderer(ctx);
-  };
+  return makeColumnsRenderer(ctx);
+};
 
+describe("columns key claims (modifiers/remaps fall through)", () => {
   test("plain arrows/enter/backspace are claimed", () => {
     const r = makeRenderer(defaults);
     expect(r.handleKey({ name: "left" })).toBe(true);
@@ -306,5 +314,61 @@ describe("columns model (path resolution)", () => {
     expect(m.getActiveCol()).toBe(1);
     m.moveCol(-9);
     expect(m.getActiveCol()).toBe(0);
+  });
+});
+
+describe("columns re-list with the live sort/hidden toggles", () => {
+  test("setOptions reaches the lister on the next init and reload", async () => {
+    const seen: Array<[boolean, string, boolean]> = [];
+    const m = makeColumnsModel({
+      cwd: "/root",
+      showHidden: false,
+      sortBy: "name",
+      sortAsc: true,
+      listDir: async (_dir, showHidden, sortBy, sortAsc) => {
+        seen.push([showHidden, sortBy, sortAsc]);
+        return [{ name: "x.txt", isDir: false }];
+      },
+    });
+    await m.init();
+    expect(seen.at(-1)).toEqual([false, "name", true]);
+    m.setOptions({ showHidden: true, sortBy: "size", sortAsc: false });
+    await m.init();
+    expect(seen.at(-1)).toEqual([true, "size", false]);
+    await m.reload();
+    expect(seen.at(-1)).toEqual([true, "size", false]);
+  });
+
+  test("toggling showHidden/sort on the pane state re-lists the rendered column", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-columns-"));
+    writeFileSync(path.join(dir, "a.txt"), "aaaaa");
+    writeFileSync(path.join(dir, "b.txt"), "b");
+    writeFileSync(path.join(dir, ".hidden.txt"), "hh");
+    const t = await createTestRenderer({ width: 80, height: 24 });
+    try {
+      t.renderer.root.add(Box({ id: "tfm-columns-probe", flexDirection: "column", flexGrow: 1 }));
+      await t.renderOnce();
+      const scroller = { content: t.renderer.root.findDescendantById("tfm-columns-probe")!, scrollTop: 0 };
+      const state: any = { cwd: dir, showHidden: false, sortBy: "name", sortAsc: true };
+      const r = makeRenderer(defaults, { state, scroller: () => scroller });
+      const names = (): Array<string | null> =>
+        [0, 1, 2].map((i) => {
+          const row: any = t.renderer.root.findDescendantById(`tfm-col-0-entry-${i}`);
+          const text: any = row?.getChildren?.()[0];
+          return text ? text.chunks.map((c: any) => c.text).join("") : null;
+        });
+      await r.renderColumns();
+      expect(names()).toEqual(["a.txt", "b.txt", null]);
+      state.showHidden = true;
+      await r.renderColumns();
+      expect(names()).toEqual([".hidden.txt", "a.txt", "b.txt"]);
+      state.sortBy = "size";
+      state.sortAsc = false;
+      await r.renderColumns();
+      expect(names()).toEqual(["a.txt", ".hidden.txt", "b.txt"]);
+    } finally {
+      t.renderer.destroy();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

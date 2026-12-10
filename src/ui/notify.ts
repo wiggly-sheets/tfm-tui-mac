@@ -1,6 +1,8 @@
 import { Box, Text } from "@opentui/core";
 import type { NotifyLevel } from "../lib/notify-level";
 import type { MaybeNode, NodeLike } from "../lib/node-like";
+import type { Scheduler } from "../lib/uiutil";
+import { fit } from "./style";
 import type { IconSlotHandle, SlotElement } from "./ui-slots";
 
 // --- Toast notifications (top-right stack, animated slide-in + fade-out).
@@ -33,6 +35,9 @@ export type NotifyCtx = {
   // injectable clock (tests drive a virtual one) for the duplicate-suppression
   // window; defaults to wall time
   now?(): number;
+  // injectable scheduler for the toast animations and dismiss timers; defaults
+  // to the global clock (jest.useFakeTimers patches it in tests)
+  sched?: Scheduler;
 };
 
 // error toasts linger so the failure is actually read; a longer configured
@@ -68,8 +73,7 @@ export const TOAST_W = 36;
 export const MAX_TOAST_LINES = 3;
 
 // truncate with an ellipsis instead of a hard cut
-export const truncateToastText = (s: string, budget: number): string =>
-  s.length > budget ? `${s.slice(0, Math.max(0, budget - 1))}…` : s;
+export const truncateToastText = fit;
 
 // greedy word wrap with hard-slicing for space-less runs (URLs, hashes).
 // Always returns ≥1 line; overflow past maxLines folds into an ellipsis on
@@ -118,8 +122,9 @@ type ToastEntry = {
   title: string;
   message: string;
   shownAt: number;
-  // auto-dismiss handle; null while a sticky toast waits for an explicit close
-  timer: ReturnType<typeof setTimeout> | null;
+  // auto-dismiss handle (opaque Scheduler handle); null while a sticky
+  // toast waits for an explicit close
+  timer: unknown;
 };
 
 // an identical (title,message) toast inside this window refreshes the live one
@@ -127,65 +132,93 @@ type ToastEntry = {
 export const TOAST_DEDUPE_MS = 1000;
 
 // live stacks: terminal resize repaints the toasts at their new right edge and
-// reflows the stack (wiring/io's resize path calls this — no new wiring seam).
-const toastRepositioners = new Set<() => void>();
-export const repositionToasts = (): void => {
-  for (const fn of toastRepositioners) {
-    try {
-      fn();
-    } catch {}
-  }
-};
-// app shutdown/tests: module-level registrations would otherwise accumulate
-// one closure per makeNotify instance (restart in-process, test files)
-export const clearToastRepositioners = (): void => {
-  toastRepositioners.clear();
-};
-
-// shared slide-in animation (slide-out is just the reverse direction)
-const animateLeft = (node: NodeLike, from: number, to: number, ms: number): void => {
-  const steps = 8;
-  let i = 0;
-  const tick = () => {
-    i++;
-    try {
-      node.left = Math.round(from + ((to - from) * i) / steps);
-    } catch {}
-    if (i < steps) setTimeout(tick, Math.max(16, ms / steps));
-  };
-  tick();
-};
+// reflows the stack. The set lives inside makeNotify's handle so each instance
+// owns its own registrations (no module-level global).
 
 export const makeNotify = (
   ctx: NotifyCtx,
 ): {
   notify: (message: string, title?: string, level?: NotifyLevel) => void;
   notifySticky: (children: SlotElement[], opts?: { width?: number; height?: number }) => ToastHandle | null;
+  toastRepositioners: Set<() => void>;
+  repositionToasts: () => void;
+  clearToastRepositioners: () => void;
 } => {
   let toasts: ToastEntry[] = [];
   let toastSeq = 0;
   const now = (): number => ctx.now?.() ?? Date.now();
 
+  const sched: Scheduler = ctx.sched ?? globalThis;
+
+  // stepped tween on the injected clock: a toast owns no renderer, so it
+  // cannot ride createTimeline; the sched seam keeps tests on the same clock
+  // as every other timer. `ms / steps` is the per-step delay (clamped 16ms
+  // like the original slide-in). The dismiss timers below ride this same
+  // sched: the wiring supplies the real clock, tests a virtual one, and the
+  // fallback above keeps bare fakes on the global clock.
+  const tween = (
+    from: number,
+    to: number,
+    steps: number,
+    ms: number,
+    step: (v: number) => void,
+    done?: () => void,
+  ): void => {
+    let i = 0;
+    const tick = (): void => {
+      i++;
+      try {
+        step(from + ((to - from) * i) / steps);
+      } catch {}
+      if (i < steps) sched.setTimeout(tick, Math.max(16, ms / steps));
+      else done?.();
+    };
+    tick();
+  };
+
+  // slide-in (slide-out is just the reverse direction)
+  const slideIn = (node: NodeLike, from: number, to: number, ms: number): void =>
+    tween(from, to, 8, ms, (v) => {
+      try {
+        node.left = Math.round(v);
+      } catch {}
+    });
+
+  // one pass over the stack: each entry's top row plus the next free row, so
+  // mixed heights tile without overlap (was an O(n^2) per-entry sum)
+  const stack = (): { tops: number[]; end: number } => {
+    const tops: number[] = [];
+    let y = 1;
+    for (const t of toasts) {
+      tops.push(y);
+      y += (t.height ?? 3) + 1;
+    }
+    return { tops, end: y };
+  };
+
   // resize repaint: keep the right edge flush and the stack reflowed
   const reposition = (): void => {
+    const { tops } = stack();
     toasts.forEach((t, i) => {
       const n = ctx.byId(t.nodeId);
       if (!n) return;
       try {
         n.left = Math.max(0, ctx.termW() - t.width - 2);
-        n.top = slotTop(i);
+        n.top = tops[i] ?? n.top;
       } catch {}
     });
   };
+  const toastRepositioners = new Set<() => void>();
   toastRepositioners.add(reposition);
-
-  // slot grid: entries stack downward with a 1-row gap, each at the running
-  // sum of the heights above it — mixed heights (3-row notifies, 4-row
-  // progress) always tile without overlap
-  const slotTop = (i: number): number => {
-    let y = 1;
-    for (let j = 0; j < i; j++) y += (toasts[j]?.height ?? 3) + 1;
-    return y;
+  const repositionToasts = (): void => {
+    for (const fn of toastRepositioners) {
+      try {
+        fn();
+      } catch {}
+    }
+  };
+  const clearToastRepositioners = (): void => {
+    toastRepositioners.clear();
   };
 
   const removeEntry = (id: number): void => {
@@ -193,7 +226,7 @@ export const makeNotify = (
     if (!entry) return;
     if (entry.timer) {
       try {
-        clearTimeout(entry.timer);
+        sched.clearTimeout(entry.timer);
       } catch {}
     }
     const node = ctx.byId(entry.nodeId);
@@ -207,13 +240,14 @@ export const makeNotify = (
   // reflow survivors after an expiry or a sticky close — positions derive
   // from live array order, never from show-time counts, so they can't stale
   const restack = (): void => {
+    const { tops } = stack();
     toasts.forEach((t, i) => {
       const n = ctx.byId(t.nodeId);
       // a toast reaped by a rebuild is simply not restacked (this used to rely
       // on a property write on null throwing inside the try)
       if (!n) return;
       try {
-        n.top = slotTop(i);
+        n.top = tops[i] ?? n.top;
       } catch {}
     });
   };
@@ -226,7 +260,7 @@ export const makeNotify = (
     if (!entry) return;
     if (entry.timer) {
       try {
-        clearTimeout(entry.timer);
+        sched.clearTimeout(entry.timer);
       } catch {}
       entry.timer = null;
     }
@@ -235,16 +269,18 @@ export const makeNotify = (
       removeEntry(id);
       return;
     }
-    let op = 1;
-    const fade = () => {
-      op -= 0.18;
-      try {
-        real.opacity = Math.max(0, op);
-      } catch {}
-      if (op > 0) setTimeout(fade, 24);
-      else removeEntry(id);
-    };
-    fade();
+    tween(
+      1,
+      -0.08,
+      6,
+      144,
+      (v) => {
+        try {
+          real.opacity = Math.max(0, v);
+        } catch {}
+      },
+      () => removeEntry(id),
+    );
   };
 
   const pushToast = (
@@ -261,7 +297,7 @@ export const makeNotify = (
     try {
       const id = ++toastSeq;
       const nodeId = `tfm-toast-${id}`;
-      const y = slotTop(toasts.length);
+      const y = stack().end;
       const node = Box(
         {
           id: nodeId,
@@ -295,7 +331,7 @@ export const makeNotify = (
         real.top = y;
       } catch {}
       const targetX = Math.max(0, ctx.termW() - width - 2);
-      animateLeft(real, ctx.termW() + 2, targetX, 180);
+      slideIn(real, ctx.termW() + 2, targetX, 180);
       const entry: ToastEntry = {
         id,
         nodeId,
@@ -309,7 +345,7 @@ export const makeNotify = (
       };
       toasts.push(entry);
       if (!sticky) {
-        entry.timer = setTimeout(() => fadeOut(id), duration ?? ctx.durationMs?.() ?? 3000);
+        entry.timer = sched.setTimeout(() => fadeOut(id), duration ?? ctx.durationMs?.() ?? 3000);
       }
       return {
         id,
@@ -350,11 +386,11 @@ export const makeNotify = (
         if (dup) {
           if (dup.timer) {
             try {
-              clearTimeout(dup.timer);
+              sched.clearTimeout(dup.timer);
             } catch {}
           }
           dup.shownAt = at;
-          dup.timer = setTimeout(() => fadeOut(dup.id), meta.duration);
+          dup.timer = sched.setTimeout(() => fadeOut(dup.id), meta.duration);
           return;
         }
         // the level icon is a fixed 2-cell raster slot beside the title (same
@@ -399,6 +435,9 @@ export const makeNotify = (
     notifySticky(children, opts) {
       return pushToast(opts?.width ?? TOAST_W, opts?.height ?? 4, children, true);
     },
+    toastRepositioners,
+    repositionToasts,
+    clearToastRepositioners,
   };
 };
 

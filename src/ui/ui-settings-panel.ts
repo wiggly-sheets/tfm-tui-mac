@@ -50,6 +50,7 @@ type SettingsPanelHooks = {
   // repaint ONE category's highlight by id (bg only) — never a rebuild
   paintCatAt(gi: number, on: boolean): void;
   // shell ops — the panel's handlers route back through the state machine
+  selectRow(index: number): void;
   switchCategory(gi: number): void;
   cancelCapture(): boolean;
   rowActivate(rowIdx: number): void;
@@ -180,6 +181,45 @@ export const fitValueText = (value: string, room: number): string => {
   const total = room - value.length;
   const left = Math.floor(total / 2);
   return " ".repeat(left) + value + " ".repeat(total - left);
+};
+
+// canonical value-cell text for a row (toggle/stepper/cycle/keybind), already
+// padded to its column. rowNode paints it; afterAdjust reuses it so an adjust
+// never re-derives the cell. Returns null for rows without a value cell.
+// toggleOn rides along so rowNode paints the toggle's accent without a
+// second get() — this is the ONE derivation every consumer shares.
+export const rowValueCell = (row: SettingRow): { boxW: number; text: string; toggleOn?: boolean } | null => {
+  if (row.kind === "toggle") {
+    let on = false;
+    try {
+      on = row.get();
+    } catch {}
+    return { boxW: SET_TOGGLE_W, text: fitValueText(on ? "on" : "off", SET_TOGGLE_W), toggleOn: on };
+  }
+  if (row.kind === "stepper") {
+    let value = "";
+    try {
+      value = row.fmt(row.get());
+    } catch {}
+    return { boxW: SET_VAL_W, text: fitValueText(value, SET_VAL_W - 1) };
+  }
+  if (row.kind === "cycle") {
+    let value = "";
+    try {
+      const i = row.getIdx();
+      value = i >= 0 ? (row.names[i] ?? "?") : (row.customLabel?.() ?? "custom");
+    } catch {}
+    return { boxW: SET_VAL_W, text: fitValueText(value, SET_VAL_W - 1) };
+  }
+  if (row.kind === "keybind") {
+    let binds: string[] = [];
+    try {
+      binds = row.get();
+    } catch {}
+    const shown = binds.length ? binds.join(" / ") : "unset";
+    return { boxW: SET_KEY_W, text: fitValueText(shown, SET_KEY_W - 1) };
+  }
+  return null;
 };
 
 // toggle value-box width (no padding — the text room IS the box)
@@ -349,17 +389,13 @@ const renderRowPane = (
 
   // shared header/value-row hover pair (identical paint block, one factory —
   // the category rows' paint differs, it stays inline)
-  const rowHover = (index: number, rowSpec: SettingRow) => ({
+  const rowHover = (index: number) => ({
     onMouseMove: () => {
-      // position truth before change truth (see the category rows)
+      // position truth (pointer) before change truth (highlight) — the shell
+      // owns the prev/next repaint sequence (selectRow)
       h.setPointer?.("pointer");
-      if (st.capturing !== null || (st.pane === "rows" && st.menuIdx === index)) return;
-      const prev = st.pane === "rows" ? st.menuIdx : -1;
-      st.menuIdx = index;
-      st.pane = "rows";
-      if (prev >= 0 && prev !== index) h.paintRowAt(prev, false);
-      h.paintRowAt(index, true);
-      h.paintDesc(fitDescText(descText(rowSpec), panelW));
+      if (st.capturing !== null) return;
+      h.selectRow(index);
     },
     onMouseOut: () => {
       h.setPointer?.("default");
@@ -399,7 +435,7 @@ const renderRowPane = (
           h.toggleSection(key);
         },
         // move, not over (same synthetic-over trap as value rows below)
-        ...rowHover(index, rowSpec),
+        ...rowHover(index),
       },
       Text({
         id: `tfm-set-rowl-${index}`,
@@ -430,13 +466,7 @@ const renderRowPane = (
           try {
             const changed = applyAdjust(rowSpec, dir);
             if (!changed && st.menuIdx === index) return;
-            if (st.menuIdx !== index) {
-              if (st.pane === "rows") h.paintRowAt(st.menuIdx, false);
-              st.menuIdx = index;
-              st.pane = "rows";
-              h.paintRowAt(index, true);
-            }
-            h.paintDesc(fitDescText(descText(rowSpec), panelW));
+            h.selectRow(index);
             h.afterAdjust(index, rowSpec);
           } catch (err) {
             h.log?.(`settings chevron: row threw: ${errMessage(err)}`);
@@ -477,6 +507,10 @@ const renderRowPane = (
       h.rowActivate(index);
     };
 
+    // one derivation for every value branch below (rowValueCell owns the
+    // try/get/fmt calls); the capturing row shows capture text, never a value
+    const cell = capturingThis ? null : rowValueCell(rowSpec);
+
     if (capturingThis) {
       const offer = st.swapOffer;
       control = Box(
@@ -487,39 +521,26 @@ const renderRowPane = (
         }),
       );
     } else if (rowSpec.kind === "toggle") {
-      // plugin rows are validated at load, but a throwing get()/set() must not
-      // brick the panel mid-render — treat a throwing row as off
-      let on = false;
-      try {
-        on = rowSpec.get();
-      } catch {}
+      // cell carries the (throw-guarded) get() result: a throwing plugin row
+      // reads as off, same as rowValueCell's text
+      const on = cell?.toggleOn ?? false;
       control = Box(
-        { width: SET_TOGGLE_W, justifyContent: "flex-end" },
+        { width: cell?.boxW ?? SET_TOGGLE_W, justifyContent: "flex-end" },
         Text({
           id: `tfm-set-rowv-${index}`,
-          content: fitValueText(on ? "on" : "off", SET_TOGGLE_W),
+          content: cell?.text ?? "",
           fg: active ? c.white : on ? c.accent : c.sidebarFgMuted,
         }),
       );
     } else if (rowSpec.kind === "stepper" || rowSpec.kind === "cycle") {
-      let value = "";
-      try {
-        value =
-          rowSpec.kind === "stepper"
-            ? rowSpec.fmt(rowSpec.get())
-            : (() => {
-                const i = rowSpec.getIdx();
-                return i >= 0 ? (rowSpec.names[i] ?? "?") : (rowSpec.customLabel?.() ?? "custom");
-              })();
-      } catch {} // a throwing plugin row renders as empty, never bricks the panel
       control = Box(
         { flexDirection: "row", alignItems: "center" },
         chevron("‹", active, index, rowSpec, -1),
         Box(
-          { width: w.valW, justifyContent: "flex-end", paddingRight: 1 },
+          { width: cell?.boxW ?? w.valW, justifyContent: "flex-end", paddingRight: 1 },
           Text({
             id: `tfm-set-rowv-${index}`,
-            content: fitValueText(value, w.valW - 1),
+            content: cell?.text ?? "",
             fg: active ? c.white : c.sidebarFgMuted,
           }),
         ),
@@ -542,16 +563,11 @@ const renderRowPane = (
         h.paintDesc(fitDescText(descText(rowSpec), panelW));
       };
     } else if (rowSpec.kind === "keybind") {
-      let binds: string[] = [];
-      try {
-        binds = rowSpec.get();
-      } catch {}
-      const shownBinds = binds.length ? binds.join(" / ") : "unset";
       control = Box(
-        { width: w.keyW, justifyContent: "flex-end", paddingRight: 1 },
+        { width: cell?.boxW ?? w.keyW, justifyContent: "flex-end", paddingRight: 1 },
         Text({
           id: `tfm-set-rowv-${index}`,
-          content: fitValueText(shownBinds, w.keyW - 1),
+          content: cell?.text ?? "",
           fg: active ? c.white : c.sidebarFgMuted,
         }),
       );
@@ -572,7 +588,7 @@ const renderRowPane = (
         // move, not over: a rebuild (arrow-key nav) makes OpenTUI re-fire
         // synthetic "over" for the row under a stationary mouse, snapping the
         // cursor back. Real motion dispatches "move".
-        ...rowHover(index, rowSpec),
+        ...rowHover(index),
       },
       Text({
         id: `tfm-set-rowl-${index}`,

@@ -2,9 +2,9 @@ import { Box, type MouseEvent, Text } from "@opentui/core";
 import { spawnSafe } from "../fs/spawn-safe";
 import path from "node:path";
 import { destroyChildren } from "../lib/uiutil";
-import { applySurface, btnSurface, rowSurface, slotBg, tileSurface, type UiStyle } from "./style";
+import { applySurface, btnSurface, dividerRow, rowSurface, slotBg, tileSurface, type UiStyle } from "./style";
 import { buildSections, loadSystemPlaces, type Place, type SidebarVisibility, type SystemPlaces } from "../fs/places";
-import { diskutilBin, diskutilEjectArgv, diskutilMountArgv, isDarwin } from "../fs/darwin";
+import { ejectCommand, mountCommand } from "../fs/volumes";
 import { trashFilesDir } from "../fs/fsutil";
 import { RECENT_URI, STARRED_URI } from "../fs/uri";
 import { tabTitle, type Tab } from "../app/tabs";
@@ -48,31 +48,30 @@ type ChromeCtx = {
   sideInnerW(): number; // index keeps this helper (outline insets by 2)
   tabBar(): boolean; // config.ui.tabBar
   // sidebar section visibility ([ui] sidebar-show-*): renderSidebar filters
-  // through it. Optional so old fakes keep working — absent = all visible.
-  sidebarSections?(): SidebarVisibility;
+  // through it. Wiring always supplies it; {} = all visible.
+  sidebarSections(): SidebarVisibility;
   // the system places the groups derive from (user dirs / bookmarks / mounts /
-  // network). Optional so old fakes keep working — absent = whatever
-  // loadSystemPlaces() last loaded into ./fs/places.
-  systemPlaces?(): SystemPlaces;
+  // network). Wiring always supplies loadedSystemPlaces() live.
+  systemPlaces(): SystemPlaces;
   // [ui] sidebar-section-titles: name each group in place of its divider.
-  // Optional so old fakes keep working — absent = dividers only.
-  sectionTitles?(): boolean;
-  // live pane width for chip shrink (100% of the pane column). Optional so old
-  // fakes keep working — absent/<=0 keeps the roomy 24-wide chips.
-  availW?(pane: 0 | 1): number;
+  sectionTitles(): boolean;
+  // live pane width for chip shrink (100% of the pane column); <=0 keeps the
+  // roomy 24-wide chips.
+  availW(pane: 0 | 1): number;
   // raster-affecting state ([ui] icons + tty mode + force-glyph): rows paint a
   // raster or a bare glyph without the places changing, so without this the
   // sidebar fast path keeps stale rasters across a graphics-mode toggle.
-  // Optional so test fakes keep working.
-  rasterSig?(): string;
+  rasterSig(): string;
   // transparent-bg force: chrome rest fills clear so the terminal shows
-  // through. Optional so test fakes keep working; the render sig carries it
-  // (rasterSig), so a flip rebuilds instead of repainting silently.
-  transparentForce?(): boolean;
-  renderAll(): void;
+  // through; the render sig carries it (rasterSig), so a flip rebuilds
+  // instead of repainting silently.
+  transparentForce(): boolean;
+  // Optional snapshot from a just-finished loadSystemPlaces(); a renderAll
+  // that cannot forward it yet still paints correctly via loadedSystemPlaces().
+  renderAll(sys?: SystemPlaces): void;
   navigate(target: string): void;
-  // honest failure toasts for mount/eject; optional so test fakes stay light
-  notify?(msg: string, title?: string, level?: NotifyLevel): void;
+  // honest failure toasts for mount/eject
+  notify(msg: string, title?: string, level?: NotifyLevel): void;
   blurTerminal(): void;
   closeFileMenu(): void;
   openContextMenu(x: number, y: number, title: string, entries: ListEntry[]): void;
@@ -108,18 +107,16 @@ type ChromeCtx = {
   ): IconSlotHandle;
   setIconState(spec: IconSpec | undefined, stateIdx: number): boolean;
   stateCwd(): string; // live state.cwd
-  // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
+  // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter)
+  setPointer(style: PointerStyle): void;
   // drag-resize: is this press on the sidebar's moveable edge? Rows span the
   // panel width, so a press there must arm the resize instead of navigating.
-  // Optional so old fakes keep working — absent = every press is a hit.
-  resizePress?(x: number): boolean;
+  resizePress(x: number): boolean;
 };
 
 export const makeChrome = (ctx: ChromeCtx) => {
   // transparent-bg force as a surface-seam value (absent = today's behavior)
-  const tForce = () => (ctx.transparentForce?.() ? "force" : undefined);
+  const tForce = () => (ctx.transparentForce() ? "force" : undefined);
   // --- Places sidebar (rebuilt from scratch on every render, selection = cwd) ---
   const placesHost: {
     row: ReturnType<typeof Box>;
@@ -157,19 +154,17 @@ export const makeChrome = (ctx: ChromeCtx) => {
     reloadTimer = setTimeout(() => {
       reloadTimer = null;
       void loadSystemPlaces()
-        .then(() => ctx.renderAll())
+        .then((sys) => ctx.renderAll(sys))
         .catch((err) => ctx.dlog(`places reload: ${err instanceof Error ? err.message : String(err)}`));
     }, ms);
   };
 
   const mountDevice = (device: string) => {
     // darwin: diskutil mountDisk (udisksctl is Linux-only)
-    const [bin, ...args] = isDarwin()
-      ? ([diskutilBin(), ...diskutilMountArgv(device)] as [string, ...string[]])
-      : (["udisksctl", "mount", "-b", device] as [string, ...string[]]);
+    const [bin, ...args] = mountCommand(device);
     const child = spawnSafe(bin, args, { stdio: "ignore", timeoutMs: 10_000 }, (err) => {
       ctx.dlog(`mount ${device}: ${err.message}`);
-      ctx.notify?.(`Can't mount ${device}`, "mount failed", "error");
+      ctx.notify(`Can't mount ${device}`, "mount failed", "error");
     });
     // a failing mount (bad device, policy) used to be silent — the reload
     // below fires either way, so report it instead of leaving the sidebar
@@ -177,7 +172,7 @@ export const makeChrome = (ctx: ChromeCtx) => {
     child.on("close", (code) => {
       if (code !== 0) {
         ctx.dlog(`mount ${device} exit ${code}`);
-        ctx.notify?.(`Can't mount ${device}`, "mount failed", "error");
+        ctx.notify(`Can't mount ${device}`, "mount failed", "error");
       }
     });
     scheduleDeviceReload(1200);
@@ -220,7 +215,7 @@ export const makeChrome = (ctx: ChromeCtx) => {
           // a press in the sidebar's resize band belongs to the drag-resize
           // gesture (rows span the full panel width, so without this a grab
           // would navigate instead)
-          if (ctx.resizePress?.(ev.x)) return;
+          if (ctx.resizePress(ev.x)) return;
           if (ev.button === 2) {
             ctx.closeFileMenu();
             ctx.openContextMenu(ev.x, ev.y, place.label, ctx.sidebarEntriesFor(place, ev.x, ev.y));
@@ -275,7 +270,7 @@ export const makeChrome = (ctx: ChromeCtx) => {
           normalizePlaces();
           // a drag owns the pointer (tiles show grabbing/not-allowed) — a
           // sidebar sweep mid-drag must not clobber it back to pointer
-          if (!gridDrag.active) ctx.setPointer?.(on ? "pointer" : "default");
+          if (!gridDrag.active) ctx.setPointer(on ? "pointer" : "default");
         }),
       },
       iconSlot.el,
@@ -300,33 +295,33 @@ export const makeChrome = (ctx: ChromeCtx) => {
 
   const ejectDevice = (device: string) => {
     // darwin: diskutil eject (unmounts + ejects the media)
-    const [bin, ...args] = isDarwin()
-      ? ([diskutilBin(), ...diskutilEjectArgv(device)] as [string, ...string[]])
-      : (["udisksctl", "unmount", "-b", device] as [string, ...string[]]);
+    const [bin, ...args] = ejectCommand(device);
     const child = spawnSafe(bin, args, { stdio: "ignore", timeoutMs: 10_000 }, (err) => {
       ctx.dlog(`eject ${device}: ${err.message}`);
-      ctx.notify?.(`Can't eject ${device}`, "eject failed", "error");
+      ctx.notify(`Can't eject ${device}`, "eject failed", "error");
     });
     child.on("close", (code) => {
       if (code !== 0) {
         ctx.dlog(`eject ${device} exit ${code}`);
-        ctx.notify?.(`Can't eject ${device}`, "eject failed", "error");
+        ctx.notify(`Can't eject ${device}`, "eject failed", "error");
       }
     });
     scheduleDeviceReload(1500);
   };
 
-  const renderSidebar = () => {
+  // sys defaults to the ctx snapshot (wiring supplies loadedSystemPlaces()
+  // live, so a bare renderSidebar() after loadSystemPlaces() reads fresh globals).
+  const renderSidebar = (sys: SystemPlaces = ctx.systemPlaces()) => {
     const hostBox = ctx.byId("tfm-places");
     if (!hostBox) return;
-    const groups = buildSections(ctx.sidebarSections?.() ?? {}, ctx.systemPlaces?.());
-    const titles = ctx.sectionTitles?.() === true;
+    const groups = buildSections(ctx.sidebarSections(), sys);
+    const titles = ctx.sectionTitles();
     const sig = JSON.stringify([
       ctx.uiStyle(),
       ctx.sideInnerW(),
       ctx.colors(),
-      ctx.rasterSig?.() ?? "",
-      ctx.sidebarSections?.() ?? {},
+      ctx.rasterSig(),
+      ctx.sidebarSections(),
       titles,
       groups.map((g) =>
         g.places.map((p) => [
@@ -390,7 +385,7 @@ export const makeChrome = (ctx: ChromeCtx) => {
     destroyChildren(bar);
     // shrink the chips to the live pane width so adding tabs never pushes the
     // strip (or the plus button) past the pane edge
-    const avail = ctx.availW?.(pane) ?? 0;
+    const avail = ctx.availW(pane);
     const chipMaxW = avail > 0 ? tabChipMaxWidth(avail, tabs.list.length) : TAB_CHIP_MAX_W;
     tabs.list.forEach((t, i) => {
       const tabId = `${prefix}tab-${i}`;
@@ -484,7 +479,7 @@ export const makeChrome = (ctx: ChromeCtx) => {
               }
               if (!active) applySurface(n, tileSurface(ctx.uiStyle(), colors, on ? "hover" : "rest", tForce()));
               // a drag owns the pointer — same rule as the sidebar rows
-              if (!gridDrag.active) ctx.setPointer?.(on ? "pointer" : "default");
+              if (!gridDrag.active) ctx.setPointer(on ? "pointer" : "default");
             }),
           },
           Text({ content: tabTitle(t), fg: active ? colors.white : colors.sidebarFg }),
@@ -506,7 +501,7 @@ export const makeChrome = (ctx: ChromeCtx) => {
     const colors = ctx.colors();
     return Box(
       { width: ctx.sideInnerW(), height: 1 },
-      Text({ content: ` ${"~".repeat(ctx.sw() - 2)}`, fg: colors.divider }),
+      Text({ content: ` ${dividerRow("~", ctx.sw())}`, fg: colors.divider }),
     );
   };
 

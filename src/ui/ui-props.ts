@@ -1,19 +1,19 @@
 import { Box, type MouseEvent, Text } from "@opentui/core";
-import { execFile } from "node:child_process";
-import { lstatSync, type Stats } from "node:fs";
+import type { Stats } from "node:fs";
 import path from "node:path";
-import { promisify } from "node:util";
-import { applySurface, btnSurface, slotBg, type UiStyle } from "./style";
+import { applySurface, btnSurface, dividerRow, fit, slotBg, type UiStyle } from "./style";
 import type { Theme } from "../config/config";
 import { fileIconFor, fileIsImage, fileIsVideo } from "../fs/filetype";
 import { canThumbVideo } from "./icons";
 import type { IconSlotHandle, IconSpec, IconState, SlotElement, ThumbJob } from "./ui-slots";
 import { dirWalkStats, fmtBytes, fmtDate, inodeKey, mimeLabelFor, type DirStats } from "../fs/propsinfo";
-import { readStarredList, starredRegistryAdd, starredRegistryRemove } from "../fs/recent";
-import { isAppBundle, isDarwin, parseMdlsTags, syncStarTag } from "../fs/darwin";
-import { isBookmarked, setBookmarked, loadSystemPlaces } from "../fs/places";
+import { isAppBundle, isDarwin } from "../fs/darwin";
+import { isBookmarked, loadedSystemPlaces, loadSystemPlaces, setBookmarked, type SystemPlaces } from "../fs/places";
+import { adoptExternalStar, isPathStarred, lstatPath, setStarred, starExec } from "../fs/starred";
+import { tildePath } from "../lib/uiutil";
 import type { ListEntry } from "./ui-menu";
 import { FLOAT_Z, type Floats } from "./floats";
+import { makeFloatPanel } from "./float-panel";
 import { hoverEvents, IconStateIdx, toggleIconState } from "./ui-slots";
 import { mountPermsEditor } from "./ui-props-perms";
 import { mountTagsSection } from "./ui-tags";
@@ -61,14 +61,15 @@ type PropsCtx = {
   closeFileMenu(): void;
   openContextMenu(x: number, y: number, title: string, entries: ListEntry[]): void;
   floats: Floats;
-  renderAll(): void;
+  // Optional snapshot from a just-finished loadSystemPlaces() (see ui-chrome)
+  renderAll(sys?: SystemPlaces): void;
   notify(msg: string, title?: string, level?: NotifyLevel): void;
   uiStyle(): UiStyle;
   colors(): Theme;
   home: string;
   // live terminal width: fixed-width dialogs clamp to termW-2 on narrow
-  // terminals. Absent = the design width (old fakes keep working).
-  termW?(): number;
+  // terminals.
+  termW(): number;
   makeIconSlot(
     name: string,
     states: IconState[],
@@ -86,59 +87,57 @@ type PropsCtx = {
   dirStats?(root: string): Promise<DirStats | null>;
   // tty mode (linux console): hero falls back to the icon slot, the thumb
   // raster could never land. force-glyph does the same for buggy kitty impls.
-  // Optional so test fakes keep working.
-  isTtyMode?(): boolean;
-  forceGlyph?(): boolean;
+  isTtyMode(): boolean;
+  forceGlyph(): boolean;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
 };
-
-const execFileP = promisify(execFile);
 
 export const makeProps = (ctx: PropsCtx) => {
   // --- Properties dialog (floating, right-click -> Properties…) ---
   const PROPS_W = 46;
   // the design width, clamped so the panel never overflows a narrow terminal
   // (min 32 keeps the two-column rows readable)
-  const propsW = (): number => Math.max(32, Math.min(PROPS_W, (ctx.termW?.() ?? PROPS_W) - 2));
+  const propsW = (): number => Math.max(32, Math.min(PROPS_W, (ctx.termW() ?? PROPS_W) - 2));
   // the walk seam: the real dirWalkStats by default, the injected one in
   // tests (the walk resolves on its own schedule, which no test can pin)
   const statsFor = (root: string): Promise<DirStats | null> => (ctx.dirStats ? ctx.dirStats(root) : dirWalkStats(root));
   let propsState: PropsState = { kind: "closed", gen: 0 };
 
-  // raw teardown — registered with floats at open time; the public closeProps
-  // is floats.close("props"), which also takes any popup spawned on top of
-  // the dialog (the permission menu) with it
-  const rawCloseProps = (): void => {
-    ctx.closeDialog("tfm-props");
-    // the generation SURVIVES the close: the next open is a NEW generation,
-    // so a walk still in flight from the closed dialog stays stale
-    propsState = { kind: "closed", gen: propsState.gen };
-    // hovered toggles/rows have no out (their nodes are gone) — restore here
-    ctx.setPointer?.("default");
-  };
+  // lifecycle (open flag, scrim removal, pointer restore) lives in the
+  // shared panel factory; the generation SURVIVES the close (the next open
+  // is a NEW generation, so a walk still in flight stays stale)
+  type PropsOpen = { target: string | string[] };
+  const panel = makeFloatPanel<PropsOpen, MaybeNode>(
+    { floats: ctx.floats, byId: ctx.byId, uiStyle: ctx.uiStyle, colors: ctx.colors, setPointer: ctx.setPointer },
+    {
+      kind: "props",
+      id: "tfm-props",
+      onClose: () => {
+        propsState = { kind: "closed", gen: propsState.gen };
+      },
+      mount: ({ target }) => {
+        propsState = { kind: "open", gen: propsState.gen + 1, target };
+        ctx.openDialog({
+          id: "tfm-props",
+          zIndex: FLOAT_Z.props,
+          width: propsW(),
+          paddingDiv: 4,
+          rows: () => [],
+          onClose: () => closeProps(),
+        });
+        return ctx.byId("tfm-props-panel");
+      },
+    },
+  );
   const closeProps = (): void => {
-    ctx.floats.close("props");
+    panel.close();
   };
 
   // shared preamble: floats open + the (empty) dialog skeleton + panel
   // lookup — single and multi selection open the same shell
   const openPropsDialog = (target: string | string[]): MaybeNode => {
-    // the state is set AFTER floats.open: opening props can dismiss a
-    // PREVIOUS props dialog, and that teardown writes the closed state
-    const gen = propsState.gen + 1;
-    ctx.floats.open("props", rawCloseProps);
-    propsState = { kind: "open", gen, target };
-    ctx.openDialog({
-      id: "tfm-props",
-      zIndex: FLOAT_Z.props,
-      width: propsW(),
-      paddingDiv: 4,
-      rows: () => [],
-      onClose: () => closeProps(),
-    });
-    return ctx.byId("tfm-props-panel");
+    return panel.open({ target }) ?? null;
   };
 
   // the generation of the dialog on screen — every async settle captures it
@@ -149,13 +148,11 @@ export const makeProps = (ctx: PropsCtx) => {
   const openSingle = (targetPath: string): void => {
     const colors = ctx.colors();
     const W = propsW();
-    let st: Stats | null = null;
-    try {
-      // on-disk cost: a symlink reports its own bytes, never the target's
-      // (copies preserve links; broken links stay openable instead of
-      // toasting "source gone")
-      st = lstatSync(targetPath);
-    } catch {
+    // on-disk cost: a symlink reports its own bytes, never the target's
+    // (copies preserve links; broken links stay openable instead of
+    // toasting "source gone")
+    const st = lstatPath(targetPath);
+    if (!st) {
       // right-click → Properties on a just-deleted file must say so, not blink
       ctx.notify("Can't show properties (source gone)", "properties", "error");
       return;
@@ -187,62 +184,29 @@ export const makeProps = (ctx: PropsCtx) => {
     const starSlot = ctx.makeIconSlot("star", propsToggleStates(), 1, 0, () => {
       starred = !starred;
       propsTogglePaint("tfm-props-star", starSlot.spec, starred, starHover);
-      if (starred) starredRegistryAdd(targetPath);
-      else starredRegistryRemove(targetPath);
-      if (isDarwin()) {
-        // Finder tags via the `tag` CLI only. Without it the tfm starred
-        // registry (above) is the source of truth — never the tags xattr.
-        syncStarTag(
-          {
-            which: (bin) => Bun.which(bin),
-            exec: (bin, args) => execFileP(bin, args, { timeout: 10_000 }).catch(() => {}),
-          },
-          starred,
-          targetPath,
-        );
-        return;
-      }
-      void execFileP("gio", ["set", "-t", "string", targetPath, "metadata::starred", starred ? "true" : ""], {
-        timeout: 10_000,
-      }).catch(() => {});
+      setStarred({ exec: starExec }, targetPath, starred);
     });
     let starHover = false;
-    let starred = readStarredList().includes(targetPath);
+    let starred = isPathStarred(targetPath);
     if (starred) ctx.setIconState(starSlot.spec, IconStateIdx.Active);
-    if (isDarwin()) {
-      // adopt Finder-side stars (mdls user tags); missing mdls/tag stays silent
-      void execFileP("mdls", ["-raw", "-name", "kMDItemUserTags", targetPath], { timeout: 10_000 })
-        .then(({ stdout }) => {
-          if (parseMdlsTags(String(stdout ?? "")).includes("Starred") && !starred) {
-            starred = true;
-            starredRegistryAdd(targetPath); // adopt stars made outside tfm
-          }
-          ctx.setIconState(starSlot.spec, toggleIconState(starred, starHover));
-        })
-        .catch(() => {});
-    } else {
-      void execFileP("gio", ["info", "-a", "metadata::starred", targetPath], { timeout: 10_000 })
-        .then(({ stdout }) => {
-          const m = stdout.match(/metadata::starred:\s*(\S+)/);
-          const gioStarred = !!m && m[1] !== "";
-          if (gioStarred && !starred) {
-            starred = true;
-            starredRegistryAdd(targetPath); // adopt stars made outside tfm
-          }
-          ctx.setIconState(starSlot.spec, toggleIconState(starred, starHover));
-        })
-        .catch(() => {});
-    }
+    // adopt stars made outside tfm (Finder tags / gio metadata); the read
+    // degrades silently when the platform tooling is missing
+    void adoptExternalStar({ exec: starExec }, targetPath, () => starred)
+      .then((now) => {
+        starred = now;
+        ctx.setIconState(starSlot.spec, toggleIconState(starred, starHover));
+      })
+      .catch(() => {});
     // folders can be bookmarked (gtk bookmarks → sidebar); files can't.
     // created unconditionally like starSlot — just not rendered for files
     let bmHover = false;
-    let bookmarked = isBookmarked(targetPath);
+    let bookmarked = isBookmarked(targetPath, loadedSystemPlaces());
     const bmSlot = ctx.makeIconSlot("bookmark", propsToggleStates(), 1, toggleIconState(bookmarked, false), () => {
       bookmarked = !bookmarked;
       propsTogglePaint("tfm-props-bm", bmSlot.spec, bookmarked, bmHover);
       void setBookmarked(targetPath, bookmarked)
         .then(() => loadSystemPlaces())
-        .then(() => ctx.renderAll());
+        .then((sys) => ctx.renderAll(sys));
     });
     panel.add(
       Box(
@@ -290,8 +254,8 @@ export const makeProps = (ctx: PropsCtx) => {
     const heroW = Math.max(1, Math.round(aspect * ICON_H));
     const isVideo = !isDirTarget && fileIsVideo(targetPath);
     const wantsThumb =
-      !ctx.isTtyMode?.() &&
-      !ctx.forceGlyph?.() &&
+      !ctx.isTtyMode() &&
+      !ctx.forceGlyph() &&
       !isDirTarget &&
       (fileIsImage(targetPath) || (isVideo && canThumbVideo())) &&
       st.size > 0 &&
@@ -346,10 +310,7 @@ export const makeProps = (ctx: PropsCtx) => {
       Box(
         { width: "100%", height: 1, flexDirection: "row", justifyContent: "center", paddingLeft: 1, paddingRight: 1 },
         Text({
-          content:
-            path.basename(targetPath).length > W - 4
-              ? `${path.basename(targetPath).slice(0, W - 5)}…`
-              : path.basename(targetPath),
+          content: fit(path.basename(targetPath), W - 4),
           fg: colors.white,
         }),
       ),
@@ -367,7 +328,7 @@ export const makeProps = (ctx: PropsCtx) => {
     panel.add(
       Box(
         { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
-        Text({ content: ` ${"~".repeat(W - 2)}`, fg: colors.divider }),
+        Text({ content: ` ${dividerRow("~", W)}`, fg: colors.divider }),
       ),
     );
 
@@ -378,7 +339,7 @@ export const makeProps = (ctx: PropsCtx) => {
         Text({ content: ` ${label}`.padEnd(12), fg: colors.sidebarFgMuted }),
         Text({
           ...(id ? { id } : {}),
-          content: v.length > W - 14 ? `${v.slice(0, W - 15)}…` : v,
+          content: fit(v, W - 14),
           fg: colors.white,
         }),
       );
@@ -411,7 +372,7 @@ export const makeProps = (ctx: PropsCtx) => {
           : mimeLabelFor(targetPath),
       ),
     );
-    panel.add(row("location", path.dirname(targetPath).replace(ctx.home, "~")));
+    panel.add(row("location", tildePath(path.dirname(targetPath), ctx.home)));
     panel.add(row("modified", fmtDate(st.mtimeMs)));
     panel.add(row("accessed", fmtDate(st.atimeMs)));
 
@@ -501,7 +462,7 @@ export const makeProps = (ctx: PropsCtx) => {
     panel.add(
       Box(
         { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
-        Text({ content: ` ${"~".repeat(W - 2)}`, fg: colors.divider }),
+        Text({ content: ` ${dividerRow("~", W)}`, fg: colors.divider }),
       ),
     );
 
@@ -561,7 +522,7 @@ export const makeProps = (ctx: PropsCtx) => {
           Text({
             content: (() => {
               const s = ` ${path.basename(it.path)}`;
-              return s.length > W - 1 ? `${s.slice(0, W - 2)}…` : s;
+              return fit(s, W - 1);
             })(),
             fg: colors.white,
           }),
@@ -599,9 +560,8 @@ export const makeProps = (ctx: PropsCtx) => {
     }
     const stats: { path: string; st: Stats }[] = [];
     for (const p of target) {
-      try {
-        stats.push({ path: p, st: lstatSync(p) });
-      } catch {}
+      const st = lstatPath(p);
+      if (st) stats.push({ path: p, st });
     }
     // nothing survives (all sources vanished since the selection was made):
     // say so instead of a silent no-op
@@ -625,7 +585,7 @@ export const makeProps = (ctx: PropsCtx) => {
   // perm-class cursor popup above the dialog (if any) closes with the rebuild
   // by floats policy.
   const repaint = (): void => {
-    if (propsState.kind !== "open") return;
+    if (propsState.kind !== "open" || !panel.isOpen()) return;
     const target = propsState.target;
     try {
       closeProps();
@@ -635,5 +595,5 @@ export const makeProps = (ctx: PropsCtx) => {
     } catch {}
   };
 
-  return { openProperties, closeProps, isOpen: () => propsState.kind === "open", repaint };
+  return { openProperties, closeProps, isOpen: () => panel.isOpen(), repaint };
 };

@@ -1,5 +1,4 @@
 import { Box, type MouseEvent, Text } from "@opentui/core";
-import type { ReadStream } from "node:fs";
 import { fmtBytes } from "../fs/propsinfo";
 import { hoverEvents, toggleIconState, type IconSlotHandle, type IconSpec, type SlotElement } from "./ui-slots";
 import { sleep } from "./ui-lookup";
@@ -8,6 +7,9 @@ import { TOAST_W, truncateToastText, type ToastHandle } from "./notify";
 import type { MaybeNode } from "../lib/node-like";
 import type { PointerStyle } from "../lib/pointer";
 import { applySurface, islandSurface } from "./style";
+import type { ProgressState } from "../lib/file-op-types";
+
+export type { ProgressState };
 
 // --- live copy progress: floating toast (top-right) with pause/cancel ---
 // Owns the `prog` state the transfer engine reports into, the throttled
@@ -34,28 +36,7 @@ export type ProgressCtx = {
   // toast shell — owned by ./notify (single stack)
   notifySticky(children: SlotElement[], opts?: { width?: number; height?: number }): ToastHandle | null;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
-};
-
-export type ProgressState = {
-  active: boolean;
-  verb: string;
-  doneFiles: number;
-  totalFiles: number;
-  bytes: number;
-  totalBytes: number;
-  paused: boolean;
-  cancelled: boolean;
-  // pre-scan "counting" mode: totals are still unknown, so paintProgress shows
-  // an indeterminate `counting N files…` (nautilus' "Preparing" counter)
-  counting?: boolean;
-  currentRs: ReadStream | null;
-  toastUp: boolean;
-  // external-process controls (archive tools): cancel/pause hooks the toast
-  // buttons invoke when no ReadStream is live
-  processCancel?: (() => void) | null;
-  processPause?: (() => void) | null;
+  setPointer(style: PointerStyle): void;
 };
 
 export const pctOf = (bytes: number, totalBytes: number): number =>
@@ -272,7 +253,7 @@ export const makeProgress = (ctx: ProgressCtx) => {
     if (!prog.toastUp) return;
     prog.toastUp = false;
     // the buttons are gone with the toast — their out never fires, restore
-    ctx.setPointer?.("default");
+    ctx.setPointer("default");
     const doneHandle = activeHandle;
     if (progSpinTimer) {
       clearInterval(progSpinTimer);

@@ -94,6 +94,7 @@ const mkMenu = (colors: Theme) =>
     colors: () => colors,
     menuW: 36,
     floats,
+    setPointer: () => {},
     makeIconSlot: (name) => ({ el: Box({ width: 1, height: 1 }), slotId: `slot-${name}`, spec: null as any }),
   });
 

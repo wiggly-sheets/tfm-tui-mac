@@ -14,26 +14,26 @@ import { Box, type CliRenderer, type MouseEvent, Text } from "@opentui/core";
 import { advanceCursor, errMessage, invokeIsolated } from "../lib/uiutil";
 import type { UiStyle } from "../config/config-schema";
 import { makeModalScrim } from "./ui-dialogs";
+import { dividerRow } from "./style";
 import { applyAdjust, type SettingGroup, type SettingRow } from "./settings";
 import { IconStateIdx, type IconSlotHandle, type IconState, type IconSpec, type SlotElement } from "./ui-slots";
 import type { Theme } from "../config/config";
 import { type KeyEventLike, keySpecFromEvent, validateKeybindSpec } from "../config/keyspec";
 import type { NodeLike } from "../lib/node-like";
 import { FLOAT_Z, type Floats } from "./floats";
+import { makeFloatPanel } from "./float-panel";
 import { pokeGc, type NativeStatsReach } from "../app/mem-hygiene";
 import {
   clampToVisible,
   descText,
   ensureVisible,
   fitDescText,
-  fitValueText,
+  rowValueCell,
   flatVisible,
   renderSettingsPanel,
   sectionKey,
   settingsPanelWidth,
   settingsVisRows,
-  SET_TOGGLE_W,
-  SET_VAL_W,
   visiblePos,
   type SettingsPanelState,
 } from "./ui-settings-panel";
@@ -68,8 +68,8 @@ type EscMenuCtx = {
   // root-view width — same value the context menu uses (MENU_W in ./ui-menu)
   menuW(): number;
   // live keybind lookup for the help view (same getter keymap uses).
-  // Optional so older fakes read as defaults; wiring always sets it.
-  keybinds?(action: KeyAction): string[];
+  // live binds straight from config (remaps show)
+  keybinds(action: KeyAction): string[];
   settingGroups(): SettingGroup[];
   // plugin-contributed groups for the DEDICATED Plugins view (separate from
   // settings — plugins add, never modify core rows). Empty without plugins.
@@ -83,14 +83,17 @@ type EscMenuCtx = {
   // open/close orchestration + the dismiss-others policy live in ./floats
   floats: Floats;
   // debug sink (dlog) — rebuild failures MUST surface somewhere
-  log?(message: string): void;
+  log(message: string): void;
   quit(): void;
-  // external URL opener for About link rows (wired to xdg-open). Optional
-  // so older fakes keep working; absent = link clicks no-op.
-  openUrl?(url: string): void;
+  // external URL opener for About link rows (wired to xdg-open).
+  openUrl(url: string): void;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
+  // invalidate the memoized settings groups (config/plugin epoch).
+  // Called on menu open so installed-tool statuses refresh.
+  invalidateSettingsCache(): void;
+  // cheap plugin counts (avoids materializing all plugin rows)
+  enabledPluginCount(): number;
 };
 
 export const makeEscMenu = (ctx: EscMenuCtx) => {
@@ -152,26 +155,10 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
     action: () => void;
   }[] => {
     // every plugin group is led by an on/off toggle (the install group has none
-    // — its rows are all actions, so it never counts). Count enabled toggles
-    // across all groups; a throwing get() is read as disabled (never escapes).
+    // — its rows are all actions, so it never counts). enabledPluginCount is
+    // the cheap wiring-side count (no row materialization).
     const plugGroups = ctx.pluginGroups();
-    let enabledPlugins = 0;
-    for (const g of plugGroups) {
-      for (const r of g.rows) {
-        // a throwing plugin get() reads as disabled — it must never escape and
-        // take the whole root menu (Settings/Help/About/Quit) with it
-        let on = false;
-        try {
-          on = r.kind === "toggle" && !!r.get();
-        } catch {
-          on = false;
-        }
-        if (on) {
-          enabledPlugins++;
-          break; // one toggle per plugin group
-        }
-      }
-    }
+    const enabledPlugins = ctx.enabledPluginCount();
     return [
       {
         icon: "cog",
@@ -293,38 +280,48 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
   // Single paint truth: bg + label + value + BOTH chevrons, so hover and
   // keyboard land on identical colors (the old split left chevrons muted on
   // a highlighted row and headers the wrong gray on hover-off).
-  const paintRowAt = (idx: number, on: boolean): void => {
-    const c = menuC;
-    const row = rowsOf(st.catIdx)[idx];
+  // ONE paint truth for a settings row: derive the visual once, then write
+  // bg + label + value + both chevrons by id. Hover and keyboard share it.
+  const rowVisual = (
+    c: Theme,
+    row: SettingRow | undefined,
+    on: boolean,
+  ): { bg: string | undefined; labelFg: string; valueFg: string; chevFg: string } => {
     const isHeader = row?.kind === "header";
-    setOnId(`tfm-set-row-${idx}`, (n) => {
-      n.backgroundColor = on ? c.accentBg : undefined;
+    let valueFg = c.sidebarFgMuted;
+    if (on) valueFg = c.white;
+    else if (row?.kind === "toggle") {
+      let isOn = false;
+      try {
+        isOn = (row as Extract<SettingRow, { kind: "toggle" }>).get();
+      } catch {}
+      valueFg = isOn ? c.accent : c.sidebarFgMuted;
+    }
+    return {
+      bg: on ? c.accentBg : undefined,
+      labelFg: !on && isHeader ? c.sidebarFgMuted : c.white,
+      valueFg,
+      chevFg: on ? c.white : c.sidebarFgMuted,
+    };
+  };
+  const paintRow = (prefix: string, idx: number, v: ReturnType<typeof rowVisual>): void => {
+    setOnId(`${prefix}-row-${idx}`, (n) => {
+      n.backgroundColor = v.bg;
     });
-    setOnId(`tfm-set-rowl-${idx}`, (n) => {
-      n.fg = !on && isHeader ? c.sidebarFgMuted : c.white;
+    setOnId(`${prefix}-rowl-${idx}`, (n) => {
+      n.fg = v.labelFg;
     });
-    setOnId(`tfm-set-rowv-${idx}`, (n) => {
-      if (on) {
-        n.fg = c.white;
-        return;
-      }
-      // off: toggle keeps its on/accent cue, everything else mutes
-      if (row?.kind === "toggle") {
-        let isOn = false;
-        try {
-          isOn = row.get();
-        } catch {}
-        n.fg = isOn ? c.accent : c.sidebarFgMuted;
-        return;
-      }
-      n.fg = c.sidebarFgMuted;
+    setOnId(`${prefix}-rowv-${idx}`, (n) => {
+      n.fg = v.valueFg;
     });
     for (const dir of [-1, 1]) {
       setOnId(`tfm-chev-${idx}-${dir}`, (n) => {
-        n.fg = on ? c.white : c.sidebarFgMuted;
+        n.fg = v.chevFg;
       });
     }
   };
+  const paintRowAt = (idx: number, on: boolean): void =>
+    paintRow("tfm-set", idx, rowVisual(menuC, rowsOf(st.catIdx)[idx], on));
 
   // repaint ONE category's hover/active highlight by id — no rebuild, and it
   // never switches the active category (hover is visual feedback only)
@@ -334,6 +331,16 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
     setOnId(`tfm-set-cat-${gi}`, (n) => {
       n.backgroundColor = on || isActive ? c.accentBg : undefined;
     });
+  };
+
+  const selectRow = (index: number): void => {
+    if (st.pane === "rows" && st.menuIdx === index) return;
+    const prev = st.pane === "rows" ? st.menuIdx : -1;
+    st.menuIdx = index;
+    st.pane = "rows";
+    if (prev >= 0 && prev !== index) paintRowAt(prev, false);
+    paintRowAt(index, true);
+    paintDesc(fitDescText(descText(rowsOf(st.catIdx)[index]), settingsPanelWidth(ctx.renderer().terminalWidth)));
   };
 
   // after applyAdjust on a value row: refresh JUST the value text by id.
@@ -358,32 +365,14 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
       renderMenuContent();
       return;
     }
-    const value =
-      row.kind === "toggle"
-        ? fitValueText(row.get() ? "on" : "off", SET_TOGGLE_W)
-        : row.kind === "stepper"
-          ? fitValueText(row.fmt(row.get()), SET_VAL_W - 1)
-          : (() => {
-              const i = row.getIdx();
-              const name = i >= 0 ? (row.names[i] ?? "?") : (row.customLabel?.() ?? "custom");
-              return fitValueText(name, SET_VAL_W - 1);
-            })();
-    setOnId(`tfm-set-rowv-${index}`, (n) => {
-      n.content = value;
-      // selected rows keep white values; unselected toggles keep the on/accent cue
-      if (st.pane === "rows" && st.menuIdx === index) n.fg = menuC.white;
-      else if (row.kind === "toggle") n.fg = row.get() ? menuC.accent : menuC.sidebarFgMuted;
-    });
+    const cell = rowValueCell(row);
+    if (cell) {
+      setOnId(`tfm-set-rowv-${index}`, (n) => {
+        n.content = cell.text;
+      });
+      paintRow("tfm-set", index, rowVisual(menuC, row, st.pane === "rows" && st.menuIdx === index));
+    }
   };
-
-  // keybind set outcomes (config-schema): legacy void rows (and throwing
-  // ones) fall through to the old clear-capture path; only real outcomes
-  // steer the capture. An array return (older test fakes assigned the binds)
-  // is not an outcome — "status" in [] is false.
-  const isSwapOffer = (r: unknown): r is Extract<KeybindSetResult, { status: "conflict" }> =>
-    typeof r === "object" && r !== null && (r as { status?: unknown }).status === "conflict";
-  const isSetRejection = (r: unknown): r is Extract<KeybindSetResult, { status: "rejected" }> =>
-    typeof r === "object" && r !== null && (r as { status?: unknown }).status === "rejected";
 
   // called from the keyboard router BEFORE the esc-menu nav branch: while
   // recording, every key is swallowed. enter/click-away also cancel. A
@@ -452,24 +441,25 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
       return true; // stay in capture so the user can retry
     }
     const row = rowsOf(st.catIdx)[st.capturing];
-    let outcome: unknown;
+    let outcome: undefined | KeybindSetResult;
     try {
       if (row?.kind === "keybind") outcome = row.set([spec]);
     } catch {
       outcome = undefined;
     }
-    if (isSwapOffer(outcome)) {
-      st.swapOffer = { spec: outcome.spec, ownerLabel: outcome.ownerLabel };
-      renderMenuContent();
-      return true;
+    switch (outcome?.status) {
+      case "conflict":
+        st.swapOffer = { spec: outcome.spec, ownerLabel: outcome.ownerLabel };
+        renderMenuContent();
+        return true;
+      case "rejected":
+        renderMenuContent();
+        return true; // already warned — stay in capture so the user can retry
+      default:
+        st.capturing = null;
+        renderMenuContent();
+        return true;
     }
-    if (isSetRejection(outcome)) {
-      renderMenuContent();
-      return true; // already warned — stay in capture so the user can retry
-    }
-    st.capturing = null;
-    renderMenuContent();
-    return true;
   };
 
   const rowActivate = (rowIdx: number): void => {
@@ -489,7 +479,7 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
         applyAdjust(row, 1);
         afterAdjust(rowIdx, row);
       } catch (err) {
-        ctx.log?.(`plugin row "${row.label}" threw: ${errMessage(err)}`);
+        ctx.log(`plugin row "${row.label}" threw: ${errMessage(err)}`);
       }
       return;
     }
@@ -505,14 +495,14 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
       if (row.keepOpen) {
         invokeIsolated(
           () => row.run(),
-          (err) => ctx.log?.(`plugin row "${row.label}" threw: ${errMessage(err)}`),
+          (err) => ctx.log(`plugin row "${row.label}" threw: ${errMessage(err)}`),
         );
         renderMenuContent();
       } else {
         closeMenu();
         invokeIsolated(
           () => row.run(),
-          (err) => ctx.log?.(`plugin row "${row.label}" threw: ${errMessage(err)}`),
+          (err) => ctx.log(`plugin row "${row.label}" threw: ${errMessage(err)}`),
         );
       }
       return;
@@ -520,7 +510,7 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
     try {
       applyAdjust(row, 1);
     } catch (err) {
-      ctx.log?.(`plugin row "${row.label}" threw: ${errMessage(err)}`);
+      ctx.log(`plugin row "${row.label}" threw: ${errMessage(err)}`);
       return;
     }
     afterAdjust(rowIdx, row);
@@ -619,13 +609,13 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
     try {
       const s = (ctx.renderer() as unknown as NativeStatsReach).lib?.getAllocatorStats?.();
       if (s) {
-        ctx.log?.(
+        ctx.log(
           `esc-menu render failed: ${err} | native mem=${(s.totalRequestedBytes / 1048576).toFixed(1)}MB active=${s.activeAllocations}`,
         );
         return;
       }
     } catch {}
-    ctx.log?.(`esc-menu render failed: ${err}`);
+    ctx.log(`esc-menu render failed: ${err}`);
   };
 
   const buildMenuContent = (c: Theme, panel: NodeLike, view: "root" | "settings" | "plugins" | "help" | "about") => {
@@ -669,7 +659,7 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
     panel.add(
       Box(
         { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
-        Text({ content: ` ${"~".repeat(panelW - 2)}`, fg: c.divider }),
+        Text({ content: ` ${dividerRow("~", panelW)}`, fg: c.divider }),
       ),
     );
 
@@ -680,11 +670,11 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
       // categories have always flipped both, this brings the root view in line.
       const rootSpecs: (IconSpec | undefined)[] = [];
       const paintRootAt = (index: number, on: boolean): void => {
-        setOnId(`tfm-root-row-${index}`, (n) => {
-          n.backgroundColor = on ? c.accentBg : undefined;
-        });
-        setOnId(`tfm-root-rowl-${index}`, (n) => {
-          n.fg = c.white;
+        paintRow("tfm-root", index, {
+          bg: on ? c.accentBg : undefined,
+          labelFg: c.white,
+          valueFg: c.white,
+          chevFg: c.white,
         });
         const spec = rootSpecs[index];
         if (spec) ctx.setIconState(spec, on ? IconStateIdx.Active : IconStateIdx.Rest);
@@ -693,7 +683,7 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
         // position truth (pointer) before change truth (highlight): the
         // keyboard cursor may already sit here, in which case no repaint
         // runs but the shape must still set
-        ctx.setPointer?.("pointer");
+        ctx.setPointer("pointer");
         if (st.menuIdx === index) return;
         const prev = st.menuIdx;
         st.menuIdx = index;
@@ -729,7 +719,7 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
             onMouseMove: hoverSelect(index),
             // leaving the row always drops back to default; the next row's
             // move re-sets (rows have no paired guard on the way out)
-            onMouseOut: () => ctx.setPointer?.("default"),
+            onMouseOut: () => ctx.setPointer("default"),
           },
           ...(icon
             ? [
@@ -764,7 +754,7 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
       // static cheat sheet (no cursor, no settings rows) in a bounded
       // scroller — wheel scrolls natively, arrows drive it from moveMenu
       renderHelpPanel(c, panel, {
-        keybinds: (a) => ctx.keybinds?.(a) ?? [],
+        keybinds: (a) => ctx.keybinds(a),
         renderer: ctx.renderer,
         termH: () => ctx.renderer().terminalHeight,
         platform: () => process.platform,
@@ -774,7 +764,7 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
       renderAboutPanel(c, panel, {
         renderer: ctx.renderer,
         makeIconSlot: ctx.makeIconSlot,
-        onOpenUrl: (url) => ctx.openUrl?.(url),
+        onOpenUrl: (url) => ctx.openUrl(url),
         detail: aboutDetail,
         onOpenDetail: () => {
           aboutDetail = "credits";
@@ -798,6 +788,7 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
           makeIconSlot: ctx.makeIconSlot,
           setIconState: ctx.setIconState,
           paintCatAt,
+          selectRow,
           switchCategory,
           cancelCapture,
           rowActivate,
@@ -807,7 +798,7 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
           isCollapsed: (key) => st.collapsed.has(key),
           toggleSection,
           paintDesc,
-          log: (message) => ctx.log?.(message),
+          log: (message) => ctx.log(message),
           setPointer: ctx.setPointer,
         },
         panelW,
@@ -830,88 +821,97 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
     try {
       const s = (ctx.renderer() as unknown as NativeStatsReach).lib?.getAllocatorStats?.();
       if (s)
-        ctx.log?.(`${tag} native mem=${(s.totalRequestedBytes / 1048576).toFixed(1)}MB active=${s.activeAllocations}`);
+        ctx.log(`${tag} native mem=${(s.totalRequestedBytes / 1048576).toFixed(1)}MB active=${s.activeAllocations}`);
     } catch {}
   };
 
-  // raw teardown — registered with floats at open time; public closeMenu is
-  // floats.close("escmenu")
-  const rawCloseMenu = () => {
-    menuOpen = false;
-    // reset the view or toggleHelp's `menuView === "help"` check sticks after
-    // close and the next F1 takes the close branch (a no-op) instead of
-    // reopening
-    menuView = "root";
-    st.capturing = null;
-    st.swapOffer = null;
-    aboutDetail = null;
-    // a pending renderMenuContent retry would fire on the destroyed panel
-    clearRetryTimer();
-    ctx.log?.("esc-menu close");
-    // hovered rows have no out (their nodes are gone) — restore here or the
-    // pointer sticks (same stale-until-move rule as the highlight paint)
-    ctx.setPointer?.("default");
-    nativeMemTrace("esc-menu close");
-    const scrim = ctx.byId("tfm-menu");
-    scrim?.parent?.remove(scrim);
-    ctx.setScrim(false);
-    // esc-menu open/close churns native allocations (documented leak vector);
-    // a rapid cycle can exhaust the allocator before the 10s hygiene tick, so
-    // drain finalizers immediately on close.
-    pokeGc();
-  };
+  // lifecycle (open flag, scrim removal, pointer restore) lives in the
+  // shared panel factory; this surface is a true modal scrim float.
+  // Re-entry is ignored, as the old `if (menuOpen) return` guard did.
+  // Factory teardown removes the scrim + restores the pointer BEFORE
+  // onClose, so onClose keeps only this shell's own state resets.
+  const panel = makeFloatPanel<void, void>(
+    { floats: ctx.floats, byId: ctx.byId, uiStyle: ctx.uiStyle, colors: ctx.colors, setPointer: ctx.setPointer },
+    {
+      kind: "escmenu",
+      id: "tfm-menu",
+      reopens: "ignore",
+      onClose: () => {
+        menuOpen = false;
+        // reset the view or toggleHelp's `menuView === "help"` check sticks after
+        // close and the next F1 takes the close branch (a no-op) instead of
+        // reopening
+        menuView = "root";
+        st.capturing = null;
+        st.swapOffer = null;
+        aboutDetail = null;
+        // a pending renderMenuContent retry would fire on the destroyed panel
+        clearRetryTimer();
+        ctx.log("esc-menu close");
+        nativeMemTrace("esc-menu close");
+        ctx.setScrim(false);
+        // esc-menu open/close churns native allocations (documented leak vector);
+        // a rapid cycle can exhaust the allocator before the 10s hygiene tick, so
+        // drain finalizers immediately on close.
+        pokeGc();
+      },
+      mount: () => {
+        menuOpen = true;
+        menuView = "root";
+        st.menuIdx = -1;
+        st.catIdx = 0;
+        st.pane = "rows";
+        st.scrollOff = 0;
+        st.capturing = null;
+        st.swapOffer = null;
+        aboutDetail = null;
+        restartWarned.clear();
+        ctx.invalidateSettingsCache();
+        ctx.log("esc-menu open");
+        nativeMemTrace("esc-menu open");
+        ctx.cancelBand();
+        ctx.setScrim(true);
+        const scrim = makeModalScrim(
+          { uiStyle: ctx.uiStyle, colors: ctx.colors },
+          {
+            id: "tfm-menu",
+            zIndex: FLOAT_Z.escmenu,
+            panelWidth: ctx.menuW(),
+            // mouse-first: first outside click cancels an in-flight capture, the
+            // next one dismisses the menu
+            onClose: () => {
+              if (!cancelCapture()) closeMenu();
+            },
+            // empty-panel click (not a row, not the scrim): cancel an in-flight
+            // capture — the scrim handler never sees inside clicks (the panel
+            // stops propagation), so this is the only path for it
+            panelMouseDown: () => {
+              if (st.capturing !== null) cancelCapture();
+            },
+          },
+        );
+        ctx.renderer().root.add(scrim);
+        // rescan the plugins dir on every open (the scan itself never rejects —
+        // the loader isolates per plugin): added/removed plugins render once it
+        // settles if the menu is still up; edited code still needs a restart
+        void ctx
+          .reloadPlugins()
+          .then(() => {
+            if (menuOpen) renderMenuContent();
+          })
+          .catch((err) => ctx.log(`reloadPlugins rejected: ${err}`));
+        renderMenuContent();
+      },
+    },
+  );
 
   const openMenu = () => {
     if (menuOpen) return;
-    ctx.floats.open("escmenu", rawCloseMenu);
-    menuOpen = true;
-    menuView = "root";
-    st.menuIdx = -1;
-    st.catIdx = 0;
-    st.pane = "rows";
-    st.scrollOff = 0;
-    st.capturing = null;
-    st.swapOffer = null;
-    aboutDetail = null;
-    restartWarned.clear();
-    ctx.log?.("esc-menu open");
-    nativeMemTrace("esc-menu open");
-    ctx.cancelBand();
-    ctx.setScrim(true);
-    const scrim = makeModalScrim(
-      { uiStyle: ctx.uiStyle, colors: ctx.colors },
-      {
-        id: "tfm-menu",
-        zIndex: FLOAT_Z.escmenu,
-        panelWidth: ctx.menuW(),
-        // mouse-first: first outside click cancels an in-flight capture, the
-        // next one dismisses the menu
-        onClose: () => {
-          if (!cancelCapture()) closeMenu();
-        },
-        // empty-panel click (not a row, not the scrim): cancel an in-flight
-        // capture — the scrim handler never sees inside clicks (the panel
-        // stops propagation), so this is the only path for it
-        panelMouseDown: () => {
-          if (st.capturing !== null) cancelCapture();
-        },
-      },
-    );
-    ctx.renderer().root.add(scrim);
-    // rescan the plugins dir on every open (the scan itself never rejects —
-    // the loader isolates per plugin): added/removed plugins render once it
-    // settles if the menu is still up; edited code still needs a restart
-    void ctx
-      .reloadPlugins()
-      .then(() => {
-        if (menuOpen) renderMenuContent();
-      })
-      .catch((err) => ctx.log?.(`reloadPlugins rejected: ${err}`));
-    renderMenuContent();
+    panel.open();
   };
 
   const closeMenu = () => {
-    ctx.floats.close("escmenu");
+    panel.close();
   };
 
   // the help view is cursorless but scrollable: arrows move the viewport

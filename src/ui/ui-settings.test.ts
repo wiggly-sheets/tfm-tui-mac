@@ -167,6 +167,18 @@ beforeAll(async () => {
     openUrl: (url: string) => {
       openedUrls.push(url);
     },
+    invalidateSettingsCache: () => {},
+    enabledPluginCount: () => {
+      let n = 0;
+      for (const g of plugGroups)
+        for (const r of g.rows)
+          if (r.kind === "toggle") {
+            try {
+              if (r.get()) n++;
+            } catch {}
+          }
+      return n;
+    },
     setPointer: (s) => void pointers.push(s),
   });
 });

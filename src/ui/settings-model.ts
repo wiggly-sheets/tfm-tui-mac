@@ -11,6 +11,7 @@ import { errMessage } from "../lib/uiutil";
 import { THEME_PRESETS, type ThemePreset } from "../config/themes";
 import type { LoadedPlugin } from "../plugins/plugin-api";
 import {
+  makeCommit,
   themeNearestIdx as settingsThemeNearestIdx,
   themePresetIdx as settingsThemePresetIdx,
   type SettingGroup,
@@ -96,19 +97,23 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
 
   // fresh-object commit: applyConfig diffs vs its LAST-APPLIED state, but
   // building a fresh Config keeps renderer-flipping rows correct regardless
-  const commit = (fresh: Omit<Config, "update">): void => {
-    // the settings panel never edits [update]; carry the live section through
-    // so the committed config always has it
-    ctx.applyConfig({ ...fresh, update: ctx.config.update });
-    ctx.scheduleSaveConfig();
-  };
+  // ONE boundary for [ui] prop access. UiSchemaRow props are already
+  // `keyof UiConfig` (UiRow<K> in config-types), so schemaRow reads row.prop
+  // directly — no string->key cast. Reads go through uiValue's single
+  // generic cast; writes through setUi's generic patch.
+  const uiValue = <T>(prop: keyof UiConfig): T => ctx.config.ui[prop] as T;
+  const { commit, commitUi, commitKeys } = makeCommit(ctx);
+  const setUi = <K extends keyof UiConfig>(prop: K, value: UiConfig[K]): void => commitUi({ [prop]: value });
 
-  const commitUi = (patch: Partial<UiConfig>): void => {
-    commit({ ui: { ...ctx.config.ui, ...patch }, theme: { ...ctx.config.theme }, keys: { ...ctx.config.keys } });
-  };
-
-  const commitKeys = (action: KeyAction, binds: string[]): void => {
-    commit({ ui: { ...ctx.config.ui }, theme: { ...ctx.config.theme }, keys: { ...ctx.config.keys, [action]: binds } });
+  // cache invalidation: config/plugin changes bump this; the rows are read
+  // through live closures, so only the ROW SET is cached (see settingGroups)
+  let groupsCache: { sig: string; groups: SettingGroup[] } | null = null;
+  let pluginCache: { plugins: LoadedPlugin[]; enabled: boolean[]; groups: SettingGroup[] } | null = null;
+  let depsSnapshot: ReturnType<typeof checkAllPkgs> | null = null;
+  const invalidate = (): void => {
+    groupsCache = null;
+    pluginCache = null;
+    depsSnapshot = null;
   };
 
   const resetToDefaults = (): void => {
@@ -119,7 +124,7 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
 
   // generic row builders — one per schema kind
   const schemaRow = (row: UiSchemaRow): SettingRow => {
-    const ui = ctx.config.ui as unknown as Record<string, unknown>;
+    const prop = row.prop;
     switch (row.kind) {
       case "int":
         return {
@@ -143,8 +148,8 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
             }
             return `${v} ${row.unit}`;
           },
-          get: () => (ui[row.prop] as number) ?? row.def,
-          set: (v) => commitUi({ [row.prop]: v } as Partial<UiConfig>),
+          get: () => uiValue<number | undefined>(prop) ?? row.def,
+          set: (v) => setUi(prop, v),
         };
       case "bool":
         return {
@@ -152,8 +157,8 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
           label: row.label,
           blurb: row.blurb,
           ...(row.restart ? { restart: true as const } : {}),
-          get: () => !!ui[row.prop],
-          set: (v) => commitUi({ [row.prop]: v } as Partial<UiConfig>),
+          get: () => !!uiValue<boolean | undefined>(prop),
+          set: (v) => setUi(prop, v),
         };
       case "enum":
         return {
@@ -166,9 +171,9 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
           // global default, so the cycle row shows what ctrl+g will flip next
           getIdx: () =>
             row.prop === "viewMode" && ctx.activeViewMode
-              ? row.values.indexOf(ctx.activeViewMode() as string)
-              : row.values.indexOf(String(ui[row.prop] ?? row.def)),
-          setIdx: (i) => commitUi({ [row.prop]: row.values[i] } as Partial<UiConfig>),
+              ? row.values.indexOf(ctx.activeViewMode())
+              : row.values.indexOf(String(uiValue<string | undefined>(prop) ?? row.def)),
+          setIdx: (i) => setUi(prop, row.values[i] ?? row.def),
         };
       // [ui] toolbar is a list of item ids, parse-only for now: its editing
       // surface ships with the toolbar UI stage and the row is skipped from
@@ -221,11 +226,29 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
   const uiRowsIn = (group: NonNullable<UiSchemaRow["group"]>): UiSchemaRow[] =>
     UI_SCHEMA.filter((r): r is UiSchemaRow => r.section === "ui" && r.group === group);
 
-  // rows with a presentation a generic schema row can't express (theme presets
+  // rows whose presentation a generic schema row can't express (theme presets
   // (+ the System terminal-following entry), adaptive/on tab bar, live
-  // show-hidden state sync) are built by hand and spliced into their category;
-  // the schema row still exists for parsing
-  const SPECIAL_UI_PROPS = new Set(["showHidden", "tabBar", "followTerminal", "toolbar"]);
+  // show-hidden state sync) are hand-built and substituted IN PLACE of the
+  // schema row. 'toolbar' has no GUI editor yet (skipped). Keyed by prop so a
+  // label rename can't silently drop a row; exported so a test can assert
+  // every key exists in UI_SCHEMA (fails loudly on a prop rename).
+  type SpecialUiRow = { row: () => SettingRow; place: "inline" | "afterFirstHeader" } | null;
+  // (prop set exported at module scope)
+
+  const specialForRow = (prop: string): SpecialUiRow | undefined => {
+    switch (prop) {
+      case "tabBar":
+        return { row: tabBarRow, place: "inline" };
+      case "showHidden":
+        return { row: hiddenFilesRow, place: "afterFirstHeader" };
+      case "followTerminal":
+        return { row: themeRow, place: "afterFirstHeader" };
+      case "toolbar":
+        return null;
+      default:
+        return undefined;
+    }
+  };
 
   const themeRow = (): SettingRow => {
     // "System" leads: it owns the [ui] follow-terminal knob (the schema row
@@ -383,8 +406,25 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
     // leaves no orphan header behind.
     let subsection = "";
     const live = uiRowsIn(group).filter((row) => row.showWhen?.(ctx.config.ui) ?? true);
+    // hand-built rows whose place is "afterFirstHeader" are deferred so they
+    // land under the group's first subsection header (theme under look,
+    // hidden files under listing) without a hard-coded label lookup.
+    const deferred: SettingRow[] = [];
     for (const row of live) {
-      if (SPECIAL_UI_PROPS.has(row.prop)) continue;
+      const special = specialForRow(row.prop);
+      if (special === null) continue; // no GUI editor (toolbar)
+      if (special) {
+        if (special.place === "inline") {
+          if (row.subsection && row.subsection !== subsection) {
+            subsection = row.subsection;
+            rows.push({ kind: "header", label: row.subsection });
+          }
+          rows.push(special.row());
+        } else {
+          deferred.push(special.row());
+        }
+        continue;
+      }
       if (row.subsection && row.subsection !== subsection) {
         subsection = row.subsection;
         rows.push({ kind: "header", label: row.subsection });
@@ -402,6 +442,11 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
         if (built.kind === "toggle" || built.kind === "cycle") built.repaint = true;
       }
       rows.push(built);
+    }
+    if (deferred.length) {
+      const at = rows.findIndex((r) => r.kind === "header");
+      if (at >= 0) rows.splice(at + 1, 0, ...deferred);
+      else rows.unshift(...deferred);
     }
     return rows;
   };
@@ -445,8 +490,10 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
   ];
 
   const systemToolsRows = (): SettingRow[] => {
-    // read statuses fresh on every build so the panel reflects installs
-    const { statuses } = checkAllPkgs();
+    // read statuses once per process/config epoch (Bun.which per tool) — the
+    // panel invalidates on openMenu so installs are picked up on reopen
+    if (!depsSnapshot) depsSnapshot = checkAllPkgs();
+    const { statuses } = depsSnapshot;
     const rows: SettingRow[] = [
       {
         kind: "header",
@@ -509,48 +556,20 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
     return rows;
   };
 
-  const settingGroups = (): SettingGroup[] =>
-    CATEGORIES.map((cat) => {
+  const settingGroups = (): SettingGroup[] => {
+    // memoize the row SET per config/plugin epoch: the rows are closures over
+    // live config, so only the composition (which rows, in which order) is
+    // cached. Signature covers every ui value a showWhen can read, so a
+    // gating toggle's children appear/vanish live (the repaint path calls
+    // invalidate() via commit).
+    const sig = `${JSON.stringify(ctx.config.ui)}|${ctx.isTtyMode?.() ? "1" : "0"}`;
+    if (groupsCache && groupsCache.sig === sig) return groupsCache.groups;
+    const groups = CATEGORIES.map((cat) => {
       let rows: SettingRow[];
       switch (cat.id) {
         case "keys":
           rows = keyRowsWithHeaders();
           break;
-        case "appearance": {
-          // theme splices in under the look header (same splice precedent as
-          // the files hidden-files row — presets are a presentation generic
-          // schema rows can't express, the schema row is skipped via
-          // SPECIAL_UI_PROPS)
-          const uiRows = genericUiRows("appearance");
-          const lookIdx = uiRows.findIndex((r) => r.kind === "header" && r.label === "look");
-          if (lookIdx >= 0) uiRows.splice(lookIdx + 1, 0, themeRow());
-          else uiRows.unshift(themeRow());
-          rows = uiRows;
-          break;
-        }
-        case "layout": {
-          // tab bar is a hand-built cycle (adaptive/on, not the schema's bool
-          // toggle), so splice it after wrap mode where its schema row sits —
-          // the generic builder skips it via SPECIAL_UI_PROPS
-          const uiRows = genericUiRows("layout");
-          const tabRow = tabBarRow();
-          const wrapIdx = uiRows.findIndex((r) => r.kind !== "header" && r.label === "wrap mode");
-          if (wrapIdx >= 0) uiRows.splice(wrapIdx + 1, 0, tabRow);
-          else uiRows.unshift(tabRow);
-          rows = uiRows;
-          break;
-        }
-        case "files": {
-          // hidden files splices in under the listing header (same splice
-          // precedent as the layout tab-bar row — the schema row is skipped
-          // via SPECIAL_UI_PROPS while the hand row carries the live-state sync)
-          const uiRows = genericUiRows("files");
-          const listingIdx = uiRows.findIndex((r) => r.kind === "header" && r.label === "listing");
-          if (listingIdx >= 0) uiRows.splice(listingIdx + 1, 0, hiddenFilesRow());
-          else uiRows.unshift(hiddenFilesRow());
-          rows = uiRows;
-          break;
-        }
         case "advanced":
           rows = advancedRows();
           break;
@@ -559,6 +578,9 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
       }
       return { header: cat.label, icon: cat.icon, rows };
     });
+    groupsCache = { sig, groups };
+    return groups;
+  };
 
   // one category per installed plugin, each led by its on/off toggle. The
   // toggle is `repaint` so flipping it rebuilds the panel live (rows vanish
@@ -666,83 +688,122 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
     },
   ];
 
-  const pluginGroups = (): SettingGroup[] => [
-    installGroup(),
-    ...loadedPlugins().map((p) => {
-      const enabledRow: SettingRow = {
-        kind: "toggle",
-        label: "enabled",
-        repaint: true,
-        get: () => safeEnabled(p),
-        set: (v) => {
-          guardedRun(`plugin ${p.name} store failed`, () => {
-            p.store.set("enabled", v);
-            ctx.onPluginEnabledChanged?.(p.name, v);
-          });
-        },
-      };
-      let rows: SettingRow[];
-      try {
-        rows = safeEnabled(p) ? p.rows : [];
-      } catch {
-        rows = [];
-      }
-      // one remappable keybind row per plugin command (persisted in the
-      // plugin's own store under keys:<id>, never in config.toml).
-      let keyRows: SettingRow[] = [];
-      try {
-        if (safeEnabled(p) && p.commands.length) {
-          keyRows = p.commands.map(
-            (c): SettingRow => ({
-              kind: "keybind",
-              label: `${c.title} (key)`,
-              get: () => getPluginCommandBinds(p, c.id),
-              set: (v): undefined => {
-                // every rejection warns through the guarded helper (a
-                // throwing warn must never escape a row setter)
-                const reject = (message: string): void => {
-                  try {
-                    ctx.warn(message, "keybind conflict");
-                  } catch {}
-                };
-                for (const spec of v) {
-                  const problem = validateKeybindSpec(spec);
-                  if (problem) {
-                    reject(`"${spec}" invalid: ${problem}`);
-                    return;
-                  }
-                  // core owns its binds — plugins remap around them
-                  for (const row of KEY_SCHEMA) {
-                    for (const owned of ctx.config.keys[row.action] ?? []) {
-                      if (keySpecEqual(owned, spec)) {
-                        reject(`"${spec}" is already used by: ${row.label}`);
-                        return;
+  const pluginGroups = (): SettingGroup[] => {
+    const __plugins = loadedPlugins();
+    const __enabled = __plugins.map(safeEnabled);
+    const pc = pluginCache;
+    if (
+      pc &&
+      pc.plugins.length === __plugins.length &&
+      __plugins.every((p, i) => pc.plugins[i] === p) &&
+      __enabled.every((v, i) => pc.enabled[i] === v)
+    )
+      return pc.groups;
+    const __groups = [
+      installGroup(),
+      ...__plugins.map((p) => {
+        const enabledRow: SettingRow = {
+          kind: "toggle",
+          label: "enabled",
+          repaint: true,
+          get: () => safeEnabled(p),
+          set: (v) => {
+            guardedRun(`plugin ${p.name} store failed`, () => {
+              p.store.set("enabled", v);
+              ctx.onPluginEnabledChanged?.(p.name, v);
+            });
+          },
+        };
+        let rows: SettingRow[];
+        try {
+          rows = safeEnabled(p) ? p.rows : [];
+        } catch {
+          rows = [];
+        }
+        // one remappable keybind row per plugin command (persisted in the
+        // plugin's own store under keys:<id>, never in config.toml).
+        let keyRows: SettingRow[] = [];
+        try {
+          if (safeEnabled(p) && p.commands.length) {
+            keyRows = p.commands.map(
+              (c): SettingRow => ({
+                kind: "keybind",
+                label: `${c.title} (key)`,
+                get: () => getPluginCommandBinds(p, c.id),
+                set: (v): undefined => {
+                  // every rejection warns through the guarded helper (a
+                  // throwing warn must never escape a row setter)
+                  const reject = (message: string): void => {
+                    try {
+                      ctx.warn(message, "keybind conflict");
+                    } catch {}
+                  };
+                  for (const spec of v) {
+                    const problem = validateKeybindSpec(spec);
+                    if (problem) {
+                      reject(`"${spec}" invalid: ${problem}`);
+                      return;
+                    }
+                    // core owns its binds — plugins remap around them
+                    for (const row of KEY_SCHEMA) {
+                      for (const owned of ctx.config.keys[row.action] ?? []) {
+                        if (keySpecEqual(owned, spec)) {
+                          reject(`"${spec}" is already used by: ${row.label}`);
+                          return;
+                        }
                       }
                     }
+                    // other plugins (and sibling commands) own theirs too
+                    const siblingOwner = pluginBindOwner(spec, { plugin: p, id: c.id });
+                    if (siblingOwner) {
+                      reject(`"${spec}" is already used by: ${siblingOwner}`);
+                      return;
+                    }
                   }
-                  // other plugins (and sibling commands) own theirs too
-                  const siblingOwner = pluginBindOwner(spec, { plugin: p, id: c.id });
-                  if (siblingOwner) {
-                    reject(`"${spec}" is already used by: ${siblingOwner}`);
-                    return;
-                  }
-                }
-                guardedRun(`plugin ${p.name} store failed`, () => setPluginCommandBinds(p, c.id, v));
-              },
-            }),
-          );
+                  guardedRun(`plugin ${p.name} store failed`, () => setPluginCommandBinds(p, c.id, v));
+                },
+              }),
+            );
+          }
+        } catch {
+          keyRows = [];
         }
-      } catch {
-        keyRows = [];
-      }
-      // manifest metadata in the category header: name · version · author · description
-      const meta = [p.version, p.author, p.description.slice(0, 40)].filter(Boolean).join(" · ");
-      return {
-        header: meta ? `${p.name} · ${meta}` : p.name,
-        rows: [enabledRow, ...rows, ...keyRows, ...lifecycleRows(p)],
-      };
-    }),
-  ];
+        // manifest metadata in the category header: name · version · author · description
+        const meta = [p.version, p.author, p.description.slice(0, 40)].filter(Boolean).join(" · ");
+        return {
+          header: meta ? `${p.name} · ${meta}` : p.name,
+          rows: [enabledRow, ...rows, ...keyRows, ...lifecycleRows(p)],
+        };
+      }),
+    ];
+    pluginCache = { plugins: __plugins, enabled: __enabled, groups: __groups };
+    return __groups;
+  };
 
-  return { settingGroups, pluginGroups, resetToDefaults };
+  return {
+    settingGroups,
+    pluginGroups,
+    resetToDefaults,
+    invalidate,
+    enabledPluginCount: () => loadedPlugins().filter(safeEnabled).length,
+    hasPlugins: () => loadedPlugins().length > 0,
+  };
 };
+
+// static prop sets for tests (values are always the same regardless of ctx)
+export const SPECIAL_UI_PROPS = new Set(["showHidden", "tabBar", "followTerminal", "toolbar"]);
+export const GATING_MASTERS = new Set([
+  "fileAnimation",
+  "fileHoverAnimation",
+  "sidebarAnimation",
+  "sidebarHoverAnimation",
+  "topbarAnimation",
+  "directoryBarAnimation",
+  "previewEnabled",
+  "infoSidebar",
+  "sidebarAutoHide",
+  "previewAutoHide",
+  "terminalAutoHide",
+  "listingsCache",
+  "windowedGrid",
+]);

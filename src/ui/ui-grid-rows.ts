@@ -18,8 +18,8 @@ import type { Entry } from "../fs/listing";
 import { fmtBytes, pad2 } from "../fs/propsinfo";
 import { FILE_GLYPH, glyph } from "./glyphs";
 import { canThumbVideo, THUMB_MAX_BYTES } from "./icons";
-import { sidePadDelta } from "./style";
-import type { GridRendererCtx } from "./ui-grid-types";
+import { fit, sidePadDelta } from "./style";
+import type { GridCtx } from "./ui-grid-types";
 import type { IconSpec, SlotElement } from "./ui-slots";
 import type { MaybeNode } from "../lib/node-like";
 import { visibleTileCap } from "./ui-grid-window";
@@ -96,7 +96,7 @@ const thumbPlanFor = (
 // keep the bare name by design — one truncated line fits no `→ target`.
 export const linkRowLabel = (name: string, targetBase: string, max: number): string => {
   const full = `${name} → ${targetBase}`;
-  return full.length > max ? `${full.slice(0, max - 1)}…` : full;
+  return fit(full, max);
 };
 
 // short modified-date for the list view's date column (and the stats-only
@@ -127,10 +127,10 @@ export const fmtDateShort = (ms?: number): string => {
 // returns the FIRST match — a shared id would tick the wrong pane's spinner.
 export const loadingNodeId = (tilePrefix: string): string => `${tilePrefix}loading`;
 
-export const makeGridBuilders = (ctx: GridRendererCtx) => {
+export const makeGridBuilders = (ctx: GridCtx) => {
   const { selection } = ctx;
-  const tilePrefix = (): string => ctx.tileIdPrefix ?? "tfm-tile-";
-  const availW = (): number => (ctx.availW ? ctx.availW() : ctx.termW() - ctx.sw() - ctx.reservedRight());
+  const tilePrefix = (): string => ctx.tileIdPrefix;
+  const availW = (): number => ctx.availW();
 
   // list-view row density, clamped to what the builders can render
   const rowH = (): number => Math.min(3, Math.max(1, ctx.listRowH()));
@@ -174,7 +174,7 @@ export const makeGridBuilders = (ctx: GridRendererCtx) => {
         flexDirection: "column",
         alignItems: "center",
         justifyContent: "center",
-        backgroundColor: ctx.transparentForce?.() ? "transparent" : ctx.colors().bg,
+        backgroundColor: ctx.transparentForce() ? "transparent" : ctx.colors().bg,
       },
       ctx.makeIconSlot(icon, [{ fg: ctx.colors().sidebarFgMuted, bg: ctx.colors().bg }], iconCells).el,
       Box({ height: 1 }),
@@ -202,7 +202,7 @@ export const makeGridBuilders = (ctx: GridRendererCtx) => {
         flexDirection: "column",
         alignItems: "center",
         justifyContent: "center",
-        backgroundColor: ctx.transparentForce?.() ? "transparent" : ctx.colors().bg,
+        backgroundColor: ctx.transparentForce() ? "transparent" : ctx.colors().bg,
       },
       Text({ id: loadingNodeId(tilePrefix()), content: line, fg: ctx.colors().sidebarFgMuted }),
     );
@@ -218,6 +218,59 @@ export const makeGridBuilders = (ctx: GridRendererCtx) => {
       { id: `${tilePrefix()}archive-header`, width: "100%", height: 1 },
       Text({ content: ` ${label}`, fg: ctx.colors().sidebarFgMuted }),
     );
+
+  // Box()/Text() hand back a concrete Renderable; setTileVisual reads/writes
+  // through the structural NodeLike view of it. ONE crossing point, so the cast
+  // cannot spread (it was three inline `as unknown as MaybeNode`).
+  const asNode = (n: SlotElement): MaybeNode => n as MaybeNode;
+
+  // ONE icon/thumbnail slot path for tiles AND list rows: the slot a raster
+  // paints into, the icon spec setTileVisual re-states, and the drain job that
+  // fills it. Both builders used to spell this out twice (and the 9-field job
+  // literal drifted with it).
+  const makeEntrySlot = (
+    entry: Entry,
+    key: string,
+    dim: boolean,
+    wCells: number,
+    hCells: number,
+    inViewport: boolean,
+  ): { slotId: string; iconSpec: IconSpec | undefined; useThumb: boolean; el: SlotElement } => {
+    const { isVideo, stat, useThumb, probe } = thumbPlanFor(entry, key);
+    let slotId: string;
+    let iconSpec: IconSpec | undefined;
+    let el: SlotElement;
+    if (useThumb) {
+      slotId = ctx.nextIconId();
+      el = Box({ id: slotId, width: wCells, height: hCells, flexDirection: "row", justifyContent: "center" });
+    } else {
+      const s = ctx.makeIconSlot(
+        entry.isDir ? "folder" : fileIconFor(entry.name),
+        selection.tileStates(dim),
+        hCells,
+        0,
+      );
+      slotId = s.slotId;
+      iconSpec = s.spec;
+      el = s.el;
+    }
+    if (stat || probe) {
+      ctx.pushThumbJob({
+        slotId,
+        path: key,
+        mtimeMs: stat?.mtimeMs ?? 0,
+        size: stat?.size ?? 0,
+        wCells,
+        hCells,
+        vector: entry.name.toLowerCase().endsWith(".svg"),
+        video: isVideo,
+        visible: inViewport,
+        probe,
+        fallbackGlyph: glyph[fileIconFor(entry.name)] ?? FILE_GLYPH,
+      });
+    }
+    return { slotId, iconSpec, useThumb, el };
+  };
 
   const buildTile = (aspect: number, entry: Entry, idx: number, inViewport: boolean): SlotElement => {
     // --- grid tile: icon/thumbnail slot + name label, regs in tileRefs ---
@@ -250,31 +303,12 @@ export const makeGridBuilders = (ctx: GridRendererCtx) => {
     const iconSlotW = Math.max(1, Math.round(aspect * ICON_CELLS_H));
     const thumbSlotW = Math.max(1, TILE_W - 2);
 
-    const { isVideo, stat, useThumb, probe } = thumbPlanFor(entry, key);
-
-    let slotId: string;
-    let iconSpec: IconSpec | undefined;
-    let iconSlotEl: SlotElement;
-    if (useThumb) {
-      slotId = ctx.nextIconId();
-      iconSlotEl = Box({
-        id: slotId,
-        width: thumbSlotW,
-        height: ICON_CELLS_H,
-        flexDirection: "row",
-        justifyContent: "center",
-      });
-    } else {
-      const s = ctx.makeIconSlot(
-        entry.isDir ? "folder" : fileIconFor(entry.name),
-        selection.tileStates(dim),
-        ICON_CELLS_H,
-        0,
-      );
-      slotId = s.slotId;
-      iconSpec = s.spec;
-      iconSlotEl = s.el;
-    }
+    const {
+      slotId,
+      iconSpec,
+      useThumb,
+      el: iconSlotEl,
+    } = makeEntrySlot(entry, key, dim, thumbSlotW, ICON_CELLS_H, inViewport);
     const maxLabelLines = Math.max(1, TILE_H - ICON_CELLS_H);
     // global wrap mode ([ui] wrap-mode, also drives preview bodies): labels
     // wrap in char/word modes, truncate with … in none. Filenames are
@@ -290,7 +324,7 @@ export const makeGridBuilders = (ctx: GridRendererCtx) => {
     // rasters clip at the scroller viewport, so an unreserved up-lift cut off
     // the top-row icons. down/left/right stay inside the tile and reserve
     // nothing; with the feature off the layout is byte-identical.
-    const liftOpts = ctx.hoverLiftOpts?.();
+    const liftOpts = ctx.hoverLiftOpts();
     const liftDir = liftOpts?.direction ?? "up";
     const liftSpareV = TILE_H - ICON_CELLS_H - 1;
     const slotW = useThumb ? thumbSlotW : iconSlotW;
@@ -343,26 +377,10 @@ export const makeGridBuilders = (ctx: GridRendererCtx) => {
       hoverLift,
       // cache the resolved DOM nodes so setTileVisual skips its 3 ctx.byId
       // walks per tile (10k-folder selectAll used to do 30k tree traversals)
-      tileNode: tile as unknown as MaybeNode,
-      labelNode: labelText as unknown as MaybeNode,
-      slotNode: iconSlotEl as unknown as MaybeNode,
+      tileNode: asNode(tile),
+      labelNode: asNode(labelText),
+      slotNode: asNode(iconSlotEl),
     });
-
-    if (stat || probe) {
-      ctx.pushThumbJob({
-        slotId,
-        path: key,
-        mtimeMs: stat?.mtimeMs ?? 0,
-        size: stat?.size ?? 0,
-        wCells: thumbSlotW,
-        hCells: ICON_CELLS_H,
-        vector: entry.name.toLowerCase().endsWith(".svg"),
-        video: isVideo,
-        visible: inViewport,
-        probe,
-        fallbackGlyph: glyph[fileIconFor(entry.name)] ?? FILE_GLYPH,
-      });
-    }
 
     return tile;
   };
@@ -398,24 +416,11 @@ export const makeGridBuilders = (ctx: GridRendererCtx) => {
     // image/video rows get thumbnails like grid tiles (hCells passed
     // explicitly — the drain default is the grid's ICON_CELLS_H, not the
     // list-row-height knob).
-    const { isVideo, stat, useThumb, probe } = thumbPlanFor(entry, key);
-
-    let slotId: string;
-    let iconSpec: IconSpec | undefined;
-    let slotEl: SlotElement;
-    if (useThumb) {
-      slotId = ctx.nextIconId();
-      slotEl = Box({ id: slotId, width: iconW, height: h, flexDirection: "row", justifyContent: "center" });
-    } else {
-      const s = ctx.makeIconSlot(entry.isDir ? "folder" : fileIconFor(entry.name), selection.tileStates(dim), h, 0);
-      slotId = s.slotId;
-      iconSpec = s.spec;
-      slotEl = s.el;
-    }
+    const { slotId, iconSpec, el: slotEl } = makeEntrySlot(entry, key, dim, iconW, h, inViewport);
     row.add(slotEl);
     const listW = Math.max(20, availW() - sidePadDelta(ctx.uiStyle()));
     const nameMax = Math.max(12, listW - 27 - iconW);
-    let label = entry.name.length > nameMax ? `${entry.name.slice(0, nameMax - 1)}…` : entry.name;
+    let label = fit(entry.name, nameMax);
     if (entry.isLink) {
       // readlink runs per link row only (links are rare); a vanished link
       // keeps its bare name instead of throwing the row into a placeholder
@@ -448,21 +453,6 @@ export const makeGridBuilders = (ctx: GridRendererCtx) => {
       // [ui] tile-width, which only describes grid tiles.
       renameWidth: nameMax,
     });
-    if (stat || probe) {
-      ctx.pushThumbJob({
-        slotId,
-        path: key,
-        mtimeMs: stat?.mtimeMs ?? 0,
-        size: stat?.size ?? 0,
-        wCells: iconW,
-        hCells: h,
-        vector: entry.name.toLowerCase().endsWith(".svg"),
-        video: isVideo,
-        visible: inViewport,
-        probe,
-        fallbackGlyph: glyph[fileIconFor(entry.name)] ?? FILE_GLYPH,
-      });
-    }
     return row;
   };
 
@@ -484,7 +474,7 @@ export const makeGridBuilders = (ctx: GridRendererCtx) => {
     try {
       return buildRowInner(entries, isList, cols, rowHgt, visFirst, r);
     } catch (err) {
-      ctx.log?.(`grid: row ${r} skipped: ${errMessage(err)}`);
+      ctx.log(`grid: row ${r} skipped: ${errMessage(err)}`);
       // same id + height as the real row so the windowed child-index contract
       // ([pad-top, r0..r1, pad-bottom]) and content height stay exact
       return Box({ id: isList ? `${tilePrefix()}${r}` : `${tilePrefix()}row-${r}`, height: rowHgt });

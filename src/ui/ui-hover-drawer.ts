@@ -166,12 +166,13 @@ type Panel = {
   collapsed(): number;
   size(): number;
   restore(): void;
-  // width this panel occupies for grid column math (width panels only; -1 = n/a)
-  effective(open: boolean): number;
+  // width this panel occupies for grid column math (width panels only;
+  // null = n/a, the panel publishes no grid-column width)
+  effective(open: boolean): number | null;
   // only width panels (sidebar/preview) change how many columns the grid fits
   rebuildsGrid: boolean;
   // last published effective width — a settle only rebuilds when it changed
-  lastEff: number;
+  lastEff: number | null;
   // a "hidden" collapse must toggle `visible` — width 0 + overflow:hidden does
   // NOT push a scissor rect (OpenTUI requires width > 0), so fixed-width
   // children paint through a zero-width parent
@@ -314,7 +315,7 @@ export const makeHoverDrawer = (ctx: HoverDrawerCtx) => {
           } catch {}
         }
       },
-      effective: () => -1,
+      effective: () => null,
       applyVisible: () => {},
       rebuildsGrid: false,
       lastEff: -1,
@@ -328,8 +329,8 @@ export const makeHoverDrawer = (ctx: HoverDrawerCtx) => {
   // publish a panel's effective width and report whether it changed
   const writeEffective = (p: Panel): boolean => {
     const eff = p.effective(p.open);
-    if (p.key === "sidebar") ctx.setEffectiveSidebar(eff);
-    else if (p.key === "preview") ctx.setEffectivePreview(eff);
+    if (eff !== null && p.key === "sidebar") ctx.setEffectiveSidebar(eff);
+    else if (eff !== null && p.key === "preview") ctx.setEffectivePreview(eff);
     const changed = eff !== p.lastEff;
     p.lastEff = eff;
     return changed;
@@ -451,7 +452,10 @@ export const makeHoverDrawer = (ctx: HoverDrawerCtx) => {
         // a panel that just got disabled must be restored to its shown width
         // HERE — the drawer owns panel widths, so it can't rely on applyConfig
         // having reset the node (a width-panel left collapsed would stick)
-        if (p.rebuildsGrid) p.tween.run(p.effective(true), 0);
+        if (p.rebuildsGrid) {
+          const restoredW = p.effective(true);
+          if (restoredW !== null) p.tween.run(restoredW, 0);
+        }
         writeEffective(p);
         continue;
       }
@@ -468,7 +472,10 @@ export const makeHoverDrawer = (ctx: HoverDrawerCtx) => {
       p.initialized = true;
     } else {
       p.applyVisible(p.open);
-      if (p.rebuildsGrid) p.tween.run(p.effective(true), 0);
+      if (p.rebuildsGrid) {
+        const restoredW = p.effective(true);
+        if (restoredW !== null) p.tween.run(restoredW, 0);
+      }
       writeEffective(p);
     }
   }

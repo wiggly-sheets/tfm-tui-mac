@@ -20,7 +20,9 @@ const makeCtx = () => {
     },
     stripSelectable: () => {},
     termH: () => 24,
+    termW: () => 90,
     uiStyle: () => "solid" as const,
+    setPointer: () => {},
     colors: () =>
       ({
         sidebarBg: "#000000",
@@ -60,8 +62,10 @@ describe("openDialog chokepoint", () => {
       colors: ctx.colors,
       uiStyle: ctx.uiStyle,
       byId: () => null,
+      termW: () => 90,
       drainIconQueue: () => {},
       floats,
+      setPointer: () => {},
     });
     void conflict.promptConflict("/a/b.txt", 0);
     expect(floats.isOpen("filemenu")).toBe(false);
@@ -81,8 +85,10 @@ describe("openDialog chokepoint", () => {
       colors: ctx.colors,
       uiStyle: ctx.uiStyle,
       byId: () => null,
+      termW: () => 90,
       drainIconQueue: () => {},
       floats,
+      setPointer: () => {},
     });
     void conflict.promptConflict("/a/b.txt", 0);
     // a props dialog opens afterwards — floats clears the desktop, the
@@ -104,7 +110,9 @@ describe("openDialog chokepoint", () => {
       colors: ctx.colors,
       uiStyle: ctx.uiStyle,
       byId: ctx.byId,
+      termW: () => 90,
       floats,
+      setPointer: () => {},
     });
     let confirmed = false;
     expect(
@@ -125,7 +133,9 @@ describe("openDialog chokepoint", () => {
       colors: ctx.colors,
       uiStyle: ctx.uiStyle,
       byId: ctx.byId,
+      termW: () => 90,
       floats,
+      setPointer: () => {},
     });
     let confirmed = false;
     yesNo.confirm("Empty Trash?", "Empty", () => {
@@ -144,7 +154,9 @@ describe("openDialog chokepoint", () => {
       colors: ctx.colors,
       uiStyle: ctx.uiStyle,
       byId: ctx.byId,
+      termW: () => 90,
       floats,
+      setPointer: () => {},
     });
     let confirmed = false;
     yesNo.confirm("Empty Trash?", "Empty", () => {
@@ -170,7 +182,9 @@ describe("openDialog chokepoint", () => {
       colors: ctx.colors,
       uiStyle: ctx.uiStyle,
       byId: ctx.byId,
+      termW: () => 90,
       floats,
+      setPointer: () => {},
     });
     expect(() => yesNo.moveFocus(1)).not.toThrow();
     expect(() => yesNo.submit()).not.toThrow();
@@ -245,7 +259,9 @@ const mkLive = (t: TestRendererSetup, floats: Floats, getColors: () => any) => {
     rootAdd: (n: any) => t.renderer.root.add(n),
     stripSelectable: () => {},
     termH: () => 24,
+    termW: () => 90,
     uiStyle: () => "solid" as const,
+    setPointer: () => {},
     colors: getColors,
     closeFileMenu: () => {},
     floats,
@@ -257,6 +273,7 @@ const mkLive = (t: TestRendererSetup, floats: Floats, getColors: () => any) => {
       uiStyle: () => "solid" as const,
       byId: (id: string) => t.renderer.root.findDescendantById(id),
       drainIconQueue: () => {},
+      termW: () => 90,
       floats,
       setPointer: (s) => void pointers.push(s),
     }),
@@ -264,6 +281,7 @@ const mkLive = (t: TestRendererSetup, floats: Floats, getColors: () => any) => {
       colors: getColors,
       uiStyle: () => "solid" as const,
       byId: (id: string) => t.renderer.root.findDescendantById(id),
+      termW: () => 90,
       floats,
       setPointer: (s) => void pointers.push(s),
     }),
@@ -303,8 +321,10 @@ describe("dialog keyboard + narrow terminals", () => {
       colors: ctx.colors,
       uiStyle: ctx.uiStyle,
       byId: () => null,
+      termW: () => 90,
       drainIconQueue: () => {},
       floats,
+      setPointer: () => {},
     });
     expect(() => conflict.moveFocus(1)).not.toThrow();
     expect(() => conflict.submit()).not.toThrow();
@@ -323,6 +343,7 @@ describe("dialog keyboard + narrow terminals", () => {
         uiStyle: () => "solid" as const,
         colors: cols,
         closeFileMenu: () => {},
+        setPointer: () => {},
       });
       dialogs.openDialog({ id: "tfm-test", zIndex: 3300, width: 48, rows: () => [], onClose: () => {} });
       await t.renderOnce();
@@ -348,8 +369,12 @@ describe("dialog repaints", () => {
       live = { ...live, sidebarBg: "#101020", accentBg: "#303040", accent: "#ff0000", sidebarFg: "#f0f0f0" };
       conflict.repaint();
       await t.renderOnce();
-      const panel = t.renderer.root.findDescendantById("tfm-conflict") as any;
+      const panel = t.renderer.root.findDescendantById("tfm-conflict-panel") as any;
       expect([...panel.backgroundColor.toInts()]).toEqual(hexInts("#101020"));
+      // repaint must not paint the full-screen scrim (regression: surfaceId
+      // pointed at the scrim, turning the dim opaque while the panel lagged)
+      const scrim = t.renderer.root.findDescendantById("tfm-conflict") as any;
+      expect([...scrim.backgroundColor.toInts()]).toEqual([0, 0, 0, 150]);
       const btn = t.renderer.root.findDescendantById("tfm-conflict-b0") as any;
       expect([...btn.backgroundColor.toInts()]).toEqual(hexInts("#101020"));
       const title = t.renderer.root.findDescendantById("tfm-conflict-title") as any;
@@ -376,10 +401,17 @@ describe("dialog repaints", () => {
       live = { ...live, sidebarBg: "#101020", ansi1: "#00ff00" };
       yesNo.repaint();
       await t.renderOnce();
-      const panel = t.renderer.root.findDescendantById("tfm-yesno") as any;
+      const panel = t.renderer.root.findDescendantById("tfm-yesno-panel") as any;
       expect([...panel.backgroundColor.toInts()]).toEqual(hexInts("#101020"));
+      const scrim = t.renderer.root.findDescendantById("tfm-yesno") as any;
+      expect([...scrim.backgroundColor.toInts()]).toEqual([0, 0, 0, 150]);
       const msg = t.renderer.root.findDescendantById("tfm-yesno-msg") as any;
       expect(fgInts(msg)).toEqual(hexInts("#00ff00"));
+      // button labels carry baked fg too (regression: repaint skipped them)
+      const yesLabel = (t.renderer.root.findDescendantById("tfm-yesno-b1") as any).getChildren()[0];
+      expect(fgInts(yesLabel)).toEqual(hexInts("#00ff00"));
+      const noLabel = (t.renderer.root.findDescendantById("tfm-yesno-b0") as any).getChildren()[0];
+      expect(fgInts(noLabel)).toEqual(hexInts(makeCtx().ctx.colors().white));
       yesNo.moveFocus(1);
       yesNo.submit();
       expect(confirmed).toBe(true);

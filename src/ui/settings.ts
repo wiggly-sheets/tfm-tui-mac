@@ -1,5 +1,4 @@
 import type { ThemePreset } from "../config/themes";
-import type { SettingRow, SettingGroup } from "../config/config-schema";
 
 // --- Settings model: declarative rows drive both rendering and key/mouse
 // input. This module owns the row semantics (adjust / flatten / theme-preset
@@ -8,7 +7,31 @@ import type { SettingRow, SettingGroup } from "../config/config-schema";
 // live in ./config/config-schema (a leaf) so the plugin api can reference
 // them without importing ui/ — re-exported here for existing callers. ---
 
+import type { Config, KeyAction, SettingRow, SettingGroup, UiConfig } from "../config/config-schema";
+
 export type { SettingRow, SettingGroup };
+
+export type ConfigSink = {
+  config: Config;
+  applyConfig(fresh: Config): void;
+  scheduleSaveConfig(): void;
+};
+
+export const makeCommit = (sink: ConfigSink) => {
+  const commit = (fresh: Omit<Config, "update">): void => {
+    sink.applyConfig({ ...fresh, update: sink.config.update });
+    sink.scheduleSaveConfig();
+  };
+  const commitUi = (patch: Partial<UiConfig>): void =>
+    commit({ ui: { ...sink.config.ui, ...patch }, theme: { ...sink.config.theme }, keys: { ...sink.config.keys } });
+  const commitKeys = (action: KeyAction, binds: string[]): void =>
+    commit({
+      ui: { ...sink.config.ui },
+      theme: { ...sink.config.theme },
+      keys: { ...sink.config.keys, [action]: binds },
+    });
+  return { commit, commitUi, commitKeys };
+};
 
 // apply one left/right adjustment to a row; false = nothing happened (action
 // rows, steppers pinned at min/max)

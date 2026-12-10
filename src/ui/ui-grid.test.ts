@@ -104,9 +104,9 @@ const stepClock = (ms = 1000): void => {
 };
 let visibleOnly: boolean;
 let revealDelayMs: number;
-// [ui] loading-delay-ms seam: undefined = ABSENT (the feature is off, which is
-// what every pre-existing test in this file runs against)
-let loadingDelayMs: number | undefined;
+// [ui] loading-delay-ms seam: Infinity = feature off (every pre-existing
+// test runs against it; armLoading finite guard rejects it, like absent did)
+let loadingDelayMs: number;
 let ttyModeOn: boolean;
 let fileAnimMode: "rows" | "tiles" | "container" | null;
 // inactive-pane dim seam: a test flips these to pin the rebuilt-row surface
@@ -163,7 +163,7 @@ beforeAll(async () => {
   revealClock = mkRevealClock();
   fileAnimCalls = [];
   waitForResolutionImpl = () => Promise.resolve();
-  loadingDelayMs = undefined;
+  loadingDelayMs = Number.POSITIVE_INFINITY;
   ttyModeOn = false;
   paneActive = true;
   dimInactive = false;
@@ -290,14 +290,16 @@ beforeAll(async () => {
     log: (m: string) => gridLogs.push(m),
     waitForResolution: () => waitForResolutionImpl(),
     // dynamic seams: a test flips the placeholder on/off per case
-    get loadingDelayMs() {
-      return loadingDelayMs === undefined ? undefined : () => loadingDelayMs as number;
-    },
+    loadingDelayMs: () => loadingDelayMs,
 
     get isTtyMode() {
       return () => ttyModeOn;
     },
     clearRenameEdit: () => {},
+    transparentForce: () => false,
+    listingsCache: () => true,
+    listingsCacheStats: () => true,
+    archive: { enterable: () => false, list: async () => null },
   });
   renderGrid = rg;
   syncWindow = sw;
@@ -637,6 +639,24 @@ describe("renderGrid (grid tiles)", () => {
       isCutKey: (key) => cutKeys.has(key),
       waitForResolution: () => Promise.resolve(),
       clearRenameEdit: () => {},
+      rasterSig: () => rasterSig,
+      transparentForce: () => false,
+      setTextOnId: () => {},
+      log: () => {},
+      fileAnimScrollRevealDelayMs: () => revealDelayMs,
+      windowedGrid: () => false,
+      isRenaming: () => false,
+      isTtyMode: () => false,
+      isActive: () => true,
+      dimInactivePanes: () => false,
+      listingsCache: () => true,
+      listingsCacheStats: () => true,
+      listingsCacheTtlMs: () => 0,
+      searchTree: async () => [],
+      now: () => testNow,
+      sched: revealClock.sched,
+      loadingDelayMs: () => Number.POSITIVE_INFINITY,
+      archive: { enterable: () => false, list: async () => null },
     });
     await bootRender();
     const play = bootAnim.at(-1)!;
@@ -2425,7 +2445,7 @@ describe("renderGrid (loading placeholder)", () => {
       expect(after).not.toContain("loading");
     } finally {
       waitForResolutionImpl = () => Promise.resolve();
-      loadingDelayMs = undefined;
+      loadingDelayMs = Number.POSITIVE_INFINITY;
       revealClock.reset();
       gridState.cwd = tmp;
       scroller.scrollTop = 0;
@@ -2449,7 +2469,7 @@ describe("renderGrid (loading placeholder)", () => {
       expect(loadingNode()).toBeFalsy();
       expect(t.captureCharFrame()).toContain("a.txt");
     } finally {
-      loadingDelayMs = undefined;
+      loadingDelayMs = Number.POSITIVE_INFINITY;
       revealClock.reset();
       gridState.cwd = tmp;
       scroller.scrollTop = 0;
@@ -2490,7 +2510,7 @@ describe("renderGrid (loading placeholder)", () => {
       expect(selection.tileRefs.size).toBe(1);
     } finally {
       waitForResolutionImpl = () => Promise.resolve();
-      loadingDelayMs = undefined;
+      loadingDelayMs = Number.POSITIVE_INFINITY;
       revealClock.reset();
       gridState.cwd = tmp;
       scroller.scrollTop = 0;
@@ -2524,7 +2544,7 @@ describe("renderGrid (loading placeholder)", () => {
       expect(t.captureCharFrame()).toContain("b.txt");
     } finally {
       waitForResolutionImpl = () => Promise.resolve();
-      loadingDelayMs = undefined;
+      loadingDelayMs = Number.POSITIVE_INFINITY;
       revealClock.reset();
       gridState.cwd = tmp;
       scroller.scrollTop = 0;
@@ -2580,7 +2600,7 @@ describe("renderGrid (loading placeholder)", () => {
       await t.renderOnce();
     } finally {
       waitForResolutionImpl = () => Promise.resolve();
-      loadingDelayMs = undefined;
+      loadingDelayMs = Number.POSITIVE_INFINITY;
       ttyModeOn = false;
       revealClock.reset();
       gridState.cwd = tmp;
@@ -2741,7 +2761,7 @@ describe("renderGrid (loading placeholder)", () => {
       await parked;
     } finally {
       waitForResolutionImpl = () => Promise.resolve();
-      loadingDelayMs = undefined;
+      loadingDelayMs = Number.POSITIVE_INFINITY;
       renamingOn = false;
       revealClock.reset();
       gridState.cwd = tmp;

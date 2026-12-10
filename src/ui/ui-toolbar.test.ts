@@ -70,6 +70,9 @@ const mkToolbar = (
     setIconState: () => {},
     closeFileMenu: () => {},
     blurTerminal: () => {},
+    focusPane: () => {},
+    transparentForce: () => false,
+    setPointer: () => {},
     navigate: () => {},
     notify: () => {},
     canBack: () => false,
@@ -79,9 +82,12 @@ const mkToolbar = (
     openContextMenu: () => {},
     sortEntries: () => [],
     cwd: () => hooks.cwdOf?.() ?? cwd,
-    animateCrumbs: hooks.onAnimate,
+    animateCrumbs: hooks.onAnimate ?? (() => {}),
     home: "/home/u",
-    ...(hooks.search ? { searchVisible: () => hooks.search!.visible(), clearSearch: () => hooks.search!.clear() } : {}),
+    searchVisible: () => hooks.search?.visible() ?? false,
+    clearSearch: () => {
+      hooks.search?.clear();
+    },
   });
 
 describe("makeToolbar (per pane)", () => {

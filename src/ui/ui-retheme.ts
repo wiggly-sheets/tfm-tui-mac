@@ -14,7 +14,7 @@ import { applySurface, chromeSurface, floatSurface } from "./style";
 import { BAND_ID, DRAG_GHOST_ID } from "../input/grid-input";
 import { loadConfig, saveConfig, configPath, type Config, type Theme } from "../config/config";
 import { THEMES_DIR } from "../config/themes";
-import { describeKeybindConflicts, findKeybindConflicts } from "../config/config-schema";
+import { UI_SCHEMA, describeKeybindConflicts, findKeybindConflicts } from "../config/config-schema";
 import { debounced } from "../lib/uiutil";
 import type { NotifyLevel } from "../lib/notify-level";
 import type { MaybeNode, NodeLike } from "../lib/node-like";
@@ -57,12 +57,11 @@ type RethemeCtx = {
   syncThumbnailFit(): void;
   syncTerminalTheme(): void;
   // live-resize for the RENDER_EXEMPT terminal-height knob (no renderAll):
-  // the open pane resizes its VT node itself. Optional so tests stay light.
-  syncTerminalHeight?(): void;
+  // the open pane resizes its VT node itself.
+  syncTerminalHeight(): void;
   // bottom-bar icon-size slider: re-evaluate visibility + value on every config
-  // apply (value-only knobs skip the renderAll below). Optional so tests stay
-  // light; absent = no slider (the chrome wiring owns it).
-  syncIconSlider?(): void;
+  // apply (value-only knobs skip the renderAll below).
+  syncIconSlider(): void;
   repaintButtons(): void;
   renderCrumbs(): void;
   refreshNav(): void;
@@ -71,38 +70,38 @@ type RethemeCtx = {
   renderFileMenu(): void;
   // open floats that persist across a theme switch (pick, conflict/yes-no
   // confirms, bulk-rename, props, progress toast): each repaints itself by
-  // id — no rebuild, focus-safe. Optional so tests stay light.
-  floatRepaints?: Array<{ isOpen(): boolean; repaint(): void }>;
+  // id — no rebuild, focus-safe.
+  floatRepaints: Array<{ isOpen(): boolean; repaint(): void }>;
+  // live pane leaf ids (N-pane tree): each leaf owns search/path inputs, so
+  // the chrome repaint iterates every leaf instead of a baked p0/p1 pair.
+  leafIds(): string[];
   notify(msg: string, title?: string, level?: NotifyLevel): void;
   // side-effect hook for non-visual config consumers (undo journal sync).
-  // Runs at the end of every applyConfig — optional so tests stay light.
-  onConfigApplied?(): void;
+  // Runs at the end of every applyConfig.
+  onConfigApplied(): void;
   // [ui] vim: re-merge the live binds after a config commit (the GUI row and
   // a live-reload both land here). Optional so tests stay light.
   onVimApply?(): void;
   // dual pane: re-clamp the active pane when dual is disabled (a hidden pane
   // must never own input/status) and repaint the focus cue.
-  normalizePanes?(): void;
+  normalizePanes(): void;
   // the split dividers are built from the layout tree (one per sibling pair) —
-  // repaint them all after a theme flip. Optional so tests stay light.
-  rethemeDividers?(): void;
+  // repaint them all after a theme flip.
+  rethemeDividers(): void;
   // sort mode: [ui] sort-mode seeds per-pane AppState at boot, but the grid
   // reads state — the wiring hook converges both panes here so a settings /
-  // live-reload change actually re-sorts. Optional so tests stay light.
-  syncSortMode?(): void;
+  // live-reload change actually re-sorts.
+  syncSortMode(): void;
   // show-hidden: same seed-vs-state split as sort (boot seeds it, the grid +
   // remap bind read state) — an external config.toml edit that flips it must
   // converge both panes here or the reload repaints the same filter. The GUI
   // row writes state itself, so it just re-converges to the same value.
-  // Optional so tests stay light.
-  syncShowHidden?(): void;
-  // tty mode (linux console): forces opaque bg + list view. Optional so
-  // tests stay light; absent = modern terminal.
-  isTtyMode?(): boolean;
+  syncShowHidden(): void;
+  // tty mode (linux console): forces opaque bg + list view.
+  isTtyMode(): boolean;
   // grid scrollers bake their scrollbar thumb/track colors at boot —
   // repaints the live bars on a theme flip without rebuilding them.
-  // Optional so tests stay light.
-  restyleScrollbars?(): void;
+  restyleScrollbars(): void;
 };
 
 export const makeRetheme = (ctx: RethemeCtx) => {
@@ -155,18 +154,18 @@ export const makeRetheme = (ctx: RethemeCtx) => {
       n.backgroundColor = colors.divider;
     });
     setOnId(BAND_ID, (n) => {
-      n.borderColor = ctx.isTtyMode?.() ? colors.hoverBg : colors.accent;
+      n.borderColor = ctx.isTtyMode() ? colors.hoverBg : colors.accent;
     });
     setOnId(DRAG_GHOST_ID, (n) => {
-      n.backgroundColor = ctx.isTtyMode?.() ? colors.accentBg : colors.accent;
+      n.backgroundColor = ctx.isTtyMode() ? colors.accentBg : colors.accent;
     });
     setOnId(`${DRAG_GHOST_ID}-label`, (n) => {
-      n.fg = ctx.isTtyMode?.() ? colors.white : colors.bg;
+      n.fg = ctx.isTtyMode() ? colors.white : colors.bg;
     });
     setOnId("tfm-status-label", (n) => {
       n.fg = colors.sidebarFgMuted;
     });
-    setOnId("tfm-prompt-panel", (n) => applySurface(n, chromeSurface(st, colors, colors.sidebarBg)));
+    setOnId("tfm-prompt-panel", (n) => applySurface(n, floatSurface(st, colors, colors.sidebarBg)));
     // 1-row header can't carry a border ring — just drop the fill in outline variants (or under force)
     setOnId("tfm-term-header", (n) =>
       applySurface(n, st === "solid" && !tForce ? { backgroundColor: colors.sidebarBg } : {}),
@@ -174,12 +173,12 @@ export const makeRetheme = (ctx: RethemeCtx) => {
 
     // toolbar hover buttons: box bg must track the new palette between raster swaps
     ctx.repaintButtons();
-    ctx.restyleScrollbars?.();
+    ctx.restyleScrollbars();
     ctx.renderCrumbs();
     ctx.refreshNav();
-    for (const p of ["tfm-p0-", "tfm-p1-"]) {
+    for (const id of ctx.leafIds()) {
       for (const name of ["search", "path-input"]) {
-        setOnId(`${p}${name}`, (n) => {
+        setOnId(`tfm-${id}-${name}`, (n) => {
           n.backgroundColor = colors.accentBg;
           n.focusedBackgroundColor = colors.accentBg;
           n.textColor = colors.white;
@@ -202,7 +201,7 @@ export const makeRetheme = (ctx: RethemeCtx) => {
     }
     // floats that outlive the switch repaint themselves — one throwing must
     // not skip the rest (same isolation as render steps)
-    for (const f of ctx.floatRepaints ?? []) {
+    for (const f of ctx.floatRepaints) {
       try {
         if (f.isOpen()) f.repaint();
       } catch {}
@@ -253,68 +252,11 @@ export const makeRetheme = (ctx: RethemeCtx) => {
   // full clear-and-rebuild is pure native-alloc churn (the esc-menu settings
   // session was a documented OOM contributor). Everything else defaults to
   // rebuild, so a newly added visual key is safe unless explicitly listed.
-  const RENDER_EXEMPT = new Set<string>([
-    "toastDurationMs",
-    "doubleClickMs",
-    "dragThresholdCells",
-    "hoverZoneCells",
-    "hoverOpenDelayMs",
-    "hoverCloseDelayMs",
-    "hoverAnimMs",
-    "terminalHeight",
-    "fileAnimation",
-    "fileAnimationSlide",
-    "fileAnimationStagger",
-    "fileAnimationMs",
-    "fileAnimationStaggerPct",
-    "fileAnimationSlidePct",
-    "fileAnimationSlideDir",
-    "fileAnimationEase",
-    "fileAnimationScrollRevealDelayMs",
-    "fileAnimationContainerFade",
-    "fileAnimationVisibleOnly",
-    "fileAnimationRowGranularity",
-    "fileAnimationMaxFiles",
-    "listingsCache",
-    "listingsCacheStats",
-    "listingsCacheTtl",
-    "fileHoverIncludeLabel",
-    // fileHoverAnimation/direction are NOT exempt: the toggle + direction bake
-    // tile layout at build (marginTop headroom + refs.hoverLift in
-    // ui-grid-rows.ts, both in the grid content sig) — the live per-hover read
-    // only covers the highlight/lift paint. Exempting them left the old tiles
-    // in place until the next natural rebuild. includeLabel stays exempt: it
-    // rides live in the animator with no baked layout behind it.
-    "sidebarAnimation",
-    "sidebarAnimationStyle",
-    "sidebarAnimationMs",
-    "sidebarAnimationSlideCells",
-    "sidebarAnimationSlideDir",
-    "sidebarAnimationStaggerPct",
-    "sidebarAnimationEase",
-    "sidebarAnimationIncludeTitle",
-    "sidebarHoverAnimation",
-    "sidebarHoverIncludeLabel",
-    "sidebarHoverDirection",
-    "topbarAnimation",
-    "topbarAnimationStyle",
-    "topbarAnimationMs",
-    "topbarAnimationSlideCells",
-    "topbarAnimationSlideDir",
-    "topbarAnimationStaggerPct",
-    "topbarAnimationEase",
-    "directoryBarAnimation",
-    "directoryBarStyle",
-    "directoryBarMs",
-    "directoryBarSlideCells",
-    "directoryBarDir",
-    "directoryBarStaggerPct",
-    "directoryBarEase",
-    "persistUndo",
-    "restoreSession",
-    "showLaunchTime",
-    "typeToSearch",
-  ]);
+  // rows whose settings adjust needs no renderAll: derived from the schema's
+  // apply flag (see RowBase.apply), which is set on exactly the rows that
+  // used to be listed here. Default (unset) = rebuild, so a newly added
+  // visual key stays safe (rebuild) unless explicitly marked live.
+  const RENDER_EXEMPT = new Set<string>(UI_SCHEMA.filter((r) => r.apply === "live").map((r) => r.prop));
 
   // rebuild-relevant signature: all UI keys except the exempt ones, plus theme.
   // Tty mode ignores [theme] (static console palette), so it is excluded there
@@ -344,7 +286,7 @@ export const makeRetheme = (ctx: RethemeCtx) => {
     // (dark/light by the configured bg's brightness) and the kitty-compositing
     // bumpHex nudge is skipped — meaningless on the console. config.theme is
     // still STORED above, so leaving the console restores the user theme.
-    if (ctx.isTtyMode?.()) Object.assign(ctx.colors, ttyStaticTheme(ctx.config.theme));
+    if (ctx.isTtyMode()) Object.assign(ctx.colors, ttyStaticTheme(ctx.config.theme));
     else {
       const effTransparent = ctx.config.ui.transparentBg !== "off";
       if (!effTransparent) ctx.colors.bg = bumpHex(ctx.colors.bg);
@@ -360,7 +302,7 @@ export const makeRetheme = (ctx: RethemeCtx) => {
     lastForceGlyph = ctx.config.ui.forceGlyph;
     // follow-terminal is silently dead on the console (static palette wins) —
     // say so once per rising edge, same one-shot shape as forceGlyph
-    if (ctx.config.ui.followTerminal && ctx.isTtyMode?.() && !lastFollowTerminalWarned) {
+    if (ctx.config.ui.followTerminal && ctx.isTtyMode() && !lastFollowTerminalWarned) {
       try {
         ctx.notify("follow-terminal can't run on this console, static palette paints instead", "tty", "info");
       } catch {}
@@ -407,21 +349,21 @@ export const makeRetheme = (ctx: RethemeCtx) => {
     // column is torn down, a v-split's divider is a column rule) — renderAll
     // below rebuilds every grid through the new pane widths.
     try {
-      ctx.normalizePanes?.();
+      ctx.normalizePanes();
     } catch {}
     // repaint the split dividers (the tree can have more than the legacy one)
     try {
-      ctx.rethemeDividers?.();
+      ctx.rethemeDividers();
     } catch {}
     // per-pane sort state converges onto the configured mode BEFORE the
     // renderAll below, so the repaint paints the new order (not the old one)
     try {
-      ctx.syncSortMode?.();
+      ctx.syncSortMode();
     } catch {}
     // per-pane hidden state converges the same way (external config.toml
     // edits never touch AppState — only the GUI row and the remap bind do)
     try {
-      ctx.syncShowHidden?.();
+      ctx.syncShowHidden();
     } catch {}
     // every mounted thumbnail follows the same global policy. Update the live
     // draw policy BEFORE renderAll: an unchanged grid listing may skip its
@@ -437,7 +379,7 @@ export const makeRetheme = (ctx: RethemeCtx) => {
         ctx
           .renderer()
           .setBackgroundColor(
-            ctx.config.ui.transparentBg !== "off" && !ctx.isTtyMode?.() ? "transparent" : ctx.colors.bg,
+            ctx.config.ui.transparentBg !== "off" && !ctx.isTtyMode() ? "transparent" : ctx.colors.bg,
           );
       } catch {}
       // grid/sidebar rebuild picks up the new palette; everything else needs this
@@ -458,7 +400,7 @@ export const makeRetheme = (ctx: RethemeCtx) => {
       } catch {}
     }
     try {
-      ctx.onConfigApplied?.();
+      ctx.onConfigApplied();
     } catch {}
     // [ui] vim: the binds merge live onto config.keys, so a commit (GUI row,
     // live-reload, keymap switch) must re-merge after the keys are written
@@ -468,7 +410,7 @@ export const makeRetheme = (ctx: RethemeCtx) => {
     // terminal-height is RENDER_EXEMPT (no renderAll above) — the open pane
     // resizes its VT node itself, after the hover drawer settled the host.
     try {
-      ctx.syncTerminalHeight?.();
+      ctx.syncTerminalHeight();
     } catch {}
     // skip the full repaint for value-only knobs (no layout/theme change):
     // the settings row already repainted its own value text
@@ -476,7 +418,7 @@ export const makeRetheme = (ctx: RethemeCtx) => {
     // the bottom-bar slider reads live config (zoom keys, its own toggle, the
     // active pane's view mode) — resync even when the rebuild was skipped
     try {
-      ctx.syncIconSlider?.();
+      ctx.syncIconSlider();
     } catch {}
   };
 

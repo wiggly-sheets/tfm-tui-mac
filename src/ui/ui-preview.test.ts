@@ -8,6 +8,7 @@ import path from "node:path";
 import { defaultConfig, type Theme } from "../config/config";
 import type { WrapMode } from "../config/config-schema";
 import { makePreview } from "./ui-preview";
+import { makeQuicklookSession } from "./ui-quicklook";
 import type { Scheduler } from "../lib/uiutil";
 
 // Manual clock: debounced clears its pending handle, so a coalescing test can
@@ -63,6 +64,7 @@ const mkPreview = (opts: { visible: boolean; clock: ReturnType<typeof mkClock>; 
     previewWidth: () => 40,
     visible: () => opts.visible,
     sched: opts.clock.sched,
+    quicklookSession: makeQuicklookSession(),
     termH: () => 24,
     focusKey: () => null,
     tileRefs: new Map(),
@@ -71,6 +73,11 @@ const mkPreview = (opts: { visible: boolean; clock: ReturnType<typeof mkClock>; 
     drainIconQueue: () => {},
     nextIconId: () => "slot",
     fallbackGlyphFor: () => "?",
+    isTtyMode: () => false,
+    forceGlyph: () => false,
+    wrapMode: () => "none" as WrapMode,
+    pluginPreview: async () => null,
+    sudoCat: async () => null,
   });
 
 describe("preview visibility guard", () => {
@@ -164,7 +171,13 @@ const mkLivePreview = (file: string, wrap: WrapMode = "none") => {
     nextIconId: () => "slot",
     fallbackGlyphFor: () => "?",
     sched: clock.sched,
+    quicklookSession: makeQuicklookSession(),
     wrapMode: () => wrap,
+    visible: () => true,
+    isTtyMode: () => false,
+    forceGlyph: () => false,
+    pluginPreview: async () => null,
+    sudoCat: async () => null,
   });
   const realPane = () => t.renderer.root.findDescendantById(id) as any;
   // bodies nest inside gutter/clip wrappers — walk the whole subtree
@@ -270,6 +283,12 @@ describeNonRoot("sudo preview", () => {
         nextIconId: () => "slot",
         fallbackGlyphFor: () => "?",
         sched: clock.sched,
+        quicklookSession: makeQuicklookSession(),
+        visible: () => true,
+        isTtyMode: () => false,
+        forceGlyph: () => false,
+        wrapMode: () => "none" as WrapMode,
+        pluginPreview: async () => null,
         sudoCat: async (f) => {
           seen.push(f);
           return "secret-bytes";
@@ -326,6 +345,13 @@ describe("preview rich rendering", () => {
       nextIconId: () => "slot",
       fallbackGlyphFor: () => "?",
       sched: clock.sched,
+      quicklookSession: makeQuicklookSession(),
+      visible: () => true,
+      isTtyMode: () => false,
+      forceGlyph: () => false,
+      wrapMode: () => "none" as WrapMode,
+      pluginPreview: async () => null,
+      sudoCat: async () => null,
     });
     p.renderPreview();
     clock.flush();
@@ -416,7 +442,13 @@ describe("preview rich rendering", () => {
       nextIconId: () => "slot",
       fallbackGlyphFor: () => "?",
       sched: flipClock.sched,
+      quicklookSession: makeQuicklookSession(),
       wrapMode: () => "none" as WrapMode,
+      visible: () => true,
+      isTtyMode: () => false,
+      forceGlyph: () => false,
+      pluginPreview: async () => null,
+      sudoCat: async () => null,
     });
     flip.renderPreview();
     flipClock.flush();
@@ -453,7 +485,13 @@ describe("preview rich rendering", () => {
         nextIconId: () => "slot",
         fallbackGlyphFor: () => "?",
         sched: clock.sched,
+        quicklookSession: makeQuicklookSession(),
         wrapMode: () => "none" as WrapMode,
+        visible: () => true,
+        isTtyMode: () => false,
+        forceGlyph: () => false,
+        pluginPreview: async () => null,
+        sudoCat: async () => null,
       });
       p.renderPreview();
       clock.flush();
@@ -554,6 +592,13 @@ describe("preview rich rendering", () => {
       nextIconId: () => `slot-${paneSeq}`,
       fallbackGlyphFor: () => "?",
       sched: clock.sched,
+      quicklookSession: makeQuicklookSession(),
+      visible: () => true,
+      isTtyMode: () => false,
+      forceGlyph: () => false,
+      wrapMode: () => "none" as WrapMode,
+      pluginPreview: async () => null,
+      sudoCat: async () => null,
     });
     p.renderPreview();
     clock.flush();

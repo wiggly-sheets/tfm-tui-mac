@@ -24,6 +24,7 @@ import { addItem, moveItem, removeItem } from "./toolbar-edit-model";
 import { dropIndexAt } from "./toolbar-strip-model";
 import { toolbarDrag } from "../input/toolbar-drag";
 import { FLOAT_Z, type Floats } from "./floats";
+import { makeFloatPanel } from "./float-panel";
 import { btnSurface, floatSurface } from "./style";
 import type { IconState, SlotElement } from "./ui-slots";
 import type { MakeIconSlotFn } from "./ui-toolbar";
@@ -115,20 +116,6 @@ export const makeToolbarEditor = (ctx: ToolbarEditorCtx): ToolbarEditor => {
   };
 
   // --- palette drawer -------------------------------------------------------
-  const closePalette = (): void => {
-    if (!paletteOpen) return;
-    ctx.floats.close("toolbaritems");
-  };
-
-  const rawClosePalette = (): void => {
-    paletteOpen = false;
-    paletteFocus = -1;
-    const n = ctx.byId(PALETTE_ID);
-    try {
-      n?.parent?.remove(n);
-    } catch {}
-  };
-
   const chipFor = (id: ToolbarItemId, on: boolean): SlotElement => {
     const item = TOOLBAR_ITEMS[id];
     const c = ctx.colors();
@@ -184,50 +171,75 @@ export const makeToolbarEditor = (ctx: ToolbarEditorCtx): ToolbarEditor => {
     } catch {}
   };
 
+  // lifecycle (node removal, pointer restore) lives in the shared panel
+  // factory; the drawer is anchored/non-modal (no scrim — a scrim would
+  // swallow drags onto the live strip), so the panel node itself is the
+  // factory's removal/surface id. Re-entry is ignored, as before.
+  const panel = makeFloatPanel<void, void>(
+    { floats: ctx.floats, byId: ctx.byId, uiStyle: ctx.uiStyle, colors: ctx.colors, setPointer: ctx.setPointer },
+    {
+      kind: "toolbaritems",
+      id: PALETTE_ID,
+      surfaceId: PALETTE_ID,
+      reopens: "ignore",
+      onClose: () => {
+        paletteOpen = false;
+        paletteFocus = -1;
+      },
+      mount: () => {
+        paletteOpen = true;
+        const c = ctx.colors();
+        // chips are built EAGERLY into the panel VNode (a first refresh before the
+        // mount would find no list node by id — renderPalette only serves updates)
+        const present = new Set(list());
+        const node = Box(
+          {
+            id: PALETTE_ID,
+            position: "absolute",
+            left: ctx.panelLeft(),
+            top: 2,
+            width: PANEL_W,
+            flexDirection: "column",
+            zIndex: FLOAT_Z.toolbaritems,
+            ...floatSurface(ctx.uiStyle(), c, c.sidebarBg),
+            onMouseDown: (ev: { stopPropagation?(): void }) => {
+              try {
+                ev.stopPropagation?.();
+              } catch {}
+            },
+          },
+          Box(
+            {
+              width: "100%",
+              height: 1,
+              flexDirection: "row",
+              paddingLeft: 1,
+              paddingRight: 1,
+              backgroundColor: c.sidebarBg,
+            },
+            Text({ content: "Toolbar items", fg: c.accent }),
+          ),
+          Box(
+            { id: PALETTE_LIST_ID, width: "100%", flexDirection: "column" },
+            ...paletteIds().map((id) => chipFor(id, present.has(id))),
+          ),
+        );
+        ctx.rootAdd(node);
+        try {
+          ctx.stripSelectable();
+        } catch {}
+      },
+    },
+  );
+
+  const closePalette = (): void => {
+    if (!paletteOpen) return;
+    panel.close();
+  };
+
   const openPalette = (): void => {
     if (paletteOpen) return;
-    ctx.floats.open("toolbaritems", rawClosePalette);
-    paletteOpen = true;
-    const c = ctx.colors();
-    // chips are built EAGERLY into the panel VNode (a first refresh before the
-    // mount would find no list node by id — renderPalette only serves updates)
-    const present = new Set(list());
-    const panel = Box(
-      {
-        id: PALETTE_ID,
-        position: "absolute",
-        left: ctx.panelLeft(),
-        top: 2,
-        width: PANEL_W,
-        flexDirection: "column",
-        zIndex: FLOAT_Z.toolbaritems,
-        ...floatSurface(ctx.uiStyle(), c, c.sidebarBg),
-        onMouseDown: (ev: { stopPropagation?(): void }) => {
-          try {
-            ev.stopPropagation?.();
-          } catch {}
-        },
-      },
-      Box(
-        {
-          width: "100%",
-          height: 1,
-          flexDirection: "row",
-          paddingLeft: 1,
-          paddingRight: 1,
-          backgroundColor: c.sidebarBg,
-        },
-        Text({ content: "Toolbar items", fg: c.accent }),
-      ),
-      Box(
-        { id: PALETTE_LIST_ID, width: "100%", flexDirection: "column" },
-        ...paletteIds().map((id) => chipFor(id, present.has(id))),
-      ),
-    );
-    ctx.rootAdd(panel);
-    try {
-      ctx.stripSelectable();
-    } catch {}
+    panel.open();
   };
 
   // --- drag helpers ---------------------------------------------------------

@@ -16,6 +16,7 @@ import path from "node:path";
 import { Box, Yoga } from "@opentui/core";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 import { makeProps } from "./ui-props";
+import { tildePath } from "../lib/uiutil";
 import { makeDialogs } from "./ui-dialogs";
 import { makeFloats } from "./floats";
 import { defaultConfig } from "../config/config-schema";
@@ -132,9 +133,11 @@ beforeAll(async () => {
     rootAdd: (node) => t.renderer.root.add(node),
     stripSelectable: () => {},
     termH: () => 24,
+    termW: () => liveTermW,
     uiStyle: () => liveStyle,
     colors: () => liveColors,
     closeFileMenu: () => {},
+    setPointer: (s) => void pointers.push(s),
   });
 
   props = makeProps({
@@ -202,6 +205,8 @@ beforeAll(async () => {
       return true;
     },
     fallbackGlyphFor: () => "file",
+    isTtyMode: () => false,
+    forceGlyph: () => false,
     cellMetrics: () => ({ aspect: 0.5 }),
     dirStats: (root) => dirStatsImpl(root),
     setPointer: (s) => void pointers.push(s),
@@ -716,5 +721,19 @@ describe("the properties dialog's generation guard", () => {
       props.closeProps();
       await t.renderOnce();
     }
+  });
+});
+
+describe("location tilde (segment-aware)", () => {
+  // props paints tildePath(path.dirname(target), home): a home-prefix sibling
+  // must not collapse (/Users/Zebulon under home /Users/Zeb became ~ulon with
+  // a plain string replace).
+  test("home-prefix sibling stays intact; real home child collapses", () => {
+    const home = "/Users/Zeb";
+    expect(tildePath("/Users/Zebulon/x", home)).toBe("/Users/Zebulon/x");
+    expect(tildePath(path.dirname("/Users/Zebulon/x"), home)).toBe("/Users/Zebulon");
+    expect(tildePath("/Users/Zeb/x", home)).toBe("~/x");
+    expect(tildePath(path.dirname("/Users/Zeb/x/y"), home)).toBe("~/x");
+    expect(tildePath(home, home)).toBe("~");
   });
 });

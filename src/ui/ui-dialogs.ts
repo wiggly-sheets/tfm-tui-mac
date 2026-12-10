@@ -1,12 +1,16 @@
 import { Box, type MouseEvent, RGBA, Text } from "@opentui/core";
 import type { VChild } from "@opentui/core";
 import path from "node:path";
-import { applySurface, btnSurface, floatSurface, type UiStyle } from "./style";
+import { applySurface, btnSurface, dividerRow, fit, floatSurface, type UiStyle } from "./style";
 import type { Theme } from "../config/config";
 import { FLOAT_Z, type Floats } from "./floats";
+import { makeFloatPanel } from "./float-panel";
 import type { MaybeNode } from "../lib/node-like";
 import type { PointerStyle } from "../lib/pointer";
-import { hoverEvents, type SlotElement } from "./ui-slots";
+import { textButton, type SlotElement } from "./ui-slots";
+import type { ConflictChoice } from "../lib/file-op-types";
+
+export type { ConflictChoice };
 
 // --- Shared skeleton for the centered floating dialogs (conflict / props /
 // yesno): full-screen dimmed scrim + a chrome panel that swallows clicks,
@@ -19,9 +23,8 @@ type DialogsCtx = {
   rootAdd(node: unknown): void;
   stripSelectable(): void;
   termH(): number;
-  // live terminal width: fixed-width modals clamp to termW-2 on narrow
-  // terminals. Absent = the requested width (old fakes keep working).
-  termW?(): number;
+  // live terminal width: fixed-width modals clamp to termW-2 on narrow terminals.
+  termW(): number;
   uiStyle(): UiStyle;
   colors(): Theme;
   // skeleton baseline for ANY future dialog: the context menu floats above
@@ -31,8 +34,7 @@ type DialogsCtx = {
   // safety net for dialogs that don't.
   closeFileMenu(): void;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
 };
 
 // The modal-scrim skeleton every floating panel opens with (pick/prompt/
@@ -50,6 +52,9 @@ export const makeModalScrim = (
     zIndex: number;
     panelWidth: number;
     onClose: () => void;
+    // vertical placement: absent centers via flexbox; paddingTop keeps the
+    // classic top-offset dialogs (conflict/yesno/props) exactly where they were
+    placement?: { paddingTop: number };
     // extra panel mousedown (esc-menu's capture cancel) — runs after the
     // stopPropagation, so the scrim handler never sees it
     panelMouseDown?: (ev: MouseEvent) => void;
@@ -65,7 +70,7 @@ export const makeModalScrim = (
       width: "100%",
       height: "100%",
       alignItems: "center",
-      justifyContent: "center",
+      ...(opts.placement ? { paddingTop: opts.placement.paddingTop } : { justifyContent: "center" }),
       zIndex: opts.zIndex,
       backgroundColor: RGBA.fromInts(0, 0, 0, 150),
       onMouseDown: () => opts.onClose(),
@@ -89,6 +94,17 @@ export const makeModalScrim = (
     ),
   );
 
+// Mount a centered modal panel: the shared skeleton plus the two root steps
+// every caller needs (drop selectable chrome, add the scrim to the root).
+export const openModalScrim = (
+  deps: { rootAdd(node: unknown): void; stripSelectable(): void; uiStyle(): UiStyle; colors(): Theme },
+  opts: { id: string; zIndex: number; panelWidth: number; onClose: () => void; placement?: { paddingTop: number } },
+  ...children: VChild[]
+): void => {
+  deps.rootAdd(makeModalScrim({ uiStyle: deps.uiStyle, colors: deps.colors }, opts, ...children));
+  deps.stripSelectable();
+};
+
 export const makeDialogs = (ctx: DialogsCtx) => {
   const openDialog = (opts: {
     id: string;
@@ -101,40 +117,18 @@ export const makeDialogs = (ctx: DialogsCtx) => {
     ctx.closeFileMenu();
     // a fixed-width panel must never overflow a narrow terminal (min 28 keeps
     // the title + button row readable)
-    const width = Math.max(28, Math.min(opts.width, (ctx.termW?.() ?? opts.width) - 2));
-    const scrim = Box(
+    const width = Math.max(28, Math.min(opts.width, ctx.termW() - 2));
+    openModalScrim(
+      { rootAdd: ctx.rootAdd, stripSelectable: ctx.stripSelectable, uiStyle: ctx.uiStyle, colors: ctx.colors },
       {
         id: opts.id,
-        position: "absolute",
-        left: 0,
-        top: 0,
-        width: "100%",
-        height: "100%",
-        alignItems: "center",
-        paddingTop: Math.max(2, Math.round(ctx.termH() / (opts.paddingDiv ?? 3))),
         zIndex: opts.zIndex,
-        backgroundColor: RGBA.fromInts(0, 0, 0, 150),
-        onMouseDown: () => opts.onClose(),
+        panelWidth: width,
+        onClose: opts.onClose,
+        placement: { paddingTop: Math.max(2, Math.round(ctx.termH() / (opts.paddingDiv ?? 3))) },
       },
-      Box(
-        {
-          id: `${opts.id}-panel`,
-          width,
-          ...floatSurface(ctx.uiStyle(), ctx.colors(), ctx.colors().sidebarBg),
-          paddingTop: 1,
-          paddingBottom: 1,
-          flexDirection: "column",
-          onMouseDown: (ev: MouseEvent) => {
-            try {
-              ev.stopPropagation?.();
-            } catch {}
-          },
-        },
-        ...opts.rows(),
-      ),
+      ...opts.rows(),
     );
-    ctx.rootAdd(scrim);
-    ctx.stripSelectable();
   };
 
   const closeDialog = (id: string): void => {
@@ -142,32 +136,21 @@ export const makeDialogs = (ctx: DialogsCtx) => {
     scrim?.parent?.remove(scrim);
   };
 
-  // hover button used by the conflict + yes/no dialogs (identical builders)
-  const dialogBtn = (id: string, label: string, fg: string, onPick: () => void): ReturnType<typeof Box> => {
-    const setBg = (on: boolean) => {
-      const n = ctx.byId(id);
-      if (n) applySurface(n, btnSurface(ctx.uiStyle(), ctx.colors(), on, ctx.colors().sidebarBg));
-    };
-    return Box(
-      {
-        id,
-        height: 1,
-        flexGrow: 1,
-        flexDirection: "row",
-        justifyContent: "center",
-        ...btnSurface(ctx.uiStyle(), ctx.colors(), false, ctx.colors().sidebarBg),
-        onMouseDown: (ev: MouseEvent) => {
-          try {
-            ev.stopPropagation?.();
-          } catch {}
-          onPick();
-        },
-        // the one hover wiring (see ui-slots.hoverEvents) — move, not over
-        ...hoverEvents(setBg, ctx.setPointer),
+  // Hover button for conflict + yes/no dialogs. Paint stays here: hover
+  // repaints by id with the LIVE theme (same surface keyboard cursor uses).
+  const dialogBtn = (id: string, label: string, fg: string, onPick: () => void): ReturnType<typeof Box> =>
+    textButton({
+      id,
+      label,
+      fg,
+      onPick,
+      surface: btnSurface(ctx.uiStyle(), ctx.colors(), false, ctx.colors().sidebarBg),
+      paint: (on) => {
+        const n = ctx.byId(id);
+        if (n) applySurface(n, btnSurface(ctx.uiStyle(), ctx.colors(), on, ctx.colors().sidebarBg));
       },
-      Text({ content: label, fg }),
-    );
-  };
+      setPointer: ctx.setPointer,
+    });
 
   return { openDialog, closeDialog, dialogBtn };
 };
@@ -176,28 +159,24 @@ export const makeDialogs = (ctx: DialogsCtx) => {
 // State + promise plumbing live here; when the choice should apply to the
 // whole remaining batch ("…all") the policy is remembered until resetPolicy.
 
-export type ConflictChoice = "replace" | "keepBoth" | "skip";
-
 type ConflictCtx = {
   colors(): Theme;
   uiStyle(): UiStyle;
   byId(id: string): MaybeNode;
   drainIconQueue(): void | Promise<void>;
   // live terminal width: fixed-width modals clamp to termW-2 on narrow screens
-  termW?(): number;
+  termW(): number;
   // open/close orchestration + the dismiss-others policy live in ./floats
   floats: Floats;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
 };
 
 export const makeConflict = (dialogs: ReturnType<typeof makeDialogs>, ctx: ConflictCtx) => {
-  const { openDialog, closeDialog, dialogBtn } = dialogs;
+  const { openDialog, dialogBtn } = dialogs;
 
   const CONFLICT_W = 48;
   let conflictPolicy: ConflictChoice | null = null;
-  let conflictOpen = false;
   let conflictResolveFn: ((c: ConflictChoice) => void) | null = null;
   // keyboard cursor over the three primary choices (the "…all" row stays
   // mouse-only). Skip is the default so a stray Enter never replaces; esc
@@ -218,142 +197,147 @@ export const makeConflict = (dialogs: ReturnType<typeof makeDialogs>, ctx: Confl
 
   // ←/→ (the router's moveLeft/Right) move the cursor; openSelected activates.
   const moveFocus = (delta: number): void => {
-    if (!conflictOpen) return;
+    if (!panel.isOpen()) return;
     conflictFocus = (conflictFocus + delta + CONFLICT_CHOICES.length) % CONFLICT_CHOICES.length;
     paintFocus();
   };
   const submit = (): void => {
-    if (!conflictOpen) return;
+    if (!panel.isOpen()) return;
     closeConflict(CONFLICT_CHOICES[conflictFocus] ?? "skip");
-  };
-
-  // raw teardown — registered with floats at open time; a floats-initiated
-  // close (policy dismissal / replace) resolves a pending prompt as "skip"
-  const rawTeardown = (): void => {
-    const r = conflictResolveFn;
-    conflictResolveFn = null;
-    closeDialog("tfm-conflict");
-    conflictOpen = false;
-    // hovered buttons have no out (their nodes are gone) — restore here
-    ctx.setPointer?.("default");
-    r?.("skip");
   };
 
   const closeConflict = (c: ConflictChoice): void => {
     const r = conflictResolveFn;
     conflictResolveFn = null;
     r?.(c);
-    ctx.floats.close("conflict");
+    panel.close();
   };
 
-  const promptConflict = (destPath: string, remaining: number): Promise<ConflictChoice> =>
-    new Promise<ConflictChoice>((resolve) => {
-      // floats.open dismisses every other floating layer (menu, props, …) —
-      // the prompt must be the only thing on screen
-      ctx.floats.open("conflict", rawTeardown);
-      conflictOpen = true;
-      conflictFocus = 2;
-      conflictResolveFn = resolve;
-      const c = ctx.colors();
-      const W = Math.max(28, Math.min(CONFLICT_W, (ctx.termW?.() ?? CONFLICT_W) - 2));
-      const name = path.basename(destPath);
-      const parentName = path.basename(path.dirname(destPath)) || "/";
-      let bseq = 0;
-      const mkBtn = (label: string, onPick: () => void): ReturnType<typeof Box> =>
-        dialogBtn(`tfm-conflict-b${bseq++}`, label, c.white, onPick);
-      const pick = (choice: ConflictChoice, all?: ConflictChoice) => {
-        if (all) conflictPolicy = all;
-        closeConflict(choice);
-      };
-      // hard-sliced names used to truncate silently — same-prefix files in
-      // one folder were indistinguishable at the exact moment of choice
-      const ellipsize = (s: string, max: number): string =>
-        s.length > max ? `${s.slice(0, Math.max(0, max - 1))}…` : s;
-      const locationLine = ` an item called "${name}" already exists in ${parentName}`;
-      const rows: ReturnType<typeof Box>[] = [
-        Box(
-          { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
-          Text({ id: "tfm-conflict-title", content: ` Replace "${ellipsize(name, W - 14)}"?`, fg: c.accent }),
-        ),
-        Box(
-          { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
-          Text({ id: "tfm-conflict-div", content: ` ${"~".repeat(W - 2)}`, fg: c.divider }),
-        ),
-        Box(
-          { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
-          Text({
-            id: "tfm-conflict-loc",
-            content: ellipsize(locationLine, W - 1),
-            fg: c.sidebarFgMuted,
-          }),
-        ),
-        Box({ height: 1 }),
-        Box(
-          { width: "100%", height: 1, flexDirection: "row", columnGap: 1, paddingLeft: 1, paddingRight: 1 },
-          mkBtn("[ Replace ]", () => pick("replace")),
-          mkBtn("[ Keep both ]", () => pick("keepBoth")),
-          mkBtn("[ Skip ]", () => pick("skip")),
-        ),
-      ];
-      if (remaining > 0) {
-        rows.push(
+  type ConflictOpen = { destPath: string; remaining: number; resolve: (choice: ConflictChoice) => void };
+
+  // lifecycle (open flag, scrim removal, pointer restore) lives in the shared
+  // panel factory; a floats-initiated close (policy dismissal / replace)
+  // settles the pending prompt as "skip" instead of leaving the awaiter hanging
+  const panel = makeFloatPanel<ConflictOpen, void>(
+    { floats: ctx.floats, byId: ctx.byId, uiStyle: ctx.uiStyle, colors: ctx.colors, setPointer: ctx.setPointer },
+    {
+      kind: "conflict",
+      id: "tfm-conflict",
+      surfaceId: "tfm-conflict-panel",
+      onClose: () => {
+        const r = conflictResolveFn;
+        conflictResolveFn = null;
+        r?.("skip");
+      },
+      mount: ({ destPath, remaining, resolve }) => {
+        conflictFocus = 2;
+        conflictResolveFn = resolve;
+        const c = ctx.colors();
+        const W = Math.max(28, Math.min(CONFLICT_W, ctx.termW() - 2));
+        const name = path.basename(destPath);
+        const parentName = path.basename(path.dirname(destPath)) || "/";
+        let bseq = 0;
+        const mkBtn = (label: string, onPick: () => void): ReturnType<typeof Box> =>
+          dialogBtn(`tfm-conflict-b${bseq++}`, label, c.white, onPick);
+        const pick = (choice: ConflictChoice, all?: ConflictChoice) => {
+          if (all) conflictPolicy = all;
+          closeConflict(choice);
+        };
+        // hard-sliced names used to truncate silently — same-prefix files in
+        // one folder were indistinguishable at the exact moment of choice
+        const ellipsize = (s: string, max: number): string => fit(s, max);
+        const locationLine = ` an item called "${name}" already exists in ${parentName}`;
+        const rows: ReturnType<typeof Box>[] = [
+          Box(
+            { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
+            Text({ id: "tfm-conflict-title", content: ` Replace "${ellipsize(name, W - 14)}"?`, fg: c.accent }),
+          ),
+          Box(
+            { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
+            Text({ id: "tfm-conflict-div", content: ` ${dividerRow("~", W)}`, fg: c.divider }),
+          ),
+          Box(
+            { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
+            Text({
+              id: "tfm-conflict-loc",
+              content: ellipsize(locationLine, W - 1),
+              fg: c.sidebarFgMuted,
+            }),
+          ),
           Box({ height: 1 }),
           Box(
             { width: "100%", height: 1, flexDirection: "row", columnGap: 1, paddingLeft: 1, paddingRight: 1 },
-            mkBtn("[ Replace all ]", () => pick("replace", "replace")),
-            mkBtn("[ Keep both all ]", () => pick("keepBoth", "keepBoth")),
-            mkBtn("[ Skip rest ]", () => pick("skip", "skip")),
+            mkBtn("[ Replace ]", () => pick("replace")),
+            mkBtn("[ Keep both ]", () => pick("keepBoth")),
+            mkBtn("[ Skip ]", () => pick("skip")),
           ),
-        );
-      }
-      openDialog({
-        id: "tfm-conflict",
-        zIndex: FLOAT_Z.conflict,
-        width: W,
-        rows: () => rows,
-        onClose: () => closeConflict("skip"),
-      });
-      void ctx.drainIconQueue();
-      queueMicrotask(paintFocus);
+        ];
+        if (remaining > 0) {
+          rows.push(
+            Box({ height: 1 }),
+            Box(
+              { width: "100%", height: 1, flexDirection: "row", columnGap: 1, paddingLeft: 1, paddingRight: 1 },
+              mkBtn("[ Replace all ]", () => pick("replace", "replace")),
+              mkBtn("[ Keep both all ]", () => pick("keepBoth", "keepBoth")),
+              mkBtn("[ Skip rest ]", () => pick("skip", "skip")),
+            ),
+          );
+        }
+        openDialog({
+          id: "tfm-conflict",
+          zIndex: FLOAT_Z.conflict,
+          width: W,
+          rows: () => rows,
+          onClose: () => closeConflict("skip"),
+        });
+        void ctx.drainIconQueue();
+
+        queueMicrotask(paintFocus);
+      },
+    },
+  );
+
+  const promptConflict = (destPath: string, remaining: number): Promise<ConflictChoice> =>
+    new Promise<ConflictChoice>((resolve) => {
+      // floats.open (inside the factory) dismisses every other floating layer
+      // (menu, props, …) — the prompt must be the only thing on screen
+      panel.open({ destPath, remaining, resolve });
     });
 
   // theme-switch repaint while open: panel + texts by id, buttons back to
   // rest (hover repaints live on the next mouse move). No rebuild — the
   // pending promise + remembered policy survive.
   const repaintConflict = (): void => {
-    if (!conflictOpen) return;
-    const c = ctx.colors();
-    try {
-      const panel = ctx.byId("tfm-conflict");
-      if (panel) applySurface(panel, floatSurface(ctx.uiStyle(), c, c.sidebarBg));
-    } catch {}
-    const setFg = (id: string, fg: string): void => {
-      try {
-        const n = ctx.byId(id);
-        if (n) n.fg = fg;
-      } catch {}
-    };
-    setFg("tfm-conflict-title", c.accent);
-    setFg("tfm-conflict-div", c.divider);
-    setFg("tfm-conflict-loc", c.sidebarFgMuted);
-    // 3 buttons, 6 with the …all row — loop the id space, skip the missing
-    for (let i = 0; i < 8; i++) {
-      try {
-        const btn = ctx.byId(`tfm-conflict-b${i}`);
-        if (!btn) continue;
-        applySurface(btn, btnSurface(ctx.uiStyle(), c, false, c.sidebarBg));
-        const label = btn.getChildren?.()?.[0];
-        if (label) label.fg = c.white;
-      } catch {}
-    }
-    // the keyboard cursor survives the repaint (mouse hover repaints live)
-    paintFocus();
+    panel.repaint(() => {
+      const c = ctx.colors();
+      const setFg = (id: string, fg: string): void => {
+        try {
+          const n = ctx.byId(id);
+          if (n) n.fg = fg;
+        } catch {}
+      };
+      setFg("tfm-conflict-title", c.accent);
+      setFg("tfm-conflict-div", c.divider);
+      setFg("tfm-conflict-loc", c.sidebarFgMuted);
+      // 3 buttons, 6 with the …all row — loop the id space, skip the missing
+      for (let i = 0; i < 8; i++) {
+        try {
+          const btn = ctx.byId(`tfm-conflict-b${i}`);
+          if (!btn) continue;
+          applySurface(btn, btnSurface(ctx.uiStyle(), c, false, c.sidebarBg));
+          const label = btn.getChildren?.()?.[0];
+          if (label) label.fg = c.white;
+        } catch {}
+      }
+      // the keyboard cursor survives the repaint (mouse hover repaints live)
+      paintFocus();
+    });
   };
 
   return {
     promptConflict,
     closeConflict,
-    isOpen: (): boolean => conflictOpen,
+    isOpen: (): boolean => panel.isOpen(),
     repaint: repaintConflict,
     moveFocus,
     submit,
@@ -373,7 +357,7 @@ type YesNoCtx = {
   uiStyle(): UiStyle;
   byId(id: string): MaybeNode;
   // live terminal width: fixed-width modals clamp to termW-2 on narrow screens
-  termW?(): number;
+  termW(): number;
   // NO readiness gate: a dialog mounts on the renderer root, which exists for
   // the renderer's whole life. The old `canOpen: () => !!renderer.resolution`
   // wiring only became true once the terminal answered OpenTUI's pixel-size
@@ -384,8 +368,7 @@ type YesNoCtx = {
   // open/close orchestration + the dismiss-others policy live in ./floats
   floats: Floats;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
 };
 
 const YESNO_W = 48;
@@ -435,9 +418,8 @@ export const wrapYesNoMessage = (message: string, width: number = YESNO_W): stri
 };
 
 export const makeYesNo = (dialogs: ReturnType<typeof makeDialogs>, ctx: YesNoCtx) => {
-  const { openDialog, closeDialog, dialogBtn } = dialogs;
+  const { openDialog, dialogBtn } = dialogs;
 
-  let open = false;
   // danger flag of the pending confirm (drives the message fg on repaint)
   let lastDanger = false;
   // keyboard cursor over the two buttons (0 = No, 1 = Yes label). Defaults to
@@ -445,17 +427,69 @@ export const makeYesNo = (dialogs: ReturnType<typeof makeDialogs>, ctx: YesNoCtx
   let focusIdx = 0;
   let pendingYes: (() => void) | null = null;
 
-  // raw teardown — registered with floats at open time
-  const rawClose = (): void => {
-    closeDialog("tfm-yesno");
-    open = false;
-    pendingYes = null;
-    // hovered buttons have no out (their nodes are gone) — restore here
-    ctx.setPointer?.("default");
-  };
+  type YesNoOpen = { message: string; yesLabel: string; onYes: () => void; danger: boolean };
+
+  // lifecycle (open flag, scrim removal, pointer restore) lives in the shared
+  // panel factory; the teardown drops the pending confirm
+  const panel = makeFloatPanel<YesNoOpen, void>(
+    { floats: ctx.floats, byId: ctx.byId, uiStyle: ctx.uiStyle, colors: ctx.colors, setPointer: ctx.setPointer },
+    {
+      kind: "yesno",
+      id: "tfm-yesno",
+      surfaceId: "tfm-yesno-panel",
+      onClose: () => {
+        pendingYes = null;
+      },
+      mount: ({ message, yesLabel, onYes, danger }) => {
+        focusIdx = 0;
+        pendingYes = onYes;
+        lastDanger = danger;
+        const c = ctx.colors();
+        const yesFg = danger ? c.ansi1 : c.accent;
+        const W = Math.max(28, Math.min(YESNO_W, ctx.termW() - 2));
+        let bseq = 0;
+        const mkBtn = (label: string, fg: string, onPick: () => void): ReturnType<typeof Box> =>
+          dialogBtn(`tfm-yesno-b${bseq++}`, label, fg, onPick);
+        const msgLines = wrapYesNoMessage(message, W - 2);
+        openDialog({
+          id: "tfm-yesno",
+          zIndex: FLOAT_Z.yesno,
+          width: W,
+          rows: () => [
+            Box(
+              { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
+              Text({ id: "tfm-yesno-msg", content: ` ${msgLines[0] ?? ""}`, fg: yesFg }),
+            ),
+            ...(msgLines.length > 1
+              ? [
+                  Box(
+                    { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
+                    Text({ id: "tfm-yesno-msg2", content: ` ${msgLines[1] ?? ""}`, fg: yesFg }),
+                  ),
+                ]
+              : []),
+            Box(
+              { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
+              Text({ id: "tfm-yesno-div", content: ` ${dividerRow("~", W)}`, fg: c.divider }),
+            ),
+            Box({ height: 1 }),
+            Box(
+              { width: "100%", height: 1, flexDirection: "row", columnGap: 1, paddingLeft: 1, paddingRight: 1 },
+              mkBtn("[ No ]", c.white, () => close()),
+              mkBtn(`[ ${yesLabel} ]`, yesFg, () => {
+                close();
+                onYes();
+              }),
+            ),
+          ],
+          onClose: () => close(),
+        });
+      },
+    },
+  );
 
   const close = (): void => {
-    ctx.floats.close("yesno");
+    panel.close();
   };
 
   // keyboard cursor paint — same surface dialogBtn's hover uses, by id
@@ -472,13 +506,13 @@ export const makeYesNo = (dialogs: ReturnType<typeof makeDialogs>, ctx: YesNoCtx
   // arrows move the cursor between No/Yes; submit activates the focused one.
   // Focus defaults to No so a stray Enter never confirms a destructive op.
   const moveFocus = (delta: number): void => {
-    if (!open) return;
+    if (!panel.isOpen()) return;
     focusIdx = (focusIdx + delta + 2) % 2;
     paintFocus();
   };
 
   const submit = (): void => {
-    if (!open) return;
+    if (!panel.isOpen()) return;
     if (focusIdx === 1) {
       const cb = pendingYes;
       close();
@@ -489,78 +523,39 @@ export const makeYesNo = (dialogs: ReturnType<typeof makeDialogs>, ctx: YesNoCtx
   };
 
   const confirm = (message: string, yesLabel: string, onYes: () => void, danger = false): boolean => {
-    if (open) return false;
-    ctx.floats.open("yesno", rawClose);
-    open = true;
-    focusIdx = 0;
-    pendingYes = onYes;
-    lastDanger = danger;
-    const c = ctx.colors();
-    const yesFg = danger ? c.ansi1 : c.accent;
-    const W = Math.max(28, Math.min(YESNO_W, (ctx.termW?.() ?? YESNO_W) - 2));
-    let bseq = 0;
-    const mkBtn = (label: string, fg: string, onPick: () => void): ReturnType<typeof Box> =>
-      dialogBtn(`tfm-yesno-b${bseq++}`, label, fg, onPick);
-    const msgLines = wrapYesNoMessage(message, W - 2);
-    openDialog({
-      id: "tfm-yesno",
-      zIndex: FLOAT_Z.yesno,
-      width: W,
-      rows: () => [
-        Box(
-          { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
-          Text({ id: "tfm-yesno-msg", content: ` ${msgLines[0] ?? ""}`, fg: yesFg }),
-        ),
-        ...(msgLines.length > 1
-          ? [
-              Box(
-                { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
-                Text({ id: "tfm-yesno-msg2", content: ` ${msgLines[1] ?? ""}`, fg: yesFg }),
-              ),
-            ]
-          : []),
-        Box(
-          { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
-          Text({ id: "tfm-yesno-div", content: ` ${"~".repeat(W - 2)}`, fg: c.divider }),
-        ),
-        Box({ height: 1 }),
-        Box(
-          { width: "100%", height: 1, flexDirection: "row", columnGap: 1, paddingLeft: 1, paddingRight: 1 },
-          mkBtn("[ No ]", c.white, () => close()),
-          mkBtn(`[ ${yesLabel} ]`, yesFg, () => {
-            close();
-            onYes();
-          }),
-        ),
-      ],
-      onClose: () => close(),
-    });
+    // one confirm at a time: a second request is refused, never stacked
+    if (panel.isOpen()) return false;
+    panel.open({ message, yesLabel, onYes, danger });
     return true;
   };
 
   // theme-switch repaint while open: panel + texts by id, buttons through
   // the live focus paint. No rebuild — the pending confirm + cursor survive.
   const repaintYesNo = (): void => {
-    if (!open) return;
-    const c = ctx.colors();
-    try {
-      const panel = ctx.byId("tfm-yesno");
-      if (panel) applySurface(panel, floatSurface(ctx.uiStyle(), c, c.sidebarBg));
-    } catch {}
-    for (const id of ["tfm-yesno-msg", "tfm-yesno-msg2"]) {
+    panel.repaint(() => {
+      const c = ctx.colors();
+      for (const id of ["tfm-yesno-msg", "tfm-yesno-msg2"]) {
+        try {
+          const msg = ctx.byId(id);
+          if (msg) msg.fg = lastDanger ? c.ansi1 : c.accent;
+        } catch {}
+      }
       try {
-        const msg = ctx.byId(id);
-        if (msg) msg.fg = lastDanger ? c.ansi1 : c.accent;
+        const div = ctx.byId("tfm-yesno-div");
+        if (div) div.fg = c.divider;
       } catch {}
-    }
-    try {
-      const div = ctx.byId("tfm-yesno-div");
-      if (div) div.fg = c.divider;
-    } catch {}
-    try {
-      paintFocus();
-    } catch {}
+      try {
+        paintFocus();
+      } catch {}
+      // button labels carry baked fg (no ids) — repaint them like conflict
+      for (let i = 0; i < 2; i++) {
+        try {
+          const label = ctx.byId(`tfm-yesno-b${i}`)?.getChildren?.()?.[0];
+          if (label) label.fg = i === 0 ? c.white : lastDanger ? c.ansi1 : c.accent;
+        } catch {}
+      }
+    });
   };
 
-  return { confirm, close, isOpen: (): boolean => open, repaint: repaintYesNo, moveFocus, submit };
+  return { confirm, close, isOpen: (): boolean => panel.isOpen(), repaint: repaintYesNo, moveFocus, submit };
 };

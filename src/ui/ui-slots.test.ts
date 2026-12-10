@@ -11,6 +11,7 @@ import {
   isFloatRootId,
   makePointerSetter,
   makeSlots,
+  textButton,
   thumbImageFit,
   thumbJobRank,
   type SlotsCtx,
@@ -69,11 +70,15 @@ const makeHarness = () => {
     uiStyle: () => "solid",
     iconsMode: () => "opaque",
     iconStyle: () => iconStyle,
+    thumbnailFit: () => "fit",
+    transparentForce: () => false,
+    transparentBg: () => (ttyMode ? "off" : "off"),
     iconCells: () => 3,
     modalOpen: () => modalUp,
     glyphFor: (name) => (iconStyle === "outline" ? `O:${name}` : "F"),
     isTtyMode: () => ttyMode,
     forceGlyph: () => forceGlyph,
+    setPointer: () => {},
   };
   const slots = makeSlots(ctx);
 
@@ -496,7 +501,9 @@ describe("thumbnail mount", () => {
       colors: () => ({ bg: BG, sidebarFgMuted: FG, sidebarBg: BG, hoverBg: BG, white: "#fff" }) as unknown as Theme,
       uiStyle: () => "solid",
       iconsMode: () => "opaque",
+      iconStyle: () => "filled",
       thumbnailFit: fit,
+      transparentForce: () => false,
       transparentBg,
       iconCells: () => 4,
       modalOpen: () => false,
@@ -839,6 +846,51 @@ describe("thumbnail mount", () => {
     expect(slotPointers).toEqual(["pointer", "default"]);
   });
 
+  test("textButton paints + pointer on hover, clicks pick; no-paint variant pointer-only", async () => {
+    const paints: boolean[] = [];
+    const before = slotPointers.length;
+    let picks = 0;
+    t.renderer.root.add(
+      textButton({
+        id: "test-text-btn",
+        label: "[ OK ]",
+        fg: "#ffffff",
+        onPick: () => picks++,
+        paint: (on) => paints.push(on),
+        setPointer: (s) => void slotPointers.push(s),
+      }) as never,
+    );
+    t.renderer.root.add(
+      textButton({
+        id: "test-text-btn-plain",
+        label: "Cancel",
+        fg: "#ffffff",
+        onPick: () => {},
+        setPointer: (s) => void slotPointers.push(s),
+      }) as never,
+    );
+    await t.renderOnce();
+    const fire = (id: string, type: string) =>
+      (t.renderer.root.findDescendantById(id) as any)?.processMouseEvent({
+        type,
+        button: 0,
+        x: 0,
+        y: 0,
+        modifiers: { shift: false, alt: false, ctrl: false },
+      });
+    const btn = t.renderer.root.findDescendantById("test-text-btn") as any;
+    expect((btn.getChildren()[0] as any).content.chunks[0].text).toEqual("[ OK ]");
+    fire("test-text-btn", "move");
+    fire("test-text-btn", "move");
+    expect(paints).toEqual([true]);
+    fire("test-text-btn", "out");
+    fire("test-text-btn-plain", "move");
+    expect(paints).toEqual([true, false]);
+    expect(slotPointers.slice(before)).toEqual(["pointer", "default", "pointer"]);
+    fire("test-text-btn", "down");
+    expect(picks).toEqual(1);
+  });
+
   // The terminal pane's X sits on a transparent header under transparent-bg
   // force, but its 3-wide wrapper kept a baked sidebarBg fill — the raster
   // covers only 2 cells, so the padding cell painted one opaque square.
@@ -850,8 +902,12 @@ describe("thumbnail mount", () => {
         colors: () => ({ bg: BG, sidebarFgMuted: FG, sidebarBg: BG, hoverBg: BG, white: "#fff" }) as unknown as Theme,
         uiStyle: () => "solid",
         iconsMode: () => "opaque",
+        iconStyle: () => "filled",
+        thumbnailFit: () => "fit",
         transparentForce: () => force,
+        transparentBg: () => (force ? "force" : "off"),
         iconCells: () => 4,
+        setPointer: () => {},
         modalOpen: () => false,
         glyphFor: () => "F",
         isTtyMode: () => false,
@@ -879,8 +935,12 @@ describe("thumbnail mount", () => {
       colors: () => ({ bg: BG, sidebarFgMuted: FG, sidebarBg: BG, hoverBg: BG, white: "#fff" }) as unknown as Theme,
       uiStyle: () => "solid",
       iconsMode: () => "opaque",
+      iconStyle: () => "filled",
+      thumbnailFit: () => "fit",
       transparentForce: () => true,
+      transparentBg: () => "force",
       iconCells: () => 4,
+      setPointer: () => {},
       modalOpen: () => false,
       glyphFor: () => "F",
       isTtyMode: () => false,

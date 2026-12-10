@@ -28,6 +28,7 @@ const stubCtx = (over: Partial<ProgressCtx> = {}): { ctx: ProgressCtx; calls: st
     makeIconSlot: () => ({ el: {}, slotId: "tfm-icon-test", spec: {} }) as unknown as IconSlotHandle,
     setIconState: () => false,
     drainIconQueue: () => {},
+    setPointer: () => {},
     // shell belongs to ./notify — the stub hands out closable handles
     notifySticky: (_children: any[], _opts?: { width?: number; height?: number }) => {
       calls.push("sticky:show");

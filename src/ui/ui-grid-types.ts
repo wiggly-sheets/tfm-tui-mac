@@ -44,7 +44,9 @@ export type GridRendererCtx = {
   state: GridState;
   searchQuery(): string;
   // [ui] recursive-search: type-to-search walks the subtree (fd/walk) instead
-  // of filtering the open dir; test seam injects a fake backend
+  // of filtering the open dir; test seam injects a fake backend. Required on
+  // GridCtx (wiring/grid supplies the real fs/search backend); optional here
+  // only so the columns renderer's loose ctx need not carry it.
   recursiveSearch(): boolean;
   searchTree?(root: string, query: string, opts?: { hidden?: boolean; signal?: AbortSignal }): Promise<Entry[]>;
   pathEditMode(): boolean;
@@ -67,7 +69,7 @@ export type GridRendererCtx = {
   // raster or a bare glyph without the listing changing, so without this the
   // rebuild early-outs and a graphics-mode toggle visibly does nothing until
   // restart. Deliberately OUT of contentSigOf: a mode flip rebuilds silently
-  // instead of replaying the intro cascade. Optional so test fakes keep working.
+  // instead of replaying the intro cascade.
   rasterSig?(): string;
   // transparent-bg force: empty/loading panes clear their fill so the terminal
   // shows through (tile fills clear via selection.setTileVisual). Optional so
@@ -99,7 +101,8 @@ export type GridRendererCtx = {
   // blank grid); optional so test fakes keep working, wiring passes dlog
   log?(msg: string): void;
   // clock for the play-cooldown gate (tests drive a virtual one); production
-  // reads wall time. Optional so existing fakes keep working.
+  // reads wall time. Required on GridCtx (wiring/grid supplies Date.now);
+  // optional here only for the columns renderer's loose ctx.
   now?(): number;
   // animate the freshly built tiles/rows in ([ui] file-animation); no-op on
   // "off". `inner` is the single container node slide animates; passing an
@@ -123,7 +126,8 @@ export type GridRendererCtx = {
   // grid is windowed — syncWindow only runs on windowed builds.
   // [ui] file-animation-scroll-reveal-delay-ms: settle window before the
   // reveal plays (0 = play every notch, like before). Virtual-clock seam:
-  // tests drive `sched`, production uses real timers.
+  // tests drive `sched`, production uses real timers. Required on GridCtx
+  // (wiring/grid supplies globalThis); optional here for columns' loose ctx.
   fileAnimScrollRevealDelayMs?(): number;
   sched?: Scheduler;
   // [ui] windowed-grid: build only the visible row window (± overscan) and
@@ -142,23 +146,24 @@ export type GridRendererCtx = {
   listingsCacheTtlMs?(): number;
   // [ui] loading-delay-ms: how long a listing may take before the pane swaps
   // to a "loading…" placeholder instead of keeping the PREVIOUS folder's tiles
-  // on screen (0 = swap immediately, large = never). Absent = feature off, so
-  // existing test fakes keep the old "old tiles stay until the new listing
-  // lands" behavior.
+  // on screen (0 = swap immediately, large = never). Required on GridCtx
+  // (wiring/grid always supplies the config value; absence would silently
+  // disable the placeholder). Optional here only for columns' loose ctx.
   loadingDelayMs?(): number;
   // linux console: ASCII spinner frames instead of braille (the console font
-  // has no braille block). Optional so test fakes keep working.
+  // has no braille block).
   isTtyMode?(): boolean;
   // selection module + mouse handlers
   selection: Selection;
   entryMouseHandlers(entry: Entry, key: string, idx: number): TileMouseHandlers;
   isCutKey(key: string): boolean;
-  // open a file by path (columns view's Enter on a file). Absent = files
-  // can't be launched from the columns renderer (older fakes keep working).
+  // open a file by path (columns view's Enter on a file). Columns-only seam:
+  // the grid renderer never reads it, so it stays off GridCtx; wiring/grid's
+  // columns site always supplies it. Absent = files can't launch from columns.
   openFileDefault?(p: string): void;
   // navigate a directory through the app nav (history push, tab-sync,
-  // sync-browsing follow, plugin navigate event). Absent = onNavigate is a no-op
-  // (older fakes keep working).
+  // sync-browsing follow, plugin navigate event). Columns-only seam, same as
+  // openFileDefault above. Absent = onNavigate is a no-op in columns fakes.
   navigate?(dir: string): void;
   // misc hooks
   waitForResolution(): Promise<void>;
@@ -170,3 +175,37 @@ export type GridRendererCtx = {
   // off: a test fake keeps the plain listing, and archives open as files.
   archive?: ArchiveBrowseCtx;
 };
+
+// The ctx the GRID renderer actually runs on: every seam wiring/grid always
+// supplies. Declared as an intersection (not by tightening GridRendererCtx)
+// because the columns renderer shares this contract and reads only a few of
+// the seams — its test fakes keep the looser GridRendererCtx. Use this type
+// in ui-grid / ui-grid-rows so the production context is checked for
+// completeness.
+export type GridCtx = GridRendererCtx &
+  Required<
+    Pick<
+      GridRendererCtx,
+      | "hoverLiftOpts"
+      | "rasterSig"
+      | "transparentForce"
+      | "availW"
+      | "tileIdPrefix"
+      | "setTextOnId"
+      | "log"
+      | "fileAnimScrollRevealDelayMs"
+      | "windowedGrid"
+      | "isRenaming"
+      | "listingsCache"
+      | "listingsCacheStats"
+      | "listingsCacheTtlMs"
+      | "isTtyMode"
+      | "isActive"
+      | "dimInactivePanes"
+      | "archive"
+      | "searchTree"
+      | "now"
+      | "sched"
+      | "loadingDelayMs"
+    >
+  >;

@@ -3,6 +3,15 @@ import path from "node:path";
 import { destroyChildren } from "../lib/uiutil";
 import { fsErrText } from "../fs/fsutil";
 import { applySurface, type UiStyle } from "./style";
+import {
+  hexToRgb16,
+  pasteDroppedPaths,
+  promptClickArrows,
+  ptyScreenState,
+  shellQuotePaths,
+  terminalProbeReply,
+  type PtyScreenState,
+} from "../lib/vt-sequence";
 import { gridDrag } from "../input/grid-input";
 import type { Theme } from "../config/config";
 import type { NotifyLevel } from "../lib/notify-level";
@@ -95,115 +104,18 @@ const ANSI_KEYS = [
   "ansi15",
 ] as const;
 
-// "#rrggbb" -> xterm "rgb:RRRR/GGGG/BBBB" (8-bit channel doubled to 16-bit)
-export const hexToRgb16 = (hex: string): string => {
-  const b = (/^#?([0-9a-f]{6})$/i.exec(hex.trim()) ?? ["", "ffffff"])[1];
-  const ch = (i: number) => `${b.slice(i, i + 2)}${b.slice(i, i + 2)}`;
-  return `${ch(0)}/${ch(2)}/${ch(4)}`;
-};
-
-// fish waits up to 10s for a Primary Device Attribute reply the embedded VT
-// never sends (boot stalls with a "could not read response" warning). Answer
-// the common probes inline; sequences may split across chunks, hence the tail.
-export const terminalProbeReply = (buf: string): { resp: string; tail: string } => {
-  let resp = "";
-  // VT probe sequences are literal control bytes by nature (biome-ignore below)
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: ESC is the byte terminals send
-  if (/\x1b\[[0-9]*c/.test(buf)) resp += "\x1b[?62;1;2;6;9;15;22c"; // DA1 (tmux-style vt320)
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: ESC is the byte terminals send
-  if (/\x1b\[>[0-9]*c/.test(buf)) resp += "\x1b[>0;0;0c"; // secondary DA
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: ESC is the byte terminals send
-  if (/\x1b\[5n/.test(buf)) resp += "\x1b[0n"; // device status OK
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: partial-ESC tail detection
-  const tail = /(?:\x1b|\x1b\[|\x1b\[>)[0-9=>]*$/.test(buf) ? buf.slice(-8) : "";
-  return { resp, tail };
-};
-
-// XTSHIFTESCAPE (CSI > Ps s): ask the terminal (kitty, ghostty, xterm) to
-// forward shift+click while tfm owns the mouse, release on quit. The final
-// byte MUST be `s` — `n` is silently ignored. Terminals that don't know the
-// sequence ignore it; alt+click is the universal fallback.
-export const xtShiftEscapeFrame = (enable: boolean): string => (enable ? "\x1b[>1s" : "\x1b[>0s");
-
-// kitty graphics delete-all (`a=d` bare deletes every visible placement,
-// `d=A` also frees the image data — spec "Deleting images"). Restart-gated
-// boot cleanup: a restart child can't know the waiting parent's placement IDs
-// (deletes are per-ID), and placements live in the terminal, NOT the
-// alt-screen, so the parent's thumbnails would ghost under the child's fresh
-// ones without this. Terminals without graphics support ignore the APC.
-export const kittyDeleteAllImages = (): string => "\x1b_Ga=d,d=A\x1b\\";
-
-// single-quote a path for shell input; embedded quotes use the '\'' idiom,
-// which survives every POSIX shell
-const shellQuotePath = (p: string): string => `'${p.replace(/'/g, `'\\''`)}'`;
-export const shellQuotePaths = (paths: string[]): string => paths.map(shellQuotePath).join(" ");
-
-export type TermDropSink = {
-  ptyWrite(s: string): void;
-  focusTerm(): void;
-  finishDrag(): void;
-  paintCue(hot: boolean): void;
-  log(msg: string): void;
-};
-
-// drop→terminal semantics: paste shell-quoted paths with a trailing space (no
-// newline — the command stays editable, like GNOME Terminal's file drop) and
-// focus the pane. Drag cleanup + cue reset run even on an empty payload so a
-// stray release never leaves stale drag state behind. Returns true when text
-// actually reached the PTY.
-export const pasteDroppedPaths = (paths: string[] | null | undefined, sink: TermDropSink): boolean => {
-  sink.finishDrag();
-  sink.paintCue(false);
-  if (!paths?.length) return false;
-  sink.ptyWrite(`${shellQuotePaths(paths)} `);
-  sink.focusTerm();
-  sink.log(`term drop n=${paths.length}`);
-  return true;
-};
-
-// --- Prompt-click bridge ---
-// fish never enables mouse reporting; prompt clicks only work in terminals
-// that implement kitty's OSC 133 click_events (which OpenTUI's VT does not).
-// tfm bridges the common case itself: a left click on the cursor's row is
-// translated into forward/backward-char arrows, clamped to the line text.
-// Only valid while the inner program has NO mouse mode and NO alt screen —
-// those apps receive real mouse bytes instead.
-
-type PtyScreenState = { mouse: boolean; alt: boolean };
-
-// scan PTY output for DECSET/DECRST 1000/1002/1003 (mouse reporting) and 1049
-// (alt screen). Sequences may split across chunks — the caller carries `tail`.
-export const ptyScreenState = (chunk: string, prev: PtyScreenState): { state: PtyScreenState; tail: string } => {
-  const state = { ...prev };
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: DECSET sequences are literal control bytes
-  const re = /\x1b\[\?(1000|1002|1003|1049)(h|l)/g;
-  let m: RegExpExecArray | null;
-  // biome-ignore lint/suspicious/noAssignInExpressions: classic exec-loop idiom
-  while ((m = re.exec(chunk))) {
-    const on = m[2] === "h";
-    if (m[1] === "1049") state.alt = on;
-    else state.mouse = on;
-  }
-  return { state, tail: chunk.slice(-8) };
-};
-
-// same-row prompt click → arrow bytes; null when the click lands on another
-// row (fish can't move between lines either), on the cursor cell, or past the
-// line end (that would accept autosuggestion characters)
-export const promptClickArrows = (
-  cursorX: number,
-  cursorRow: number,
-  clickX: number,
-  clickRow: number,
-  lineText: string,
-): string | null => {
-  if (clickRow !== cursorRow || clickX === cursorX) return null;
-  const lastTextCol = Math.max(0, lineText.trimEnd().length - 1);
-  const target = Math.min(clickX, lastTextCol);
-  const dx = target - cursorX;
-  if (dx === 0) return null;
-  return (dx > 0 ? "\x1b[C" : "\x1b[D").repeat(Math.min(Math.abs(dx), 200));
-};
+// Re-export VT protocol helpers for existing importers (compat).
+export {
+  hexToRgb16,
+  terminalProbeReply,
+  xtShiftEscapeFrame,
+  kittyDeleteAllImages,
+  shellQuotePaths,
+  pasteDroppedPaths,
+  ptyScreenState,
+  promptClickArrows,
+} from "../lib/vt-sequence";
+export type { PtyScreenState, TermDropSink } from "../lib/vt-sequence";
 
 export const makeTerminal = (ctx: TermCtx) => {
   let term: EmbeddedTerminalRenderable | null = null;

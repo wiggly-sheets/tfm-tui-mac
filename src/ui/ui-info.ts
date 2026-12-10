@@ -1,10 +1,11 @@
 import { Box, Text } from "@opentui/core";
-import { lstatSync, type Stats } from "node:fs";
+import { lstatPath } from "../fs/starred";
 import { destroyChildren, debounced, type Scheduler } from "../lib/uiutil";
 import { dirWalkStats, inodeKey } from "../fs/propsinfo";
 import { type InfoRow, type InfoSelection, infoRows } from "../fs/info-model";
 import type { Theme } from "../config/config";
 import type { MaybeNode } from "../lib/node-like";
+import { fit } from "./style";
 import type { SelTileRef } from "../input/selection";
 
 // --- Info sidebar (toggleable right pane): a live read-out of the ACTIVE
@@ -52,7 +53,7 @@ export const makeInfoSidebar = (ctx: InfoCtx) => {
         Box(
           { width: "100%", height: 1, flexDirection: "row" },
           Text({ content: ` ${r.label}`.padEnd(LABEL_W), fg: colors.sidebarFgMuted }),
-          Text({ content: v.length > max ? `${v.slice(0, max - 1)}…` : v, fg: colors.white }),
+          Text({ content: fit(v, max), fg: colors.white }),
         ),
       );
     }
@@ -82,12 +83,10 @@ export const makeInfoSidebar = (ctx: InfoCtx) => {
     const seen = new Set<string>();
     for (const it of selected) {
       let isDir = it.isDir;
-      let lst: Stats | null = null;
+      let lst: ReturnType<typeof lstatPath> = null;
       if (!isDir) {
-        try {
-          lst = lstatSync(it.path);
-          isDir = lst.isDirectory();
-        } catch {}
+        lst = lstatPath(it.path);
+        if (lst) isDir = lst.isDirectory();
       }
       if (isDir) {
         dirPaths.push(it.path);
@@ -148,12 +147,10 @@ export const makeInfoSidebar = (ctx: InfoCtx) => {
       return;
     }
 
-    let st: Stats | null = null;
-    try {
-      // on-disk identity: a symlink reports its own bytes, never the target's
-      // (matches the properties dialog and the status bar)
-      st = lstatSync(single);
-    } catch {
+    // on-disk identity: a symlink reports its own bytes, never the target's
+    // (matches the properties dialog and the status bar)
+    const st = lstatPath(single);
+    if (!st) {
       destroyChildren(pane);
       pane.add(Text({ content: "source gone", fg: colors.sidebarFgMuted }));
       return;

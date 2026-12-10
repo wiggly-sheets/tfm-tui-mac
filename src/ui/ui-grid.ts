@@ -9,19 +9,19 @@
 import path from "node:path";
 import { compareEntries, fillStatsInto, listDir, type Entry } from "../fs/listing";
 import { archiveBreadcrumb, archiveUri, buildArchiveTree, listArchiveDir, parseArchiveUri } from "../app/archive-nav";
-import { searchTree } from "../fs/search";
 import { fsErrText, isTrashFilesDir } from "../fs/fsutil";
 import { TRASH_META_DIR } from "../fs/darwin";
 import type { Renderable } from "@opentui/core";
 import { RECENT_URI, STARRED_URI } from "../fs/uri";
 import { fmtBytes } from "../fs/propsinfo";
 import { destroyChildren, destroyNode, errMessage } from "../lib/uiutil";
-import type { Scheduler } from "../lib/uiutil";
 import { TileVisual } from "../input/grid-input";
+import { fit } from "./style";
 import type { FileAnimMode } from "./ui-grid-anim";
 import { fmtDateShort, loadingNodeId, makeGridBuilders, thumbStatsChanged } from "./ui-grid-rows";
 import type { ScrollerLike } from "../lib/node-like";
-import type { GridRendererCtx } from "./ui-grid-types";
+import type { GridCtx, GridState } from "./ui-grid-types";
+
 import { visibleBottomRow, visibleTileCap, windowRange } from "./ui-grid-window";
 
 // Re-exported façade: the split moved these out, but they are part of this
@@ -69,11 +69,11 @@ export const loadingLabel = (cwd: string, q: string, recursive: boolean): string
 // can't overflow into the neighbouring pane
 export const loadingLine = (frame: string, msg: string, width: number): string => {
   const max = Math.max(8, width);
-  const text = msg.length > max - 2 ? `${msg.slice(0, Math.max(1, max - 3))}…` : msg;
+  const text = fit(msg, max - 2);
   return `${frame} ${text}`;
 };
 
-export const makeGridRenderer = (ctx: GridRendererCtx) => {
+export const makeGridRenderer = (ctx: GridCtx) => {
   let gridGen = 0;
   // signature of the last painted tile set — an unchanged pane skips the
   // clear+rebuild (renderAll repaints both panes on any navigation)
@@ -132,7 +132,7 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
   // timer — one play per pause, over the union. The timer is DROPPED (never
   // flushed) on clearGrid/fallback, so a stale play can never stop() the new
   // folder's intro wave after a navigate or a fling landing.
-  let revealTimer: unknown = null;
+  let revealTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingReveal: {
     rows: string[];
     tiles: string[];
@@ -140,7 +140,7 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
     staged: Renderable[];
   } | null = null;
   const cancelPendingReveal = (): void => {
-    const sched: Scheduler = ctx.sched ?? globalThis;
+    const sched = ctx.sched;
     if (revealTimer) {
       try {
         sched.clearTimeout(revealTimer);
@@ -236,15 +236,15 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
   // listing context of the pane the signatures describe (arm the placeholder
   // exactly when the on-screen context stops matching the requested one)
   let lastPaintedCtx: string | null = null;
-  let loadingTimer: unknown = null;
-  let spinTimer: unknown = null;
+  let loadingTimer: ReturnType<typeof setTimeout> | null = null;
+  let spinTimer: ReturnType<typeof setTimeout> | null = null;
 
   // The armed timer and the spinner tick belong to the render that started
   // them: any real paint, any superseding render that ends without painting,
   // and clearGrid all drop them — a stranded tick would repaint "loading…"
   // over a fresh listing.
   function cancelLoadingTimers(): void {
-    const sched: Scheduler = ctx.sched ?? globalThis;
+    const sched = ctx.sched;
     if (loadingTimer !== null) {
       try {
         sched.clearTimeout(loadingTimer);
@@ -292,12 +292,12 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
   const paintLoading = (gen: number, msg: string): void => {
     if (gen !== gridGen || showingLoading) return;
     // never yank a live inline rename/create edit for a placeholder
-    if (ctx.isRenaming?.()) return;
+    if (ctx.isRenaming()) return;
     ctx.clearRenameEdit();
     clearGrid();
     showingLoading = true;
-    const frames = ctx.isTtyMode?.() ? SPIN_FRAMES_ASCII : SPIN_FRAMES_BRAILLE;
-    const width = (ctx.availW ? ctx.availW() : ctx.termW() - ctx.sw()) - 4;
+    const frames = ctx.isTtyMode() ? SPIN_FRAMES_ASCII : SPIN_FRAMES_BRAILLE;
+    const width = ctx.availW() - 4;
     const first = frames[0] ?? "";
     buildLoadingPane(loadingLine(first, msg, width));
     // no tiles to navigate: drop the old listing's nav geometry or arrows move
@@ -307,45 +307,45 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
     selection.setCols(1);
     selection.setRowH(ctx.viewMode() === "list" ? rowH() : ctx.tileH());
     // one text node rewritten in place per tick — no rebuild, no native churn
-    const sched: Scheduler = ctx.sched ?? globalThis;
+    const sched = ctx.sched;
     const nodeId = loadingNodeId(tilePrefix());
     let i = 0;
     const tick = (): void => {
       spinTimer = null;
       if (!showingLoading || gen !== gridGen) return;
       i = (i + 1) % frames.length;
-      ctx.setTextOnId?.(nodeId, loadingLine(frames[i] ?? first, msg, width));
+      ctx.setTextOnId(nodeId, loadingLine(frames[i] ?? first, msg, width));
       try {
-        spinTimer = sched.setTimeout(tick, SPIN_MS);
+        spinTimer = sched.setTimeout(tick, SPIN_MS) as ReturnType<typeof setTimeout>;
       } catch {
         spinTimer = null;
       }
     };
     try {
-      spinTimer = sched.setTimeout(tick, SPIN_MS);
+      spinTimer = sched.setTimeout(tick, SPIN_MS) as ReturnType<typeof setTimeout>;
     } catch {
       spinTimer = null;
     }
   };
 
   // Arm (or, at delay 0, paint) the placeholder for a render whose listing
-  // context no longer matches the screen. Absent seam = feature off (test fakes
-  // keep the old "old tiles stay put" behavior).
+  // context no longer matches the screen. Wiring always supplies the delay
+  // (schema-clamped 0..5000); the finite guard only rejects a NaN config.
   const armLoading = (gen: number, cwd: string, q: string, recursive: boolean): void => {
-    const delay = ctx.loadingDelayMs?.();
-    if (delay === undefined || !Number.isFinite(delay) || delay > 60_000) return;
+    const delay = ctx.loadingDelayMs();
+    if (!Number.isFinite(delay)) return;
     const msg = loadingLabel(cwd, q, recursive);
     if (delay <= 0) {
       paintLoading(gen, msg);
       return;
     }
     cancelLoadingTimers();
-    const sched: Scheduler = ctx.sched ?? globalThis;
+    const sched = ctx.sched;
     try {
       loadingTimer = sched.setTimeout(() => {
         loadingTimer = null;
         paintLoading(gen, msg);
-      }, delay);
+      }, delay) as ReturnType<typeof setTimeout>;
     } catch {
       loadingTimer = null;
     }
@@ -374,6 +374,91 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
           : isTrashFilesDir(cwd)
             ? "trash-can"
             : "folder";
+
+  // Load the listing for one render (archive folder view / recursive search /
+  // plain dir). IO only — never touches the pane; renderGrid owns the clear
+  // + paint. Returns what the pane should show: entries, an empty state, or
+  // an error message. Painting stays in renderGrid so the park-before-clear
+  // invariant holds.
+  type ListResult = { kind: "entries"; entries: Entry[] } | { kind: "empty" } | { kind: "error"; message: string };
+  const loadListing = async (req: {
+    state: GridState;
+    q: string;
+    recursive: boolean;
+    isList: boolean;
+    archiveLoc: ReturnType<typeof parseArchiveUri>;
+  }): Promise<ListResult> => {
+    const { state, q, recursive, isList, archiveLoc } = req;
+    let allEntries: Entry[];
+    try {
+      if (archiveLoc && ctx.archive) {
+        const members = await ctx.archive.list(archiveLoc.archive);
+        if (members === null) throw new Error("can't list this archive");
+        const tree =
+          archiveTrees.get(members as object) ??
+          (() => {
+            const t = buildArchiveTree(members);
+            archiveTrees.set(members as object, t);
+            return t;
+          })();
+        let rows: Entry[];
+        if (
+          archiveView &&
+          archiveView.tree === tree &&
+          archiveView.inner === archiveLoc.inner &&
+          archiveView.hidden === state.showHidden
+        ) {
+          rows = archiveView.rows.map((e) => ({ ...e }));
+        } else {
+          rows = listArchiveDir(tree, archiveLoc.inner, state.showHidden).map((e) => ({
+            name: e.name,
+            isDir: e.isDir,
+            ...(e.size === undefined ? {} : { size: e.size }),
+            abs: archiveUri(archiveLoc.archive, archiveLoc.inner ? `${archiveLoc.inner}/${e.name}` : e.name),
+          }));
+          archiveView = { tree, inner: archiveLoc.inner, hidden: state.showHidden, rows };
+        }
+        allEntries = rows;
+        allEntries.sort(compareEntries(state.sortBy, state.sortAsc));
+      } else if (recursive) {
+        const ac = new AbortController();
+        searchAbort = ac;
+        allEntries = await ctx.searchTree(state.cwd, q, {
+          hidden: state.showHidden,
+          signal: ac.signal,
+        });
+        if (searchAbort === ac) searchAbort = null;
+        allEntries.sort(compareEntries(state.sortBy, state.sortAsc));
+        if (isTrashFilesDir(state.cwd)) {
+          allEntries = allEntries.filter(
+            (e) => e.name !== TRASH_META_DIR && !(e.abs ?? "").includes(`/${TRASH_META_DIR}/`),
+          );
+        }
+      } else {
+        allEntries = await listDir(state.cwd, state.showHidden, state.sortBy, state.sortAsc, {
+          cache: ctx.listingsCache(),
+          cacheStats: ctx.listingsCacheStats(),
+          ttlMs: ctx.listingsCacheTtlMs(),
+          needStats: isList,
+        });
+        if (ctx.archive) {
+          let flipped = false;
+          for (const e of allEntries) {
+            if (e.isDir || !ctx.archive.enterable(e.name)) continue;
+            e.isDir = true;
+            flipped = true;
+          }
+          if (flipped) allEntries.sort(compareEntries(state.sortBy, state.sortAsc));
+        }
+      }
+    } catch (err) {
+      return { kind: "error", message: fsErrText(err) };
+    }
+    const entries = q && !recursive ? allEntries.filter((e) => e.name.toLowerCase().includes(q)) : allEntries;
+    if (entries.length === 0) return { kind: "empty" };
+    if (isList && !archiveLoc) await fillStatsInto(entries, state.cwd);
+    return { kind: "entries", entries };
+  };
 
   // --- grid rebuild: clear, list, lay out tiles/rows, repaint cut dims.
   // `force` skips the unchanged-signature fast path (out-of-band state changes
@@ -405,7 +490,7 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
     const q = ctx.searchQuery().trim().toLowerCase();
     // archive folder view: the cwd IS an archive location, so the listing comes
     // from the container instead of the disk (see app/archive-nav)
-    const archiveLoc = ctx.archive ? parseArchiveUri(state.cwd) : null;
+    const archiveLoc = parseArchiveUri(state.cwd);
     // recursive search replaces the listing with subtree matches; virtual
     // places (and an archive) have no fs root to walk, so they keep the in-dir
     // filter
@@ -433,25 +518,25 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
       ctx.tileH(),
       ctx.iconCells(),
       (() => {
-        const o = ctx.hoverLiftOpts?.();
+        const o = ctx.hoverLiftOpts();
         // includeLabel rides live in the animator — no rebuild needed
         return JSON.stringify([o?.enabled ?? false, o?.direction ?? "up"]);
       })(),
       ctx.termW(),
       ctx.termH(),
-      ctx.availW?.() ?? 0,
+      ctx.availW(),
       q,
       recursive,
       ctx.pathEditMode(),
-      ctx.tileIdPrefix ?? "",
+      ctx.tileIdPrefix,
       state.pendingSelect ?? "",
       // a windowed-grid flip changes which nodes exist — must rebuild; so
       // does list-row-height (the list builders read rowH() live, and the
       // win cache/anim window math must not lag it)
-      ctx.windowedGrid?.() ?? false,
+      ctx.windowedGrid(),
       ctx.listRowH(),
       baseColors,
-      ctx.rasterSig?.() ?? "",
+      ctx.rasterSig(),
     ];
     // listing CONTEXT of this render, no entry list: the placeholder is armed
     // exactly when the screen stops describing this request (cwd/query/sort/
@@ -504,148 +589,77 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
         recursive,
         ...parts,
       ]);
+
+    // Shared painter for the error / empty state panes: park, clear, draw,
+    // claim. Lives inside renderGrid so it can see claimPaint/dropPaintClaim.
+    const paintStatePane = async (
+      gen2: number,
+      pp: {
+        icon: string;
+        lines: string[];
+        sig: string;
+        structural: string;
+        contentSig: string;
+        isList: boolean;
+        stripSelectableFlag: boolean;
+      },
+    ): Promise<void> => {
+      await ctx.waitForResolution();
+      if (gen2 !== gridGen) return;
+      ctx.clearRenameEdit();
+      clearGrid();
+      try {
+        buildEmptyPane(pp.icon, pp.lines);
+        claimPaint(pp.sig, pp.structural, null);
+        lastContentSig = pp.contentSig;
+        if (pp.stripSelectableFlag) ctx.stripSelectable();
+        selection.setFocusKeys([]);
+        selection.setFocusIdx(-1);
+        selection.setCols(1);
+        selection.setRowH(pp.isList ? rowH() : ctx.tileH());
+      } catch (buildErr) {
+        dropPaintClaim();
+        ctx.log(`grid: rebuild failed: ${buildErr instanceof Error ? buildErr.message : buildErr}`);
+      }
+      void Promise.resolve(ctx.drainIconQueue()).catch(() => {});
+    };
     // [ui] loading-delay-ms: the screen no longer matches this request. Give
     // the listing the delay to arrive, then swap the stale tiles for the
     // spinner placeholder. A same-context rebuild (watcher tick, hover-drawer
     // settle) needs none of this — the painted folder is already the right one.
     if (!showingLoading && ctxKey !== lastPaintedCtx) armLoading(gen, state.cwd, q, recursive);
-    let allEntries: Entry[];
-    try {
-      if (archiveLoc && ctx.archive) {
-        const members = await ctx.archive.list(archiveLoc.archive);
-        // unlistable container: the error branch below says why instead of
-        // painting a wrong empty folder
-        if (members === null) throw new Error("can't list this archive");
-        const tree =
-          archiveTrees.get(members as object) ??
-          (() => {
-            const t = buildArchiveTree(members);
-            archiveTrees.set(members as object, t);
-            return t;
-          })();
-        let rows: Entry[];
-        if (
-          archiveView &&
-          archiveView.tree === tree &&
-          archiveView.inner === archiveLoc.inner &&
-          archiveView.hidden === state.showHidden
-        ) {
-          rows = archiveView.rows.map((e) => ({ ...e }));
-        } else {
-          rows = listArchiveDir(tree, archiveLoc.inner, state.showHidden).map((e) => ({
-            name: e.name,
-            isDir: e.isDir,
-            ...(e.size === undefined ? {} : { size: e.size }),
-            // the member's OWN location: the key every later action re-resolves
-            // (an inner dir's URI is what Enter navigates to)
-            abs: archiveUri(archiveLoc.archive, archiveLoc.inner ? `${archiveLoc.inner}/${e.name}` : e.name),
-          }));
-          archiveView = { tree, inner: archiveLoc.inner, hidden: state.showHidden, rows };
-        }
-        allEntries = rows;
-        allEntries.sort(compareEntries(state.sortBy, state.sortAsc));
-      } else if (recursive) {
-        const ac = new AbortController();
-        searchAbort = ac;
-        // honor the show-hidden toggle: skipping hidden dirs keeps fd out of
-        // .git/.cache, which dominate the walk on large trees
-        allEntries = await (ctx.searchTree ?? searchTree)(state.cwd, q, {
-          hidden: state.showHidden,
-          signal: ac.signal,
-        });
-        // release the slot only if a newer render didn't already replace it
-        if (searchAbort === ac) searchAbort = null;
-        // subtree matches sort like a listing: the active sort mode, dirs
-        // first (same comparator listDir uses — a hardcoded name order here
-        // silently diverged from [ui] sort-mode)
-        allEntries.sort(compareEntries(state.sortBy, state.sortAsc));
-        // the darwin trash root's .tfm-info sidecars are metadata, never rows
-        // (recursive search bypasses listDir's filter)
-        if (isTrashFilesDir(state.cwd)) {
-          allEntries = allEntries.filter(
-            (e) => e.name !== TRASH_META_DIR && !(e.abs ?? "").includes(`/${TRASH_META_DIR}/`),
-          );
-        }
-      } else {
-        allEntries = await listDir(state.cwd, state.showHidden, state.sortBy, state.sortAsc, {
-          cache: ctx.listingsCache?.() ?? true,
-          cacheStats: ctx.listingsCacheStats?.() ?? true,
-          ttlMs: ctx.listingsCacheTtlMs?.(),
-          // only the list view paints size/date columns; a grid never needs a
-          // cold-listing lstat sweep for stats it does not show
-          needStats: isList,
-        });
-        // an archive lane can list real archives: the tile becomes an enterable
-        // DIRECTORY row, so Enter and double-click take the directory path
-        // (app/nav turns the file path into its archive location)
-        if (ctx.archive) {
-          let flipped = false;
-          for (const e of allEntries) {
-            if (e.isDir || !ctx.archive.enterable(e.name)) continue;
-            e.isDir = true;
-            flipped = true;
-          }
-          if (flipped) allEntries.sort(compareEntries(state.sortBy, state.sortAsc));
-        }
-      }
-    } catch (err) {
-      // restricted dir (/root, foreign 000 dirs): say why instead of a blank pane
-      if (gen !== gridGen) return;
-      const errParts = entryParts(`err:${fsErrText(err)}`);
+    const loadRes = await loadListing({ state, q, recursive, isList, archiveLoc });
+    // any await above can be superseded: a newer render owns the refs and pane
+    if (gen !== gridGen) return;
+    if (loadRes.kind === "error") {
+      const msg = loadRes.message;
+      const errParts = entryParts(`err:${msg}`);
       const sig = sigOf(errParts);
-      // `showingLoading` gate: the pane is the PLACEHOLDER, not the claimed
-      // listing, so a matching signature must still rebuild the screen
       if (!force && sig === lastSig && !showingLoading) {
         abandonPaint();
         return;
       }
-      // park BEFORE destroying the pane (see the main path): a render that gets
-      // superseded inside this wait must bail with the old screen intact
-      await ctx.waitForResolution();
-      if (gen !== gridGen) return;
-      ctx.clearRenameEdit();
-      clearGrid();
-      try {
-        buildEmptyPane("close", [
-          `can't open this folder (${fsErrText(err)})`,
-          ctx.pathEditMode() ? "" : "edit the path above to go elsewhere",
-        ]);
-        // the claim is written only now that the pane actually shows it
-        claimPaint(sig, structOf(`err:${fsErrText(err)}`), null);
-        lastContentSig = contentSigOf(errParts);
-        ctx.stripSelectable();
-        // no tiles to navigate: clear the old listing's nav geometry or arrows
-        // consume keys against a phantom list (focusKeys still holds the previous
-        // folder's paths with emptied tileRefs)
-        selection.setFocusKeys([]);
-        selection.setFocusIdx(-1);
-        selection.setCols(1);
-        selection.setRowH(ctx.viewMode() === "list" ? rowH() : ctx.tileH());
-      } catch (buildErr) {
-        dropPaintClaim();
-        ctx.log?.(`grid: rebuild failed: ${buildErr instanceof Error ? buildErr.message : buildErr}`);
-      }
-      void Promise.resolve(ctx.drainIconQueue()).catch(() => {});
+      await paintStatePane(gen, {
+        icon: "close",
+        lines: [`can't open this folder (${msg})`, ctx.pathEditMode() ? "" : "edit the path above to go elsewhere"],
+        sig,
+        structural: structOf(`err:${msg}`),
+        contentSig: contentSigOf(errParts),
+        isList,
+        stripSelectableFlag: true,
+      });
       return;
     }
-    const entries = q && !recursive ? allEntries.filter((e) => e.name.toLowerCase().includes(q)) : allEntries;
-    const listMs = performance.now() - tStart;
-    if (gen !== gridGen) return;
-
-    if (entries.length === 0) {
+    if (loadRes.kind === "empty") {
       const emptyParts = entryParts("empty");
       const sig = sigOf(emptyParts);
       if (!force && sig === lastSig && !showingLoading) {
         abandonPaint();
         return;
       }
-      // park BEFORE destroying the pane (see the main path)
-      await ctx.waitForResolution();
-      if (gen !== gridGen) return;
-      ctx.clearRenameEdit();
-      clearGrid();
-      try {
-        buildEmptyPane(emptyPaneIcon(state.cwd, q.length > 0), [
+      await paintStatePane(gen, {
+        icon: emptyPaneIcon(state.cwd, q.length > 0),
+        lines: [
           q
             ? "no matches"
             : state.cwd === RECENT_URI
@@ -653,32 +667,17 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
               : state.cwd === STARRED_URI
                 ? "nothing starred yet"
                 : "this folder is empty",
-        ]);
-        // the claim is written only now that the pane actually shows it
-        claimPaint(sig, structOf("empty"), null);
-        lastContentSig = contentSigOf(emptyParts);
-        // no tiles to navigate: drop the previous listing's focusKeys/cols/rowH
-        selection.setFocusKeys([]);
-        selection.setFocusIdx(-1);
-        selection.setCols(1);
-        selection.setRowH(isList ? rowH() : ctx.tileH());
-      } catch (buildErr) {
-        dropPaintClaim();
-        ctx.log?.(`grid: rebuild failed: ${buildErr instanceof Error ? buildErr.message : buildErr}`);
-      }
-      void Promise.resolve(ctx.drainIconQueue()).catch(() => {});
+        ],
+        sig,
+        structural: structOf("empty"),
+        contentSig: contentSigOf(emptyParts),
+        isList,
+        stripSelectableFlag: false,
+      });
       return;
     }
-
-    // list view always shows size + modified columns, so fetch whatever stats
-    // the active sort mode didn't already populate BEFORE signing (a size/mtime
-    // change must move the signature). Batched + awaited (./listing
-    // fillStatsInto): the old blocking statSync loop froze the frame loop, and
-    // tty mode forces list view — the console felt dead on big folders.
-    if (isList && !archiveLoc) await fillStatsInto(entries, state.cwd);
-    // the fill is the one await between the listing and the signature: a newer
-    // render inside it owns the refs and the pane (same rule as the entry
-    // computation above and the park below)
+    const entries = loadRes.entries;
+    const listMs = performance.now() - tStart;
     if (gen !== gridGen) return;
 
     // one pass over the entries for both stats signatures; the structural
@@ -700,7 +699,7 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
     // and under force (cut-clipboard dimming needs the rebuild).
     // ... and never while the pane shows the placeholder: the stat cells it
     // would rewrite don't exist (no claim is written for a placeholder)
-    if (!force && !showingLoading && ctx.setTextOnId && lastStructuralSig !== null) {
+    if (!force && !showingLoading && lastStructuralSig !== null) {
       const structuralNow = structuralSig();
       if (structuralNow === lastStructuralSig && !thumbStatsChanged(lastEntries, entries)) {
         claimPaint(sig, structuralNow, entries);
@@ -755,7 +754,7 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
       // [ui] windowed-grid: build only the visible row window (+overscan); the
       // scroller scroll hook slides it. A windowed build costs O(screen) nodes
       // no matter the folder size; a plain build stays byte-identical to before.
-      const windowed = ctx.windowedGrid?.() ?? false;
+      const windowed = ctx.windowedGrid();
       const scrollTop = Math.max(0, scroller.scrollTop ?? 0);
       const { firstRow, r0: wr0, r1: wr1 } = windowRange(scrollTop, rowHgt, totalRows, ctx.termH());
       const r0 = windowed ? wr0 : 0;
@@ -817,7 +816,7 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
       // rest surface (rest → inactive when this pane is not active and
       // [ui] dim-inactive-panes is on). Without this a rebuild repainted every
       // row on the plain bg while the interacting tiles kept the dim lift.
-      if (ctx.dimInactivePanes?.() && ctx.isActive && !ctx.isActive()) {
+      if (ctx.dimInactivePanes() && !ctx.isActive()) {
         selection.tileRefs.forEach((ref, key) => {
           if (!ref.selected && !ctx.isCutKey(key)) selection.setTileVisual(key, TileVisual.Rest);
         });
@@ -829,13 +828,9 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
       void Promise.resolve(ctx.drainIconQueue()).catch(() => {});
       void Promise.resolve(ctx.drainThumbs()).catch(() => {});
       selection.setFocusKeys([...selection.tileRefs.keys()]);
-      // restore the pre-rebuild selection/focus by path (stale gen = newer
-      // render owns the refs — never restore into it; unreachable while the block
-      // above stays synchronous, but a claim for an unbuilt pane must not survive)
-      if (gen !== gridGen) {
-        dropPaintClaim();
-        return;
-      }
+      // restore the pre-rebuild selection/focus by path. There is no await
+      // between clearGrid() and claimPaint() below, so gen cannot change here;
+      // the defensive guard was removed (see the invariant at the build entry).
       selection.tileRefs.forEach((ref, key) => {
         if (prevSel.has(key)) {
           ref.selected = true;
@@ -868,7 +863,7 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
       // report of "it feels stuck" names its own culprit without --debug
       const buildMs = performance.now() - tBuild;
       if (listMs + parkMs + buildMs > SLOW_NAV_MS) {
-        ctx.log?.(
+        ctx.log(
           `grid: ${isList ? "list" : "grid"} n=${entries.length} list=${Math.round(listMs)}ms park=${Math.round(parkMs)}ms build=${Math.round(buildMs)}ms`,
         );
       }
@@ -878,20 +873,20 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
       // dual-pane toggle, resize, theme flip) rebuilt the same files and must
       // not replay it. The very first build (lastContentSig null) IS content
       // appearing, so it animates — that's the boot intro.
-      if (gen === gridGen) {
-        const contentSig = contentSigOf(parts);
-        const contentChanged = lastContentSig === null || contentSig !== lastContentSig;
-        lastContentSig = contentSig;
-        if (contentChanged) {
-          // storm gate: a rebuild inside the cooldown after the previous wave
-          // repaints but doesn't restart it — overlapping waves on a slow VT
-          // never complete and read as invisible files. The stop call in
-          // clearGrid above already ran, so nothing in-flight is stranded.
-          // A DIFFERENT listing context (navigation/query/sort/view) is a new
-          // intro, not a storm: it plays regardless of the cooldown.
-          const playKey = `${state.cwd}\u0000${q}\u0000${state.sortBy}\u0000${state.sortAsc}\u0000${state.showHidden ? 1 : 0}\u0000${ctx.viewMode()}\u0000${recursive ? 1 : 0}`;
-          const t = ctx.now ? ctx.now() : Date.now();
-          if (playKey === lastPlayKey && lastPlayAt !== null && t - lastPlayAt < PLAY_COOLDOWN_MS) return;
+      const contentSig = contentSigOf(parts);
+      const contentChanged = lastContentSig === null || contentSig !== lastContentSig;
+      lastContentSig = contentSig;
+      if (contentChanged) {
+        // storm gate: a rebuild inside the cooldown after the previous wave
+        // repaints but doesn't restart it — overlapping waves on a slow VT
+        // never complete and read as invisible files. The stop call in
+        // clearGrid above already ran, so nothing in-flight is stranded.
+        // A DIFFERENT listing context (navigation/query/sort/view) is a new
+        // intro, not a storm: it plays regardless of the cooldown.
+        const playKey = `${state.cwd}\u0000${q}\u0000${state.sortBy}\u0000${state.sortAsc}\u0000${state.showHidden ? 1 : 0}\u0000${ctx.viewMode()}\u0000${recursive ? 1 : 0}`;
+        const t = ctx.now();
+        const stormBlocked = playKey === lastPlayKey && lastPlayAt !== null && t - lastPlayAt < PLAY_COOLDOWN_MS;
+        if (!stormBlocked) {
           lastPlayAt = t;
           lastPlayKey = playKey;
           try {
@@ -926,7 +921,7 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
       }
     } catch (err) {
       if (!painted) dropPaintClaim();
-      ctx.log?.(`grid: rebuild failed${painted ? " after paint" : ""}: ${errMessage(err)}`);
+      ctx.log(`grid: rebuild failed${painted ? " after paint" : ""}: ${errMessage(err)}`);
     }
   };
 
@@ -942,7 +937,7 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
   // full one (nothing to slide).
   const syncWindow = (): void => {
     if (!win) return;
-    if (ctx.isRenaming?.()) return;
+    if (ctx.isRenaming()) return;
     const scroller = ctx.scroller();
     if (!scroller) return;
     const { entries, isList, cols, rowH: rh, rows } = win;
@@ -960,7 +955,7 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
       const lo = isList ? a : a * cols;
       const hi = Math.min(entries.length - 1, isList ? b : (b + 1) * cols - 1);
       // an inactive pane paints every newly built rest row in the dim lift too
-      const dimInactive = !!ctx.dimInactivePanes?.() && !!ctx.isActive && !ctx.isActive();
+      const dimInactive = ctx.dimInactivePanes() && !ctx.isActive();
       const cursorKey = selection.focusKeys()[selection.focusIdx()];
       for (let i = lo; i <= hi; i++) {
         const e = entries[i];
@@ -1065,7 +1060,7 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
               rvTiles.push(`${tilePrefix()}${i}`);
           }
         }
-        const delay = ctx.fileAnimScrollRevealDelayMs?.() ?? 0;
+        const delay = ctx.fileAnimScrollRevealDelayMs();
         if (delay <= 0) {
           try {
             ctx.fileAnim({
@@ -1116,7 +1111,7 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
               pendingReveal.staged.push(node);
             }
           } catch {}
-          const sched: Scheduler = ctx.sched ?? globalThis;
+          const sched = ctx.sched;
           if (revealTimer) {
             try {
               sched.clearTimeout(revealTimer);
@@ -1124,7 +1119,7 @@ export const makeGridRenderer = (ctx: GridRendererCtx) => {
             revealTimer = null;
           }
           try {
-            revealTimer = sched.setTimeout(flushReveal, delay);
+            revealTimer = sched.setTimeout(flushReveal, delay) as ReturnType<typeof setTimeout>;
           } catch {}
         }
       }

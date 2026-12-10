@@ -3,7 +3,7 @@
 // grid-input.ts). The floating menu widget itself lives in ./ui-menu. ---
 
 import { trashFilesDir } from "../fs/fsutil";
-import { setBookmarked, loadSystemPlaces, type Place } from "../fs/places";
+import { setBookmarked, loadSystemPlaces, type Place, type SystemPlaces } from "../fs/places";
 import { isAppBundle, isDarwin } from "../fs/darwin";
 import { RECENT_URI, STARRED_URI, isVirtualUri } from "../fs/uri";
 import type { CompressionFormat } from "../fs/archive";
@@ -21,7 +21,8 @@ export type MenuEntriesCtx = {
   openInOtherPane(dir: string): void;
   // open a file with a chosen application (the pick overlay lists handlers)
   openWith(path: string): void;
-  renderAll(): void;
+  // Optional snapshot from a just-finished loadSystemPlaces() (see ui-chrome)
+  renderAll(sys?: SystemPlaces): void;
   renderGrid(): void | Promise<void>;
   openTerminalHere(dir?: string): void;
   // network locations (gvfs): no-arg opens the "Connect to Server…" prompt,
@@ -83,6 +84,13 @@ export const pasteLabel = (n: number, into = ""): string =>
 export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
   const trashFiles = (): string => trashFilesDir();
 
+  // every entry closes the menu first, then runs its action (order: dialogs/
+  // navigation must not fight the still-open menu)
+  const act = <T>(fn: () => T): T => {
+    ctx.closeFileMenu();
+    return fn();
+  };
+
   // plugin menu sections: one entry list per installed plugin. A throwing
   // builder or a malformed entry drops that plugin's section — never the menu
   // (a throw after the panel started building would leave it half-rendered).
@@ -101,86 +109,38 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
       out.push({
         label: e.label,
         ...(hint ? { hint } : {}),
-        action: () => {
-          ctx.closeFileMenu();
-          // invokeIsolated: plugin run() may be async (typed sync) — sync
-          // try/catch alone would leave rejections unhandled and unreported.
-          invokeIsolated(
-            () => run(paths),
-            (err) => ctx.onPluginError?.(pluginName, err),
-          );
-        },
+        action: () =>
+          act(() => {
+            // invokeIsolated: plugin run() may be async (typed sync) — sync
+            // try/catch alone would leave rejections unhandled and unreported.
+            invokeIsolated(
+              () => run(paths),
+              (err) => ctx.onPluginError?.(pluginName, err),
+            );
+          }),
       });
     }
     return out;
   };
 
-  const pluginEntriesFor = (targets: ClipItem[]): ListEntry[] => {
-    const paths = targets.map((t) => t.path);
-    const out: ListEntry[] = [];
-    for (const p of ctx.plugins?.() ?? []) {
-      if (!p.fileMenu) continue;
-      try {
-        out.push(...toListEntries(p.name, p.fileMenu({ paths }), paths));
-      } catch {}
-    }
-    return out;
-  };
-
-  const pluginSidebarFor = (place: { path?: string | null; scheme?: string }): ListEntry[] => {
-    const paths = place.path ? [place.path] : [];
-    const out: ListEntry[] = [];
-    for (const p of ctx.plugins?.() ?? []) {
-      if (!p.sidebarMenu) continue;
-      try {
-        out.push(...toListEntries(p.name, p.sidebarMenu({ path: place.path, scheme: place.scheme }), paths));
-      } catch {}
-    }
-    return out;
-  };
-
-  const pluginEmptyFor = (cwd: string): ListEntry[] => {
-    const out: ListEntry[] = [];
-    for (const p of ctx.plugins?.() ?? []) {
-      if (!p.emptyAreaMenu) continue;
-      try {
-        out.push(...toListEntries(p.name, p.emptyAreaMenu({ cwd }), [cwd]));
-      } catch {}
-    }
-    return out;
-  };
-
-  const withPluginSection = (entries: ListEntry[], targets: ClipItem[]): ListEntry[] => {
-    const extra = pluginEntriesFor(targets);
-    if (!extra.length) return entries;
-    entries.push({ sep: true, label: "", action: () => {} }, ...extra);
-    return entries;
-  };
-
-  const withSidebarPluginSection = (
+  const pluginSection = (
     entries: ListEntry[],
-    place: { path?: string | null; scheme?: string },
+    build: (p: LoadedPlugin) => PluginFileMenuEntry[] | null | undefined,
+    paths: string[],
   ): ListEntry[] => {
-    const extra = pluginSidebarFor(place);
-    if (!extra.length) return entries;
-    entries.push({ sep: true, label: "", action: () => {} }, ...extra);
-    return entries;
-  };
-
-  const withEmptyPluginSection = (entries: ListEntry[], cwd: string): ListEntry[] => {
-    const extra = pluginEmptyFor(cwd);
-    if (!extra.length) return entries;
-    entries.push({ sep: true, label: "", action: () => {} }, ...extra);
-    return entries;
+    const extra: ListEntry[] = [];
+    for (const p of ctx.plugins?.() ?? []) {
+      try {
+        extra.push(...toListEntries(p.name, build(p), paths));
+      } catch {}
+    }
+    return extra.length ? [...entries, { sep: true, label: "", action: () => {} }, ...extra] : entries;
   };
 
   const selectAllEntry = (): ListEntry => ({
     icon: "select-all",
     label: "Select all",
-    action: () => {
-      ctx.closeFileMenu();
-      ctx.selectAll();
-    },
+    action: () => act(() => ctx.selectAll()),
   });
 
   const sidebarEntriesFor = (place: Place, _x: number, _y: number): ListEntry[] => {
@@ -192,18 +152,12 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
         {
           icon: "plus",
           label: "Open in New Tab",
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.newTab(target);
-          },
+          action: () => act(() => ctx.newTab(target)),
         },
         {
           icon: "border-vertical",
           label: "Open in New Pane",
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.openInOtherPane(target);
-          },
+          action: () => act(() => ctx.openInOtherPane(target)),
         },
       ];
       // terminal needs a real fs dir: virtual URIs are not shell cwds
@@ -212,19 +166,13 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
         openSub.push({
           icon: "terminal",
           label: "Open Terminal Here",
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.openTerminalHere(target);
-          },
+          action: () => act(() => ctx.openTerminalHere(target)),
         });
       }
       entries.push({
         icon: "folder",
         label: "Open",
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.navigate(target);
-        },
+        action: () => act(() => ctx.navigate(target)),
         submenu: openSub,
       });
       // paste into real places (not virtual views, not the trash)
@@ -232,31 +180,25 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
         entries.push({
           icon: "content-paste",
           label: pasteLabel(ctx.clipboard()?.items.length ?? 0),
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.pasteSmart(target);
-          },
+          action: () => act(() => ctx.pasteSmart(target)),
         });
       }
       if (target === trashFiles()) {
         entries.push({
           icon: "trash-can",
           label: "Empty Trash",
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.confirmEmptyTrash();
-          },
+          action: () => act(() => ctx.confirmEmptyTrash()),
         });
       } else if (place.bookmarked) {
         entries.push({
           icon: "bookmark",
           label: "Remove bookmark",
-          action: () => {
-            ctx.closeFileMenu();
-            void setBookmarked(target, false)
-              .then(() => loadSystemPlaces())
-              .then(() => ctx.renderAll());
-          },
+          action: () =>
+            act(() => {
+              void setBookmarked(target, false)
+                .then(() => loadSystemPlaces())
+                .then((sys) => ctx.renderAll(sys));
+            }),
         });
       }
     }
@@ -268,20 +210,14 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
       entries.push({
         icon: "eject",
         label: "Eject",
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.ejectDevice(device);
-        },
+        action: () => act(() => ctx.ejectDevice(device)),
       });
     }
     if (!target && mountDevice) {
       entries.push({
         icon: "usb",
         label: "Mount",
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.mountDevice(mountDevice);
-        },
+        action: () => act(() => ctx.mountDevice(mountDevice)),
       });
     }
     // network locations: active mounts can disconnect, unmounted saved
@@ -290,10 +226,7 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
       entries.push({
         icon: "network",
         label: "Connect to Server…",
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.connectServer();
-        },
+        action: () => act(() => ctx.connectServer()),
       });
     } else if (place.network && place.path) {
       const mountPath = place.path;
@@ -302,23 +235,21 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
       entries.push({
         icon: "network",
         label: "Disconnect",
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.disconnectServer(mountPath, mountUri);
-        },
+        action: () => act(() => ctx.disconnectServer(mountPath, mountUri)),
       });
     } else if (place.network && place.networkUri) {
       const networkUri = place.networkUri;
       entries.push({
         icon: "network",
         label: "Connect",
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.connectServer(networkUri);
-        },
+        action: () => act(() => ctx.connectServer(networkUri)),
       });
     }
-    return withSidebarPluginSection(entries, { path: place.path, scheme: place.scheme });
+    return pluginSection(
+      entries,
+      (p) => p.sidebarMenu?.({ path: place.path, scheme: place.scheme }),
+      place.path ? [place.path] : [],
+    );
   };
 
   const fileEntriesFor = (
@@ -338,29 +269,21 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
         {
           icon: "folder",
           label: `Restore${inSel && targets.length > 1 ? ` ${targets.length} items` : ""}`,
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.restoreFromTrash(targets.map((t) => t.path));
-          },
+          action: () => act(() => ctx.restoreFromTrash(targets.map((t) => t.path))),
         },
         {
           icon: "eye",
           label: "Open",
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.openFileDefault(targetPath);
-          },
+          action: () => act(() => ctx.openFileDefault(targetPath)),
         },
         {
           icon: "trash-can",
           label: `Delete permanently`,
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.confirmDeleteForever(targets.map((t) => t.path));
-          },
+          action: () => act(() => ctx.confirmDeleteForever(targets.map((t) => t.path))),
         },
       );
-      return withPluginSection(entries, targets);
+      const paths = targets.map((t) => t.path);
+      return pluginSection(entries, (p) => p.fileMenu?.({ paths }), paths);
     }
     // Open is directly clickable everywhere; the flyout keeps the variants
     // (dirs: tab/pane/terminal, files: the "Open With…" chooser). Executables
@@ -372,26 +295,17 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
         {
           icon: "plus",
           label: "Open in New Tab",
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.newTab(targetPath);
-          },
+          action: () => act(() => ctx.newTab(targetPath)),
         },
         {
           icon: "border-vertical",
           label: "Open in New Pane",
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.openInOtherPane(targetPath);
-          },
+          action: () => act(() => ctx.openInOtherPane(targetPath)),
         },
         {
           icon: "terminal",
           label: "Open Terminal Here",
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.openTerminalHere(targetPath);
-          },
+          action: () => act(() => ctx.openTerminalHere(targetPath)),
         },
       ];
       if (isDarwin(platform) && isAppBundle(targetPath)) {
@@ -400,28 +314,19 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
         entries.push({
           icon: "eye",
           label: "Open",
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.openFileDefault(targetPath);
-          },
+          action: () => act(() => ctx.openFileDefault(targetPath)),
         });
         entries.push({
           icon: "folder",
           label: "Open as Folder",
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.navigate(targetPath);
-          },
+          action: () => act(() => ctx.navigate(targetPath)),
           submenu: folderSub,
         });
       } else {
         entries.push({
           icon: "folder",
           label: "Open",
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.navigate(targetPath);
-          },
+          action: () => act(() => ctx.navigate(targetPath)),
           submenu: folderSub,
         });
       }
@@ -429,26 +334,17 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
       entries.push({
         icon: "play",
         label: "Run",
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.runExecutable(targetPath);
-        },
+        action: () => act(() => ctx.runExecutable(targetPath)),
         submenu: [
           {
             icon: "terminal",
             label: "Run in Terminal",
-            action: () => {
-              ctx.closeFileMenu();
-              ctx.runExecutableInTerminal(targetPath);
-            },
+            action: () => act(() => ctx.runExecutableInTerminal(targetPath)),
           },
           {
             icon: "cog",
             label: "Open With…",
-            action: () => {
-              ctx.closeFileMenu();
-              ctx.openWith(targetPath);
-            },
+            action: () => act(() => ctx.openWith(targetPath)),
           },
         ],
       });
@@ -456,18 +352,12 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
       entries.push({
         icon: "eye",
         label: "Open",
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.openFileDefault(targetPath);
-        },
+        action: () => act(() => ctx.openFileDefault(targetPath)),
         submenu: [
           {
             icon: "cog",
             label: "Open With…",
-            action: () => {
-              ctx.closeFileMenu();
-              ctx.openWith(targetPath);
-            },
+            action: () => act(() => ctx.openWith(targetPath)),
           },
         ],
       });
@@ -476,10 +366,7 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
       entries.push({
         icon: "eye",
         label: isDarwin() ? "Reveal in Finder" : "Show in file manager",
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.reveal?.(targetPath);
-        },
+        action: () => act(() => ctx.reveal?.(targetPath)),
       });
     }
     // actions apply to the whole live selection when the right-clicked tile is
@@ -491,55 +378,40 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
       {
         icon: "content-copy",
         label: `Copy${nSuffix}`,
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.setClipboard("copy", targets);
-        },
+        action: () => act(() => ctx.setClipboard("copy", targets)),
       },
       {
         icon: "content-cut",
         label: `Cut${nSuffix}`,
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.setClipboard("cut", targets);
-        },
+        action: () => act(() => ctx.setClipboard("cut", targets)),
       },
       {
         icon: "content-duplicate",
         label: `Duplicate${nSuffix}`,
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.duplicate(targets.map((t) => t.path));
-        },
+        action: () => act(() => ctx.duplicate(targets.map((t) => t.path))),
       },
       ...(isDir
         ? [
             {
               icon: "content-paste",
               label: pasteLabel(ctx.clipboard()?.items.length ?? 0, " into folder"),
-              action: () => {
-                ctx.closeFileMenu();
-                ctx.pasteSmart(targetPath);
-              },
+              action: () => act(() => ctx.pasteSmart(targetPath)),
             } satisfies ListEntry,
           ]
         : []),
       {
         icon: "pencil",
         label: targets.length > 1 ? `Rename ${targets.length} items…` : "Rename…",
-        action: () => {
-          ctx.closeFileMenu();
-          if (targets.length > 1) ctx.startBulkRename(targets.map((t) => t.path));
-          else ctx.startInlineRename(targetPath);
-        },
+        action: () =>
+          act(() => {
+            if (targets.length > 1) ctx.startBulkRename(targets.map((t) => t.path));
+            else ctx.startInlineRename(targetPath);
+          }),
       },
       {
         icon: "trash-can",
         label: `Trash${nSuffix}`,
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.trashPaths(targets.map((t) => t.path));
-        },
+        action: () => act(() => ctx.trashPaths(targets.map((t) => t.path))),
       },
     );
     // archive ops: real paths only (a recent:// target is not compressible and
@@ -550,10 +422,7 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
         entries.push({
           icon: "zip-box",
           label: archives.length > 1 ? `Extract ${archives.length} Archives Here` : "Extract Here",
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.extractArchive(archives, ctx.cwd());
-          },
+          action: () => act(() => ctx.extractArchive(archives, ctx.cwd())),
         });
       }
       const formats = ctx.compressionFormats();
@@ -561,33 +430,27 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
         entries.push({
           icon: "package",
           label: "Compress to…",
-          action: () => {
-            ctx.closeFileMenu();
-            ctx.compressTo(targets.map((t) => t.path));
-          },
+          action: () => act(() => ctx.compressTo(targets.map((t) => t.path))),
         });
       }
     }
     entries.push({
       icon: "information",
       label: "Properties…",
-      action: () => {
-        ctx.closeFileMenu();
-        ctx.openProperties(inSel && targets.length > 1 ? targets.map((t) => t.path) : targetPath);
-      },
+      action: () =>
+        act(() => ctx.openProperties(inSel && targets.length > 1 ? targets.map((t) => t.path) : targetPath)),
     });
     // Finder tags live in the Properties dialog; macOS only (Linux no-ops)
     if (isDarwin()) {
       entries.push({
         icon: "bookmark",
         label: "Tags…",
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.openProperties(inSel && targets.length > 1 ? targets.map((t) => t.path) : targetPath);
-        },
+        action: () =>
+          act(() => ctx.openProperties(inSel && targets.length > 1 ? targets.map((t) => t.path) : targetPath)),
       });
     }
-    return withPluginSection(entries, targets);
+    const paths = targets.map((t) => t.path);
+    return pluginSection(entries, (p) => p.fileMenu?.({ paths }), paths);
   };
 
   const sortEntries = (): ListEntry[] => {
@@ -595,13 +458,14 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
     // direction; clicking the active key flips ascending/descending.
     // Direction arrow sits at the row's right edge via hint.
     const pick = (key: SortMode, naturalAsc: boolean): void => {
-      ctx.closeFileMenu();
-      if (ctx.sortState.sortBy === key) ctx.sortState.sortAsc = !ctx.sortState.sortAsc;
-      else {
-        ctx.sortState.sortBy = key;
-        ctx.sortState.sortAsc = naturalAsc;
-      }
-      void ctx.renderGrid();
+      act(() => {
+        if (ctx.sortState.sortBy === key) ctx.sortState.sortAsc = !ctx.sortState.sortAsc;
+        else {
+          ctx.sortState.sortBy = key;
+          ctx.sortState.sortAsc = naturalAsc;
+        }
+        void ctx.renderGrid();
+      });
     };
     const entry = (key: SortMode, label: string, naturalAsc: boolean): ListEntry => ({
       label,
@@ -626,65 +490,47 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
       entries.push({
         icon: "trash-can",
         label: "Empty Trash",
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.confirmEmptyTrash();
-        },
+        action: () => act(() => ctx.confirmEmptyTrash()),
       });
       entries.push(selectAllEntry());
-      return withEmptyPluginSection(entries, ctx.cwd());
+      return pluginSection(entries, (p) => p.emptyAreaMenu?.({ cwd: ctx.cwd() }), [ctx.cwd()]);
     }
     if (isVirtualUri(ctx.cwd())) {
       // read-only virtual views: nothing to paste or create here
       entries.push(selectAllEntry());
-      return withEmptyPluginSection(entries, ctx.cwd());
+      return pluginSection(entries, (p) => p.emptyAreaMenu?.({ cwd: ctx.cwd() }), [ctx.cwd()]);
     }
     entries.push(
       {
         icon: "file",
         label: "New File",
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.startInlineCreate("file");
-        },
+        action: () => act(() => ctx.startInlineCreate("file")),
       },
       {
         icon: "folder-plus",
         label: "New Folder",
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.startInlineCreate("folder");
-        },
+        action: () => act(() => ctx.startInlineCreate("folder")),
       },
       selectAllEntry(),
       {
         icon: "content-paste",
         label: pasteLabel(ctx.clipboard()?.items.length ?? 0),
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.pasteSmart(ctx.cwd());
-        },
+        action: () => act(() => ctx.pasteSmart(ctx.cwd())),
       },
       {
         icon: "information",
         label: "Properties…",
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.openProperties(ctx.cwd());
-        },
+        action: () => act(() => ctx.openProperties(ctx.cwd())),
       },
       // nautilus puts shell access in its own group at the bottom
       { sep: true, label: "", action: () => {} },
       {
         icon: "terminal",
         label: "Open Terminal Here",
-        action: () => {
-          ctx.closeFileMenu();
-          ctx.openTerminalHere();
-        },
+        action: () => act(() => ctx.openTerminalHere()),
       },
     );
-    return withEmptyPluginSection(entries, ctx.cwd());
+    return pluginSection(entries, (p) => p.emptyAreaMenu?.({ cwd: ctx.cwd() }), [ctx.cwd()]);
   };
 
   return { sidebarEntriesFor, fileEntriesFor, sortEntries, emptyAreaEntries };

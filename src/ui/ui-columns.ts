@@ -4,9 +4,10 @@
 // selecting a file makes the rightmost column show that file's text preview.
 // Backspace collapses one column (or goes to the parent dir on the root).
 //
-// This is a SEPARATE renderer from ui-grid: it reuses the pure entry builders
-// (buildListRow via makeGridBuilders) for consistent icon/row rendering, but
-// owns its own column-stack state machine and its own scroll containers.
+// This is a SEPARATE renderer from ui-grid: it shares no row builders — each
+// entry row is a hand-built Box+Text carrying only the name (no icons, no entry
+// mouse handlers) — and owns its own column-stack state machine, its own
+// viewport windowing and its own scroll containers.
 
 import path from "node:path";
 import { stat, readFile } from "node:fs/promises";
@@ -45,9 +46,20 @@ export type ColumnsModelOpts = {
   onSelect?: (path: string, isDir: boolean) => void;
 };
 
+// The subset of ColumnsModelOpts the renderer can re-push while the model is
+// live. A construction-time snapshot made the show-hidden and sort toggles
+// silent no-ops: the renderer re-inits the model on a change, but the model
+// kept re-listing with the values it was born with.
+export type ColumnsListOptions = Pick<ColumnsModelOpts, "showHidden" | "sortBy" | "sortAsc">;
+
 // Pure column-stack state machine: testable without a terminal renderer.
 export const makeColumnsModel = (opts: ColumnsModelOpts) => {
   const lister = opts.listDir ?? listDir;
+  const listOptions: ColumnsListOptions = {
+    showHidden: opts.showHidden,
+    sortBy: opts.sortBy,
+    sortAsc: opts.sortAsc,
+  };
   let columns: ColumnData[] = [];
   let activeCol = 0;
   let previewText: string | null = null;
@@ -76,7 +88,7 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
 
   const loadEntries = async (dir: string): Promise<Entry[]> => {
     try {
-      const res = await lister(dir, opts.showHidden, opts.sortBy, opts.sortAsc);
+      const res = await lister(dir, listOptions.showHidden, listOptions.sortBy, listOptions.sortAsc);
       return res;
     } catch {
       return [];
@@ -253,8 +265,13 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
     return false;
   };
 
+  const setOptions = (next: Partial<ColumnsListOptions>): void => {
+    Object.assign(listOptions, next);
+  };
+
   return {
     init,
+    setOptions,
     getColumns,
     getActiveCol,
     getPreview,
@@ -269,15 +286,17 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
 
 export type ColumnsRenderer = {
   renderColumns: () => Promise<void>;
-  syncWindow: () => void;
   handleKey: (ev: KeyEventLike) => boolean;
   isActive: () => boolean;
-  getModel: () => ReturnType<typeof makeColumnsModel>;
 };
 
 // the columns pane reads the config bindings so its nav keys never shadow a
 // modifier/remap (alt+left history, alt+up parent, shift+arrow extend…)
 export type ColumnsRendererCtx = GridRendererCtx & {
+  // the columns view always opens files and navigates directories: the prod
+  // columns site (wiring/grid) supplies both, so there is no absent-seam mode
+  openFileDefault(p: string): void;
+  navigate(dir: string): void;
   keybinds?(action: KeyAction): string[];
   // active-entry sink: wiring feeds the shared selection model (status bar,
   // preview/info, file actions)
@@ -294,9 +313,7 @@ export const makeColumnsRenderer = (ctx: ColumnsRendererCtx): ColumnsRenderer =>
     sortAsc: ctx.state.sortAsc,
     openFile: ctx.openFileDefault,
     onSelect: (p, isDir) => ctx.onSelect?.(p, isDir),
-    onNavigate: (dir) => {
-      ctx.navigate?.(dir);
-    },
+    onNavigate: (dir) => ctx.navigate(dir),
   });
 
   let initialized = false;
@@ -320,6 +337,13 @@ export const makeColumnsRenderer = (ctx: ColumnsRendererCtx): ColumnsRenderer =>
       lastHidden = ctx.state.showHidden;
       lastSort = ctx.state.sortBy;
       lastAsc = ctx.state.sortAsc;
+      // push the live toggles into the model first: its constructor snapshot
+      // would otherwise re-list with the values the renderer was built with
+      model.setOptions({
+        showHidden: ctx.state.showHidden,
+        sortBy: ctx.state.sortBy,
+        sortAsc: ctx.state.sortAsc,
+      });
       await model.init(ctx.state.cwd);
       initialized = true;
     } else {
@@ -423,10 +447,6 @@ export const makeColumnsRenderer = (ctx: ColumnsRendererCtx): ColumnsRenderer =>
     scroller.content.add(rowContainer);
   };
 
-  const syncWindow = (): void => {
-    // Columns view does not use windowed slide; no-op
-  };
-
   const enterAlias = (name: string): string | null =>
     name === "enter" ? "return" : name === "return" ? "enter" : null;
 
@@ -493,9 +513,7 @@ export const makeColumnsRenderer = (ctx: ColumnsRendererCtx): ColumnsRenderer =>
 
   return {
     renderColumns,
-    syncWindow,
     handleKey,
     isActive: () => ctx.viewMode() === "columns",
-    getModel: () => model,
   };
 };

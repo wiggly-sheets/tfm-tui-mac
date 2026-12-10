@@ -281,7 +281,7 @@ export const makeFileAnim = (ctx: FileAnimCtx) => {
   const play = (target: FileAnimTarget): FileAnimMode => {
     try {
       const o = ctx.opts();
-      const vh = typeof ctx.renderer?.terminalHeight === "number" ? ctx.renderer.terminalHeight : 24;
+      const vh = typeof ctx.renderer.terminalHeight === "number" ? ctx.renderer.terminalHeight : 24;
       // max-files: the whole-grid render-list rewalk on every animation frame
       // scales with TOTAL files — over the knob, appear instantly instead of
       // janking through the animation (0 = the knob is off)
@@ -410,7 +410,7 @@ export const makeFileAnim = (ctx: FileAnimCtx) => {
   // attach (including other test files in the same process) throws out of
   // detach and no timeline ever advances again.
   try {
-    if (typeof ctx.renderer?.setFrameCallback === "function") engine.attach(ctx.renderer);
+    if (typeof ctx.renderer.setFrameCallback === "function") engine.attach(ctx.renderer);
   } catch {}
 
   return { play, stop };
@@ -467,78 +467,59 @@ type TileHoverCtx = {
   uiStyle(): UiStyle;
   setIconState(spec: IconSpec | undefined, idx: number): void;
   // clipboard cut-dim resolution (mirrors selection.setTileVisual)
-  isCutKey?(key: string): boolean;
+  isCutKey(key: string): boolean;
   hoverLiftOpts(): HoverLiftOpts;
-  // transparent-bg force: rest repaints release to transparent. Optional so
-  // test fakes keep working.
-  transparentForce?(): boolean;
+  // transparent-bg force: rest repaints release to transparent
+  transparentForce(): boolean;
 };
 
-type HoverCur = {
-  key: string;
-  refs: SelTileRef;
-  node: MaybeNode;
-  slot: MaybeNode;
-  label: MaybeNode;
+// --- Tile hover lift: shared engine for the grid (makeTileHoverAnim) AND the
+// sidebar rows (makeSidebarHover). A whole-cell translate on over, released
+// on out/abandon, with an optional paint hook for the grid's own visuals. ---
+
+export type HoverLiftCtx<Refs> = {
+  byId(id: string): MaybeNode;
+  refs(): Map<string, Refs>;
+  opts(): { enabled: boolean; direction: string; includeLabel: boolean };
+  nodeId(refs: Refs): string;
+  slotId(refs: Refs): string;
+  labelId(refs: Refs): string;
+  selected(refs: Refs): boolean;
+  liftAllowed(refs: Refs): boolean;
+  // optional: repaint the entry's own visuals (grid: bg/icon/label). Absent =
+  // lift only (sidebar rows are painted by normalizePlaces).
+  paint?(key: string, refs: Refs, hovered: boolean): void;
+  // optional: full rest repaint of an abandoned entry (visuals + lift); default
+  // = drop the lift only. `node` is the node captured at hover time so the
+  // adapter can keep base's owned-node gate (a rebuilt entry's fresh node
+  // stays at rest — restPaint/dropLift both skipped non-owned nodes).
+  release?(cur: { key: string; refs: Refs; node: MaybeNode }): void;
 };
 
-export const makeTileHoverAnim = (ctx: TileHoverCtx) => {
-  let current: HoverCur | null = null;
+export const makeHoverLift = <Refs>(ctx: HoverLiftCtx<Refs>) => {
+  type Cur = { key: string; refs: Refs; node: MaybeNode };
+  let current: Cur | null = null;
 
-  // cut state is resolved like selection.setTileVisual: only unselected
-  // clipboard tiles render dimmed
-  const restIconIdx = (refs: SelTileRef, key: string): number => {
-    const cut = !refs.selected && ctx.isCutKey?.(key) === true;
-    return cut ? IconStateIdx.Cut : TileVisual.Rest;
-  };
-  const restLabelFg = (refs: SelTileRef, key: string): string =>
-    !refs.selected && ctx.isCutKey?.(key) === true ? ctx.colors().sidebarFgMuted : refs.baseFg;
-
-  const writeBg = (node: NodeLike, hex: string): void => {
-    try {
-      node.backgroundColor = hex === "transparent" ? "transparent" : hex;
-    } catch {}
-  };
-
-  // A tile copied from a previous build may have been destroyed by a grid
-  // rebuild, so only repaint the node refs when byId still resolves to them.
-  const ownedNode = (cur: HoverCur | null): MaybeNode => {
+  const ownedNode = (cur: Cur | null): MaybeNode => {
     if (!cur) return null;
     try {
-      const node = ctx.byId(cur.refs.tileId);
+      const node = ctx.byId(ctx.nodeId(cur.refs));
       return node === cur.node ? node : null;
     } catch {
       return null;
     }
   };
-  const ownedSlot = (cur: HoverCur | null): MaybeNode => {
-    if (!cur) return null;
-    try {
-      return cur.refs.iconSlotId ? ctx.byId(cur.refs.iconSlotId) : null;
-    } catch {
-      return null;
-    }
-  };
-  const ownedLabel = (cur: HoverCur | null): MaybeNode => {
-    if (!cur) return null;
-    try {
-      return cur.refs.labelId ? ctx.byId(cur.refs.labelId) : null;
-    } catch {
-      return null;
-    }
-  };
 
-  const dropLift = (cur: HoverCur | null): void => {
+  const dropLift = (cur: Cur | null): void => {
     if (!cur) return;
-    const node = ownedNode(cur);
-    if (!node) return;
-    const slot = ownedSlot(cur);
-    const label = ownedLabel(cur);
+    if (!ownedNode(cur)) return;
     try {
+      const slot = ctx.slotId(cur.refs) ? ctx.byId(ctx.slotId(cur.refs)) : null;
       if (slot) {
         slot.translateX = 0;
         slot.translateY = 0;
       }
+      const label = ctx.labelId(cur.refs) ? ctx.byId(ctx.labelId(cur.refs)) : null;
       if (label) {
         label.translateX = 0;
         label.translateY = 0;
@@ -546,117 +527,91 @@ export const makeTileHoverAnim = (ctx: TileHoverCtx) => {
     } catch {}
   };
 
-  // transparent-bg force as a surface-seam value (absent = today's behavior)
-  const tForce = (): TransparentBgMode | undefined => (ctx.transparentForce?.() ? "force" : undefined);
-
-  // repaint `cur` to its resting look: cut-dim icon + label when the tile is
-  // on the clipboard (unselected), plain rest otherwise, plus the rest bg and a
-  // released lift. Skips a selected tile entirely — selection owns its visuals.
-  const restPaint = (cur: HoverCur | null): void => {
-    if (!cur) return;
-    try {
-      const node = ownedNode(cur);
-      if (!node) return;
-      if (!cur.refs.selected) {
-        ctx.setIconState(cur.refs.iconSpec, restIconIdx(cur.refs, cur.key));
-        const lab = ctx.byId(cur.refs.labelId);
-        if (lab) lab.fg = restLabelFg(cur.refs, cur.key);
-        writeBg(node, restTileBg(ctx.uiStyle(), ctx.colors(), tForce()));
-      }
-    } catch {}
-    dropLift(cur);
-  };
-
   const playHover = (key: string, hovered: boolean): void => {
     try {
-      const refs = ctx.tileRefs().get(key);
+      const refs = ctx.refs().get(key);
       if (!refs) return;
-      const node = ctx.byId(refs.tileId);
+      const node = ctx.byId(ctx.nodeId(refs));
       if (!node) return;
-      const slot = refs.iconSlotId ? ctx.byId(refs.iconSlotId) : null;
-      const labNode = refs.labelId ? ctx.byId(refs.labelId) : null;
-      const opts = ctx.hoverLiftOpts();
+      const opts = ctx.opts();
 
       if (!opts.enabled) {
-        // feature off = today's instant snap, no lift
+        // feature off = today's instant snap, no lift; an owned lift from a
+        // previous on-state is still released
         if (current) {
-          restPaint(current);
+          if (ctx.release) ctx.release(current);
+          else dropLift(current);
           current = null;
         }
-        if (refs.selected) return; // selection owns the icon/bg visuals
-        const offColors = ctx.colors();
-        const offHex = hovered ? offColors.hoverBg : restTileBg(ctx.uiStyle(), offColors, tForce());
-        try {
-          ctx.setIconState(refs.iconSpec, hovered ? TileVisual.Hover : restIconIdx(refs, key));
-          // hover-in lifts the label to white (readable on the hover fill);
-          // hover-out restores the rest fg — same contract as setTileVisual
-          const lab = ctx.byId(refs.labelId);
-          if (lab) lab.fg = hovered ? offColors.white : restLabelFg(refs, key);
-          if (slot) {
-            slot.translateX = 0;
-            slot.translateY = 0;
-          }
-          if (labNode) {
-            labNode.translateX = 0;
-            labNode.translateY = 0;
-          }
-        } catch {}
-        writeBg(node, offHex);
+        if (ctx.selected(refs)) return;
+        ctx.paint?.(key, refs, hovered);
+        // base grid disabled path also zeroed THIS entry's slot/label
+        // translate (paint entries only; lift-only rows never lifted here)
+        if (ctx.paint) {
+          try {
+            const slot = ctx.slotId(refs) ? ctx.byId(ctx.slotId(refs)) : null;
+            if (slot) {
+              slot.translateX = 0;
+              slot.translateY = 0;
+            }
+            const labNode = ctx.labelId(refs) ? ctx.byId(ctx.labelId(refs)) : null;
+            if (labNode) {
+              labNode.translateX = 0;
+              labNode.translateY = 0;
+            }
+          } catch {}
+        }
         return;
       }
 
-      // an out ALWAYS releases a lift we own — selection paints icon/bg but
+      // an out always releases a lift we own — selection paints icon/bg but
       // never translate, so a click that selected the tile still drops it
       if (!hovered) {
         if (current?.key === key) {
           dropLift(current);
           current = null;
         }
-        if (refs.selected) return; // selection owns the icon/bg visuals
-      } else if (refs.selected) {
+        if (ctx.selected(refs)) return;
+        if (!ctx.paint) return; // lift-only rows: out is only a release
+      } else if (ctx.selected(refs)) {
         // a repaint changing the hit grid re-fires a SYNTHETIC over on the
-        // STATIONARY cursor (AGENTS OpenTUI rule), so playHover(key, true) can
-        // arrive on a tile whose selection just flipped with NO out ever
-        // firing: the owned lift must be released here, or the selected tile
-        // stays nudged (the "hover stuck on select" bug) until the pointer
-        // leaves it — a mouse-out that may never come when the click is the
-        // last gesture before the user's eyes go to the preview/grid.
+        // STATIONARY cursor: release any owned lift, then bail (selection owns
+        // the icon/bg visuals)
         if (current?.key === key) {
           dropLift(current);
           current = null;
         }
-        return; // selection owns the icon/bg visuals
+        return;
       }
 
-      const colors = ctx.colors();
-      const toHex = hovered ? colors.hoverBg : restTileBg(ctx.uiStyle(), colors, tForce());
-      // icon raster + label flip instantly (hover-in never dims — cut only
-      // applies at Rest, exactly like setTileVisual)
-      try {
-        ctx.setIconState(refs.iconSpec, hovered ? TileVisual.Hover : restIconIdx(refs, key));
-        const lab = ctx.byId(refs.labelId);
-        if (lab) lab.fg = hovered ? colors.white : restLabelFg(refs, key);
-      } catch {}
-      writeBg(node, toHex);
+      // paint visuals (both hovered and un-hovered)
+      if (ctx.paint) ctx.paint(key, refs, hovered);
 
-      // sweep: the pointer moved to another tile without an out landing first
-      if (hovered && current && current.key !== key) restPaint(current);
+      // sweep: the pointer moved to another entry without an out landing first
+      if (hovered && current && current.key !== key) {
+        if (ctx.release) ctx.release(current);
+        else dropLift(current);
+        current = null;
+      }
+
       const delta = hoverLiftDelta(opts.direction);
-      const lift = hovered && refs.hoverLift === true;
+      const lift = hovered && ctx.liftAllowed(refs);
       try {
+        const slot = ctx.slotId(refs) ? ctx.byId(ctx.slotId(refs)) : null;
         if (slot) {
           slot.translateX = lift ? delta.dx : 0;
           slot.translateY = lift ? delta.dy : 0;
         }
+        const labNode = ctx.labelId(refs) ? ctx.byId(ctx.labelId(refs)) : null;
         if (labNode) {
           const withLabel = lift && opts.includeLabel;
           labNode.translateX = withLabel ? delta.dx : 0;
           labNode.translateY = withLabel ? delta.dy : 0;
         }
       } catch {}
-      current = hovered ? { key, refs, node, slot, label: labNode } : null;
+      current = hovered ? { key, refs, node } : null;
     } catch {
-      // never strand a lifted tile when an unexpected lookup/paint fails
+      // never strand a lifted entry when an unexpected lookup/paint fails
       try {
         dropLift(current);
       } catch {}
@@ -665,4 +620,82 @@ export const makeTileHoverAnim = (ctx: TileHoverCtx) => {
   };
 
   return { playHover };
+};
+
+// --- Tile hover animation: thin adapter over the shared lift engine. The grid
+// keeps its own paint (bg/icon/label/cut-dim) and restPaint (release) hooks;
+// the engine owns current/lift/sweep. ---
+export const makeTileHoverAnim = (ctx: TileHoverCtx) => {
+  const tForce = (): TransparentBgMode | undefined => (ctx.transparentForce() ? "force" : undefined);
+
+  const restIconIdx = (refs: SelTileRef, key: string): number => {
+    const cut = !refs.selected && ctx.isCutKey(key);
+    return cut ? IconStateIdx.Cut : TileVisual.Rest;
+  };
+  const restLabelFg = (refs: SelTileRef, key: string): string =>
+    !refs.selected && ctx.isCutKey(key) ? ctx.colors().sidebarFgMuted : refs.baseFg;
+
+  const writeBg = (node: NodeLike, hex: string): void => {
+    try {
+      node.backgroundColor = hex === "transparent" ? "transparent" : hex;
+    } catch {}
+  };
+
+  return makeHoverLift<SelTileRef>({
+    byId: ctx.byId,
+    refs: () => ctx.tileRefs(),
+    opts: () => {
+      const o = ctx.hoverLiftOpts();
+      return { enabled: o.enabled, direction: o.direction, includeLabel: o.includeLabel };
+    },
+    nodeId: (r) => r.tileId,
+    slotId: (r) => r.iconSlotId ?? "",
+    labelId: (r) => r.labelId ?? "",
+    selected: (r) => r.selected,
+    liftAllowed: (r) => r.hoverLift === true,
+    paint: (key, refs, hovered) => {
+      const colors = ctx.colors();
+      const toHex = hovered ? colors.hoverBg : restTileBg(ctx.uiStyle(), colors, tForce());
+      try {
+        ctx.setIconState(refs.iconSpec, hovered ? TileVisual.Hover : restIconIdx(refs, key));
+        const lab = ctx.byId(refs.labelId);
+        if (lab) lab.fg = hovered ? colors.white : restLabelFg(refs, key);
+      } catch {}
+      const node = ctx.byId(refs.tileId);
+      if (node) writeBg(node, toHex);
+    },
+    release: (cur) => {
+      const refs = cur.refs;
+      // base restPaint owned-node gate: a tile rebuilt under the same id is a
+      // fresh node at rest — painting it here would clobber the synthetic
+      // re-over that presses it; dropLift skipped it too
+      try {
+        if (ctx.byId(refs.tileId) !== cur.node) return;
+      } catch {
+        return;
+      }
+      try {
+        const node = ctx.byId(refs.tileId);
+        if (node && !refs.selected) {
+          ctx.setIconState(refs.iconSpec, restIconIdx(refs, cur.key));
+          const lab = ctx.byId(refs.labelId);
+          if (lab) lab.fg = restLabelFg(refs, cur.key);
+          writeBg(node, restTileBg(ctx.uiStyle(), ctx.colors(), tForce()));
+        }
+      } catch {}
+      // drop the lift too
+      try {
+        const slot = refs.iconSlotId ? ctx.byId(refs.iconSlotId) : null;
+        if (slot) {
+          slot.translateX = 0;
+          slot.translateY = 0;
+        }
+        const lab = refs.labelId ? ctx.byId(refs.labelId) : null;
+        if (lab) {
+          lab.translateX = 0;
+          lab.translateY = 0;
+        }
+      } catch {}
+    },
+  });
 };

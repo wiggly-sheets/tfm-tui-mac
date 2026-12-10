@@ -4,7 +4,6 @@ import { createTestRenderer } from "@opentui/core/testing";
 import {
   MAX_TOAST_LINES,
   makeNotify,
-  repositionToasts,
   toastLevelMeta,
   truncateToastText,
   wrapToastText,
@@ -230,7 +229,7 @@ describe("toast dedupe + resize", () => {
 
   test("a terminal resize repositions live toasts at the new right edge", () => {
     const h = makeFake({ durationMs: 10_000 });
-    const { notify } = makeNotify(h.ctx);
+    const { notify, repositionToasts } = makeNotify(h.ctx);
     notify("resize me");
     const node = h.nodes.get("tfm-toast-1")!;
     expect(node.top).toBe(1);
@@ -339,6 +338,7 @@ describe("notify stacking (real renderer)", () => {
         setIconState: () => false,
         drainIconQueue: () => {},
         notifySticky: (children: any[], opts?: { width?: number; height?: number }) => notifySticky(children, opts),
+        setPointer: () => {},
       });
       // the slide-in (180ms) is timer work: run it on the fake clock, then
       // paint the settled frame once

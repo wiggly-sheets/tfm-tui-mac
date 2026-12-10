@@ -34,7 +34,6 @@ const mkCtx = () => {
     geom: { sw: 0, tileW: 0, tileH: 0, iconCells: 0 },
     eff: { sidebar: 0, preview: 0 },
     renderAll: 0,
-    clearIconCaches: 0,
     clearFailedThumbs: 0,
     resetIconQueue: 0,
     syncThumbnailFit: 0,
@@ -75,9 +74,6 @@ const mkCtx = () => {
     renderAll: () => {
       calls.renderAll++;
     },
-    clearIconCaches: () => {
-      calls.clearIconCaches++;
-    },
     clearFailedThumbs: () => {
       calls.clearFailedThumbs++;
     },
@@ -93,6 +89,16 @@ const mkCtx = () => {
     syncTerminalHeight: () => {
       calls.syncTerminalHeight++;
     },
+    syncIconSlider: () => {},
+    normalizePanes: () => {},
+    rethemeDividers: () => {},
+    syncSortMode: () => {},
+    syncShowHidden: () => {},
+    isTtyMode: () => false,
+    leafIds: () => ["p0", "p1"],
+    restyleScrollbars: () => {},
+    floatRepaints: [],
+    onConfigApplied: () => {},
     repaintButtons: () => {
       calls.repaintButtons++;
     },
@@ -202,7 +208,6 @@ describe("applyConfig", () => {
     const fresh = clone(defaultConfig);
     fresh.theme.accent = "#ff0000";
     retheme.applyConfig(fresh);
-    expect(ctx.calls.clearIconCaches).toBe(0);
     expect(ctx.calls.clearFailedThumbs).toBe(1);
     expect(ctx.calls.resetIconQueue).toBe(1);
     expect(ctx.calls.syncTerminalTheme).toBe(1);
@@ -271,7 +276,6 @@ describe("applyConfig", () => {
     fresh.ui.ttyMode = "on";
     fresh.theme.accent = "#123456";
     retheme.applyConfig(fresh);
-    expect(ctx.calls.clearIconCaches).toBe(baseline.clearIconCaches);
     expect(ctx.calls.resetIconQueue).toBe(baseline.resetIconQueue);
     expect(ctx.calls.renderAll).toBe(baseline.renderAll);
     expect(ctx.config.theme.accent).toBe("#123456"); // still STORED for life off-console
@@ -283,7 +287,6 @@ describe("applyConfig", () => {
     const fresh = clone(defaultConfig);
     fresh.ui.showHidden = true;
     retheme.applyConfig(fresh);
-    expect(ctx.calls.clearIconCaches).toBe(0);
     expect(ctx.calls.clearFailedThumbs).toBe(0);
     expect(ctx.calls.resetIconQueue).toBe(0);
     expect(ctx.calls.renderAll).toBe(1);
@@ -297,7 +300,6 @@ describe("applyConfig", () => {
     const fresh = clone(defaultConfig);
     fresh.ui.icons = "transparent";
     retheme.applyConfig(fresh);
-    expect(ctx.calls.clearIconCaches).toBe(0);
     expect(ctx.calls.clearFailedThumbs).toBe(1);
     expect(ctx.calls.resetIconQueue).toBe(1);
     expect(ctx.calls.renderAll).toBe(1);
@@ -312,7 +314,6 @@ describe("applyConfig", () => {
     const on = clone(defaultConfig);
     (on.ui as Record<string, unknown>).forceGlyph = true;
     retheme.applyConfig(on);
-    expect(ctx.calls.clearIconCaches).toBe(0);
     expect(ctx.calls.clearFailedThumbs).toBe(1);
     expect(ctx.calls.resetIconQueue).toBe(1);
   });
@@ -712,6 +713,7 @@ describe("open-float repaints", () => {
         floats,
         escHintBtn: (id) => Box({ id, width: 3, height: 1 }),
         drainIconQueue: () => {},
+        setPointer: () => {},
         commands: () => [{ label: "quit tfm", run: () => {} }],
       });
       pick.open({ title: "Palette" });

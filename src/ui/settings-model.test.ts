@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { makeSettingModel, type SettingsModelCtx } from "./settings-model";
+import { SPECIAL_UI_PROPS, GATING_MASTERS } from "./settings-model";
 import { defaultConfig, KEY_SCHEMA, UI_SCHEMA, type Config } from "../config/config-schema";
 import { THEME_PRESETS } from "../config/themes";
 import { makePluginStore } from "../plugins/plugins";
@@ -1300,5 +1301,20 @@ describe("dependent rows hide behind their master toggle (progressive disclosure
     // dependents themselves paint by id (no rebuild needed)
     const plain = h.byLabel("toast duration");
     expect("repaint" in plain && plain.repaint).toBeFalsy();
+  });
+});
+
+describe("special/gating prop sets stay in sync with UI_SCHEMA", () => {
+  test("every SPECIAL_UI_PROPS entry exists in UI_SCHEMA", () => {
+    for (const prop of SPECIAL_UI_PROPS) {
+      expect(UI_SCHEMA.some((r) => r.prop === prop)).toBe(true);
+    }
+  });
+  test("every GATING_MASTERS entry exists in UI_SCHEMA as a bool row", () => {
+    for (const prop of GATING_MASTERS) {
+      const row = UI_SCHEMA.find((r) => r.prop === prop);
+      expect(row).toBeDefined();
+      expect(row!.kind).toBe("bool");
+    }
   });
 });

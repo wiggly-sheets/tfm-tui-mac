@@ -9,7 +9,8 @@ import { Box, type CliRenderer, type KeyEvent, Input, Text } from "@opentui/core
 import path from "node:path";
 import { readdirSync } from "node:fs";
 import type { Theme } from "../config/config";
-import { makeModalScrim } from "./ui-dialogs";
+import { makeFloatPanel } from "./float-panel";
+import { openModalScrim } from "./ui-dialogs";
 import { isNavigableTarget } from "./ui-toolbar";
 import type { UiStyle } from "../config/config-schema";
 import type { Floats } from "./floats";
@@ -76,7 +77,7 @@ type GoToCtx = {
   // the path edit's commit check (default = isNavigableTarget)
   list?: DirLister;
   isNavigable?: (target: string) => boolean;
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
 };
 
 const PANEL_W = 60;
@@ -87,7 +88,6 @@ export const gotoPanelWidth = (termW: number): number => Math.max(20, Math.min(P
 export const gotoRows = (termH: number): number => Math.max(1, Math.min(MAX_ROWS, termH - 8));
 
 export const makeGoToFolder = (ctx: GoToCtx) => {
-  let opened = false;
   let suggestions: string[] = [];
   let selIdx = -1;
   let maxRows = MAX_ROWS;
@@ -103,20 +103,81 @@ export const makeGoToFolder = (ctx: GoToCtx) => {
     }
   };
 
-  const rawClose = (): void => {
-    opened = false;
-    suggestions = [];
-    selIdx = -1;
-    try {
-      ctx.byId("tfm-goto-input")?.blur?.();
-    } catch {}
-    const scrim = ctx.byId("tfm-goto");
-    scrim?.parent?.remove(scrim);
-    ctx.setPointer?.("default");
-  };
+  // lifecycle (open flag, scrim removal, pointer restore) lives in the
+  // shared panel factory
+  const panel = makeFloatPanel<void, void>(
+    { floats: ctx.floats, byId: ctx.byId, uiStyle: ctx.uiStyle, colors: ctx.colors, setPointer: ctx.setPointer },
+    {
+      kind: "gotofolder",
+      id: "tfm-goto",
+      surfaceId: "tfm-goto-panel",
+      blurId: "tfm-goto-input",
+      focusId: () => "tfm-goto-input",
+      onClose: () => {
+        suggestions = [];
+        selIdx = -1;
+      },
+      mount: () => {
+        suggestions = [];
+        selIdx = -1;
+        const c = ctx.colors();
+        const panelW = gotoPanelWidth(ctx.renderer().terminalWidth);
+        maxRows = gotoRows(ctx.renderer().terminalHeight);
+        openModalScrim(
+          { rootAdd: ctx.rootAdd, stripSelectable: ctx.stripSelectable, uiStyle: ctx.uiStyle, colors: ctx.colors },
+          { id: "tfm-goto", zIndex: 3750, panelWidth: panelW, onClose: () => close() },
+          Box(
+            { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, paddingRight: 1 },
+            Text({ id: "tfm-goto-title", content: "Go to Folder", fg: c.accent }),
+            Box({ flexGrow: 1 }),
+            ctx.escHintBtn("tfm-goto-esc", () => close()),
+          ),
+          Box(
+            { width: "100%", paddingLeft: 2, paddingRight: 2, paddingTop: 1 },
+            Input({
+              id: "tfm-goto-input",
+              width: panelW - 6,
+              placeholder: "Path (Tab completes)",
+              backgroundColor: c.accentBg,
+              focusedBackgroundColor: c.accentBg,
+              textColor: c.white,
+            }),
+          ),
+          Box({ id: "tfm-goto-list", width: "100%", flexDirection: "column", paddingTop: 1 }),
+        );
+        void ctx.drainIconQueue();
+        const input = ctx.byId("tfm-goto-input");
+        const prevHandler = input?.handleKeyPress?.bind(input);
+        if (input) {
+          input.on?.("input", refresh);
+          input.handleKeyPress = (key: KeyEvent) => {
+            if (key?.name === "escape") {
+              close();
+              return true;
+            }
+            if (key?.name === "return") {
+              submit();
+              return true;
+            }
+            if (key?.name === "tab") {
+              complete();
+              return true;
+            }
+            if (key?.name === "up" || key?.name === "down") {
+              moveCursor(key.name === "up" ? -1 : 1);
+              return true;
+            }
+            return prevHandler ? prevHandler(key) : false;
+          };
+        }
+        // focus handled by factory 10ms timer
+        refresh();
+      },
+    },
+  );
 
   const close = (): void => {
-    ctx.floats.close("gotofolder");
+    panel.close();
   };
 
   const renderList = (): void => {
@@ -190,78 +251,31 @@ export const makeGoToFolder = (ctx: GoToCtx) => {
   };
 
   const open = (): void => {
-    if (opened) close();
-    ctx.floats.open("gotofolder", rawClose);
-    opened = true;
-    suggestions = [];
-    selIdx = -1;
-    const c = ctx.colors();
-    const panelW = gotoPanelWidth(ctx.renderer().terminalWidth);
-    maxRows = gotoRows(ctx.renderer().terminalHeight);
-    const scrim = makeModalScrim(
-      { uiStyle: ctx.uiStyle, colors: ctx.colors },
-      {
-        id: "tfm-goto",
-        zIndex: 3750,
-        panelWidth: panelW,
-        onClose: () => close(),
-      },
-      Box(
-        { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, paddingRight: 1 },
-        Text({ id: "tfm-goto-title", content: "Go to Folder", fg: c.accent }),
-        Box({ flexGrow: 1 }),
-        ctx.escHintBtn("tfm-goto-esc", () => close()),
-      ),
-      Box(
-        // no fixed height: height 1 + paddingTop 1 overflows a 1-row box
-        { width: "100%", paddingLeft: 2, paddingRight: 2, paddingTop: 1 },
-        Input({
-          id: "tfm-goto-input",
-          width: panelW - 6,
-          placeholder: "Path (Tab completes)",
-          backgroundColor: c.accentBg,
-          focusedBackgroundColor: c.accentBg,
-          textColor: c.white,
-        }),
-      ),
-      Box({ id: "tfm-goto-list", width: "100%", flexDirection: "column", paddingTop: 1 }),
-    );
-    ctx.rootAdd(scrim);
-    ctx.stripSelectable();
-    void ctx.drainIconQueue();
-    const input = ctx.byId("tfm-goto-input");
-    const prevHandler = input?.handleKeyPress?.bind(input);
-    if (input) {
-      input.on?.("input", refresh);
-      // intercept enter/tab/arrows at the source (focused Inputs consume keys
-      // before the global handler, same lesson as the path edit)
-      input.handleKeyPress = (key: KeyEvent) => {
-        if (key?.name === "escape") {
-          close();
-          return true;
-        }
-        if (key?.name === "return") {
-          submit();
-          return true;
-        }
-        if (key?.name === "tab") {
-          complete();
-          return true;
-        }
-        if (key?.name === "up" || key?.name === "down") {
-          moveCursor(key.name === "up" ? -1 : 1);
-          return true;
-        }
-        return prevHandler ? prevHandler(key) : false;
-      };
-    }
-    // focus after mount (same deferred pattern as pick/prompt)
-    setTimeout(() => {
+    panel.open();
+  };
+
+  // theme-switch repaint (wiring/settings floatRepaints): panel surface via
+  // the shared repaint, then title fg + input colors + a list re-render from
+  // the live palette. No-op while closed (panel.repaint guards on the open flag).
+  const repaint = (): void => {
+    panel.repaint(() => {
+      const c = ctx.colors();
       try {
-        ctx.byId("tfm-goto-input")?.focus?.();
+        const t = ctx.byId("tfm-goto-title");
+        if (t) t.fg = c.accent;
       } catch {}
-    }, 10);
-    refresh();
+      try {
+        const i = ctx.byId("tfm-goto-input");
+        if (i) {
+          i.backgroundColor = c.accentBg;
+          i.focusedBackgroundColor = c.accentBg;
+          i.textColor = c.white;
+        }
+      } catch {}
+      try {
+        renderList();
+      } catch {}
+    });
   };
 
   // router fallback (the input usually consumes these first — see the source
@@ -279,7 +293,8 @@ export const makeGoToFolder = (ctx: GoToCtx) => {
     open,
     close,
     handleKey,
-    isOpen: (): boolean => opened,
+    repaint,
+    isOpen: (): boolean => panel.isOpen(),
     // test seams: drive the value + read live suggestions without Input events
     setValue: (v: string): void => setInput(v),
     suggestions: (): string[] => suggestions,

@@ -99,7 +99,7 @@ describe("completeGotoPath", () => {
 
 // --- widget smoke: public surface + injected lister, real render root ---
 
-const colors = defaultConfig.theme as Theme;
+let colors = defaultConfig.theme as Theme;
 
 const mkGoto = (
   t: TestRendererSetup,
@@ -200,5 +200,42 @@ describe("go-to-folder widget", () => {
   test("defaultDirLister reads a real dir and never throws on a miss", () => {
     expect(defaultDirLister("/definitely/not/here/xyz").length).toBe(0);
     expect(Array.isArray(defaultDirLister(import.meta.dir))).toBe(true);
+  });
+
+  test("repaint() refreshes title, input and list after a theme switch; closed repaint is a no-op", async () => {
+    const t = await createTestRenderer({ width: 90, height: 24 });
+    const prev = colors;
+    try {
+      const floats = makeFloats();
+      const goto = mkGoto(
+        t,
+        floats,
+        () => {},
+        () => {},
+      );
+      goto.open();
+      await t.renderOnce();
+      goto.setValue("~/Do");
+      goto.handleKey({ name: "down" }); // select the first suggestion: row 0 gets accentBg
+      const hexInts = (hex: string): [number, number, number, number] => {
+        const n = Number.parseInt(hex.slice(1), 16);
+        return [(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff, 255];
+      };
+      colors = { ...prev, accent: "#123456", accentBg: "#654321", white: "#abcdef" };
+      goto.repaint();
+      const title = t.renderer.root.findDescendantById("tfm-goto-title") as any;
+      expect([...title.fg.toInts()]).toEqual(hexInts("#123456"));
+      const input = t.renderer.root.findDescendantById("tfm-goto-input") as any;
+      expect([...input.backgroundColor.toInts()]).toEqual(hexInts("#654321"));
+      expect([...input.textColor.toInts()]).toEqual(hexInts("#abcdef"));
+      // the list was re-rendered from the live palette: the active row's bg changed
+      const row = t.renderer.root.findDescendantById("tfm-goto-row-0") as any;
+      expect([...row.backgroundColor.toInts()]).toEqual(hexInts("#654321"));
+      goto.close();
+      expect(() => goto.repaint()).not.toThrow();
+    } finally {
+      colors = prev;
+      t.renderer.destroy();
+    }
   });
 });

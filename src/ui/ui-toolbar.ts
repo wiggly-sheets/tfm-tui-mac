@@ -12,7 +12,7 @@ import { applySurface, btnSurface, type UiStyle } from "./style";
 import type { Theme } from "../config/config";
 import { RECENT_URI, STARRED_URI, isVirtualUri } from "../fs/uri";
 import type { IconSlotHandle, IconSpec, IconState, SlotElement } from "./ui-slots";
-import { hoverEvents, navIconState, toggleIconState } from "./ui-slots";
+import { hoverEvents, iconButton, navIconState, toggleIconState } from "./ui-slots";
 import type { ListEntry } from "./ui-menu";
 import type { NotifyLevel } from "../lib/notify-level";
 import type { MaybeNode } from "../lib/node-like";
@@ -45,7 +45,7 @@ type ToolbarCtx = {
   closeFileMenu(): void;
   blurTerminal(): void;
   // focus this toolbar's pane on any press (deferred: grid wires after chrome)
-  focusPane?(): void;
+  focusPane(): void;
   navigate(dir: string): void;
   notify(msg: string, title?: string, level?: NotifyLevel): void;
   canBack(): boolean;
@@ -57,21 +57,20 @@ type ToolbarCtx = {
   cwd(): string;
   home: string;
   // transparent-bg force: toolbar rest fills clear so the terminal shows
-  // through. Optional so test fakes keep working.
-  transparentForce?(): boolean;
+  // through.
+  transparentForce(): boolean;
   // per-navigate directory-bar animation: renderCrumbs calls this with the ids
   // of ONLY the newly appeared crumbs after rebuilding for a changed cwd
   // (first build + same-target rebuilds pass nothing and stay silent). Wired
-  // to the dir-bar animator in wireChrome; absent = instant.
-  animateCrumbs?: (ids: string[]) => void;
+  // to the dir-bar animator in wireChrome.
+  animateCrumbs(ids: string[]): void;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
-  // live type-to-search box (see ./search): absent = legacy direct toggle (old
-  // fakes keep working). Hiding MUST clear the query + blur through the search
-  // module, or the hidden-but-focused Input keeps filtering invisibly.
-  searchVisible?(): boolean;
-  clearSearch?(): void;
+  setPointer(style: PointerStyle): void;
+  // live type-to-search box (see ./search): Hiding MUST clear the query + blur
+  // through the search module, or the hidden-but-focused Input keeps filtering
+  // invisibly.
+  searchVisible(): boolean;
+  clearSearch(): void;
 };
 
 // path-bar commit check: virtual places always navigate; real paths must be
@@ -144,8 +143,8 @@ export type HoverBtnCtx = {
   uiStyle(): UiStyle;
   makeIconSlot: MakeIconSlotFn;
   setIconState(spec: IconSpec, index: number): void;
-  transparentForce?(): boolean;
-  setPointer?(style: PointerStyle): void;
+  transparentForce(): boolean;
+  setPointer(style: PointerStyle): void;
   focusPane?(): void;
 };
 
@@ -158,7 +157,7 @@ export const makeHoverBtn = (
   // bar); absent = paint only
   onHover?: (hover: boolean) => void,
 ): SlotElement => {
-  const tForce = () => (btnCtx.transparentForce?.() ? "force" : undefined);
+  const tForce = () => (btnCtx.transparentForce() ? "force" : undefined);
   const states = (): IconState[] => [
     { fg: btnCtx.colors().sidebarFg, bg: btnCtx.colors().bg },
     { fg: btnCtx.colors().sidebarFg, bg: btnCtx.colors().hoverBg },
@@ -172,27 +171,23 @@ export const makeHoverBtn = (
     } catch {}
     onHover?.(on);
   };
-  return Box(
-    {
-      id,
-      height: 1,
-      width: 3,
-      justifyContent: "center",
-      ...btnSurface(btnCtx.uiStyle(), btnCtx.colors(), false, undefined, tForce()),
-      onMouseDown: (ev: MouseEvent) => {
-        btnCtx.focusPane?.();
-        onMouseDown(ev);
-      },
-      ...hoverEvents(paint, btnCtx.setPointer),
+  return iconButton({
+    id,
+    slot: slot.el,
+    surface: btnSurface(btnCtx.uiStyle(), btnCtx.colors(), false, undefined, tForce()),
+    paint,
+    setPointer: btnCtx.setPointer,
+    onMouseDown: (ev: MouseEvent) => {
+      btnCtx.focusPane?.();
+      onMouseDown(ev);
     },
-    slot.el,
-  );
+  });
 };
 
 export const makeToolbar = (ctx: ToolbarCtx) => {
   const { makeIconSlot, setIconState } = ctx;
   // transparent-bg force as a surface-seam value (absent = today's behavior)
-  const tForce = () => (ctx.transparentForce?.() ? "force" : undefined);
+  const tForce = () => (ctx.transparentForce() ? "force" : undefined);
   // every node id in this pane's toolbar is namespaced so two instances can
   // coexist in the global renderable registry
   const id = (name: string): string => `${ctx.prefix}${name}`;
@@ -230,7 +225,7 @@ export const makeToolbar = (ctx: ToolbarCtx) => {
         justifyContent: "center",
         ...btnSurface(ctx.uiStyle(), ctx.colors(), false, undefined, tForce()),
         onMouseDown: () => {
-          ctx.focusPane?.();
+          ctx.focusPane();
           ctx.closeFileMenu();
           onActivate();
         },
@@ -293,7 +288,7 @@ export const makeToolbar = (ctx: ToolbarCtx) => {
     if (!pathEditMode) return;
     pathEditMode = false;
     // the editor is gone — default (stale-until-move, same rule as menus)
-    ctx.setPointer?.("default");
+    ctx.setPointer("default");
     renderCrumbs();
   };
 
@@ -302,7 +297,7 @@ export const makeToolbar = (ctx: ToolbarCtx) => {
     ctx.blurTerminal();
     pathEditMode = true;
     // the editor owns the keyboard now — text pointer until it lands
-    ctx.setPointer?.("text");
+    ctx.setPointer("text");
     renderCrumbs();
   };
 
@@ -316,7 +311,7 @@ export const makeToolbar = (ctx: ToolbarCtx) => {
       pathEditMode,
       ctx.uiStyle(),
       ctx.colors(),
-      ctx.transparentForce?.() ?? false,
+      ctx.transparentForce(),
       ctx.home,
     ]);
     if (sig === lastCrumbsSig && box === lastCrumbsBox) return;
@@ -352,7 +347,7 @@ export const makeToolbar = (ctx: ToolbarCtx) => {
             return;
           }
           pathEditMode = false;
-          ctx.setPointer?.("default");
+          ctx.setPointer("default");
           renderCrumbs();
           ctx.navigate(target);
         });
@@ -439,7 +434,7 @@ export const makeToolbar = (ctx: ToolbarCtx) => {
             ? {}
             : {
                 onMouseDown: () => {
-                  ctx.focusPane?.();
+                  ctx.focusPane();
                   ctx.closeFileMenu();
                   // double-click-to-edit is per crumb: two fast clicks on
                   // DIFFERENT crumbs (breadcrumb hopping) must each navigate
@@ -478,7 +473,7 @@ export const makeToolbar = (ctx: ToolbarCtx) => {
       lastCrumbTargets = targets;
       if (common < targets.length) {
         try {
-          ctx.animateCrumbs?.(targets.slice(common).map((_, k) => id(`crumb-${common + k}`)));
+          ctx.animateCrumbs(targets.slice(common).map((_, k) => id(`crumb-${common + k}`)));
         } catch {}
       }
     }
@@ -510,24 +505,18 @@ export const makeToolbar = (ctx: ToolbarCtx) => {
         ctx.blurTerminal();
         const el = ctx.byId(id("search"));
         if (!el) return;
-        const shown = ctx.searchVisible ? ctx.searchVisible() : !!el.visible;
+        const shown = ctx.searchVisible();
         if (shown) {
           // hide through the search module: clear the query and blur the box.
           // Hiding only the node left renderer focus on a hidden Input, which
           // kept filtering the folder with no visible box and no escape.
-          if (ctx.clearSearch) ctx.clearSearch();
-          else {
-            el.visible = false;
-            try {
-              el.blur?.();
-            } catch {}
-          }
-          ctx.setPointer?.("default");
+          ctx.clearSearch();
+          ctx.setPointer("default");
           return;
         }
         el.visible = true;
         // the input owns the keyboard while visible — text pointer until then
-        ctx.setPointer?.("text");
+        ctx.setPointer("text");
         el.focus();
       }),
     );
@@ -567,7 +556,7 @@ export const makeToolbar = (ctx: ToolbarCtx) => {
           onMouseDown: () => {
             const now = Date.now();
             if (pathEditMode) return;
-            ctx.focusPane?.();
+            ctx.focusPane();
             ctx.closeFileMenu();
             // empty area of the breadcrumb row: repeat within 350ms opens the
             // editor (no crumb id to track — every empty-area click is the

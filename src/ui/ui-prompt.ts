@@ -8,14 +8,16 @@
 // pick via the floats modal policy (depth stays 1).
 // Widget-extraction seam (see ui-dialogs.ts): all live deps arrive via ctx. ---
 
-import { Box, type CliRenderer, Input, type MouseEvent, Text } from "@opentui/core";
+import { Box, type CliRenderer, Input, Text } from "@opentui/core";
 import type { Theme } from "../config/config";
-import { makeModalScrim } from "./ui-dialogs";
+import { makeFloatPanel } from "./float-panel";
+import { openModalScrim } from "./ui-dialogs";
 import type { UiStyle } from "../config/config-schema";
 import type { Floats } from "./floats";
 import type { MaybeNode } from "../lib/node-like";
 import type { PointerStyle } from "../lib/pointer";
-import { hoverEvents, type SlotElement } from "./ui-slots";
+import { textButton, type SlotElement } from "./ui-slots";
+import { fit } from "./style";
 
 type PromptCtx = {
   renderer(): CliRenderer;
@@ -28,8 +30,7 @@ type PromptCtx = {
   uiStyle(): UiStyle;
   floats: Floats;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
 };
 
 const PANEL_W = 62;
@@ -37,7 +38,6 @@ const PANEL_W = 62;
 export const makePrompt = (ctx: PromptCtx) => {
   let opened = false;
   let resolveFn: ((v: string | null) => void) | null = null;
-  let focusTimer: ReturnType<typeof setTimeout> | null = null;
   // password mode: no Input (OpenTUI can't mask one); the router feeds keys to
   // handleKey, which keeps the secret private and paints bullets instead
   let passwordMode = false;
@@ -61,30 +61,84 @@ export const makePrompt = (ctx: PromptCtx) => {
     }
   };
 
-  const rawClose = (): void => {
-    opened = false;
-    passwordMode = false;
-    secret = "";
-    if (focusTimer !== null) {
-      clearTimeout(focusTimer);
-      focusTimer = null;
-    }
-    try {
-      ctx.byId("tfm-prompt-input")?.blur?.();
-    } catch {}
-    const scrim = ctx.byId("tfm-prompt");
-    scrim?.parent?.remove(scrim);
-    // the input is gone — default (stale-until-move, same rule as menus)
-    ctx.setPointer?.("default");
-    // floats-initiated teardown (policy dismissal / replace) settles a
-    // pending open as cancel — never leave the awaiter hanging
-    const r = resolveFn;
-    resolveFn = null;
-    r?.(null);
+  // lifecycle (open flag, scrim removal, pointer restore, deferred focus)
+  // lives in the shared panel factory; a floats-initiated close (policy
+  // dismissal / replace) settles a pending open as cancel
+  type PromptOpen = {
+    title: string;
+    placeholder?: string;
+    okLabel?: string;
+    initial?: string;
+    password?: boolean;
+    resolve: (v: string | null) => void;
   };
 
+  const panel = makeFloatPanel<PromptOpen, void>(
+    { floats: ctx.floats, byId: ctx.byId, uiStyle: ctx.uiStyle, colors: ctx.colors, setPointer: ctx.setPointer },
+    {
+      kind: "prompt",
+      id: "tfm-prompt",
+      surfaceId: "tfm-prompt-panel",
+      blurId: "tfm-prompt-input",
+      focusId: () => (passwordMode ? null : "tfm-prompt-input"),
+      pointer: "text",
+      onClose: () => {
+        opened = false;
+        passwordMode = false;
+        secret = "";
+        const r = resolveFn;
+        resolveFn = null;
+        r?.(null);
+      },
+      mount: (opts) => {
+        opened = true;
+        passwordMode = !!opts.password;
+        secret = "";
+        resolveFn = opts.resolve;
+        const c = ctx.colors();
+        const okLabel = opts.okLabel ?? "OK";
+        const btn = (id: string, label: string, fg: string, onPick: () => void): ReturnType<typeof Box> =>
+          textButton({ id, label, fg, onPick, setPointer: ctx.setPointer });
+        openModalScrim(
+          { rootAdd: ctx.rootAdd, stripSelectable: ctx.stripSelectable, uiStyle: ctx.uiStyle, colors: ctx.colors },
+          { id: "tfm-prompt", zIndex: 3750, panelWidth: PANEL_W, onClose: () => cancel() },
+          Box(
+            { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, paddingRight: 1 },
+            Text({
+              content: fit(opts.title, PANEL_W - 8),
+              fg: c.accent,
+            }),
+            Box({ flexGrow: 1 }),
+            ctx.escHintBtn("tfm-prompt-esc", () => cancel()),
+          ),
+          Box(
+            { width: "100%", paddingLeft: 2, paddingRight: 2, paddingTop: 1 },
+            opts.password
+              ? Text({ id: "tfm-prompt-mask", content: "Password", fg: c.sidebarFgMuted })
+              : Input({
+                  id: "tfm-prompt-input",
+                  width: PANEL_W - 6,
+                  placeholder: opts.placeholder ?? "",
+                  backgroundColor: c.accentBg,
+                  focusedBackgroundColor: c.accentBg,
+                  textColor: c.white,
+                  ...(opts.initial ? { value: opts.initial } : {}),
+                }),
+          ),
+          Box({ width: "100%", height: 1 }, Text({ content: "\u00A0", fg: c.sidebarFgMuted })),
+          Box(
+            { width: "100%", height: 1, flexDirection: "row", columnGap: 2, paddingLeft: 2, paddingRight: 2 },
+            btn("tfm-prompt-cancel", "[ Cancel ]", c.white, () => cancel()),
+            btn("tfm-prompt-ok", `[ ${okLabel} ]`, c.accent, () => submit()),
+          ),
+        );
+        void ctx.drainIconQueue();
+      },
+    },
+  );
+
   const close = (): void => {
-    ctx.floats.close("prompt");
+    panel.close();
   };
 
   const submit = (): void => {
@@ -116,103 +170,7 @@ export const makePrompt = (ctx: PromptCtx) => {
       // re-invoking while open replaces (same rule as pick): the stale
       // pending settles as cancel so floats depth never exceeds 1
       if (opened) close();
-      ctx.floats.open("prompt", rawClose);
-      opened = true;
-      passwordMode = !!opts.password;
-      secret = "";
-      resolveFn = resolve;
-      // the input owns the keyboard now — text pointer until it settles
-      ctx.setPointer?.("text");
-      const c = ctx.colors();
-      const okLabel = opts.okLabel ?? "OK";
-      const btn = (id: string, label: string, fg: string, onPick: () => void): ReturnType<typeof Box> =>
-        Box(
-          {
-            id,
-            height: 1,
-            flexGrow: 1,
-            flexDirection: "row",
-            justifyContent: "center",
-            onMouseDown: (ev: MouseEvent) => {
-              try {
-                ev.stopPropagation?.();
-              } catch {}
-              onPick();
-            },
-            // pointer only — the buttons carry no hover paint by design
-            ...hoverEvents(() => {}, ctx.setPointer),
-          },
-          Text({ content: label, fg }),
-        );
-      const scrim = makeModalScrim(
-        { uiStyle: ctx.uiStyle, colors: ctx.colors },
-        {
-          id: "tfm-prompt",
-          zIndex: 3750,
-          panelWidth: PANEL_W,
-          onClose: () => cancel(),
-        },
-        Box(
-          { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, paddingRight: 1 },
-          Text({
-            content: opts.title.length > PANEL_W - 8 ? `${opts.title.slice(0, PANEL_W - 9)}…` : opts.title,
-            fg: c.accent,
-          }),
-          Box({ flexGrow: 1 }),
-          ctx.escHintBtn("tfm-prompt-esc", () => cancel()),
-        ),
-        Box(
-          // no fixed height: height 1 + paddingTop 1 overflows a 1-row box
-          // and the input paints underneath the next sibling (invisible
-          // whenever that row paints anything) — auto height fits both
-          { width: "100%", paddingLeft: 2, paddingRight: 2, paddingTop: 1 },
-          opts.password
-            ? Text({ id: "tfm-prompt-mask", content: "Password", fg: c.sidebarFgMuted })
-            : Input({
-                id: "tfm-prompt-input",
-                width: PANEL_W - 6,
-                placeholder: opts.placeholder ?? "",
-                backgroundColor: c.accentBg,
-                focusedBackgroundColor: c.accentBg,
-                textColor: c.white,
-                ...(opts.initial ? { value: opts.initial } : {}),
-              }),
-        ),
-        // breathing room above the buttons: fixed height + padding OVERFLOWS
-        // a 1-row box in @opentui/core 0.5.9 (the input painted underneath
-        // the next sibling and vanished whenever that row painted), so the
-        // input wrapper above uses auto height — and a childless spacer box
-        // collapses to zero rows while a plain " " measures empty, so a
-        // non-breaking space forces this row to lay out while painting blank
-        Box({ width: "100%", height: 1 }, Text({ content: "\u00A0", fg: c.sidebarFgMuted })),
-        Box(
-          {
-            width: "100%",
-            height: 1,
-            flexDirection: "row",
-            columnGap: 2,
-            paddingLeft: 2,
-            paddingRight: 2,
-          },
-          btn("tfm-prompt-cancel", "[ Cancel ]", c.white, () => cancel()),
-          btn("tfm-prompt-ok", `[ ${okLabel} ]`, c.accent, () => submit()),
-        ),
-      );
-      ctx.rootAdd(scrim);
-      ctx.stripSelectable();
-      void ctx.drainIconQueue();
-      // focus after mount (same deferred pattern as pick: focusing a
-      // pre-mount node is a silent no-op); the timer dies with the prompt
-      // (hidden inputs keep renderer focus — see the clearSearch lesson).
-      // Password mode has no Input to focus — the router feeds it keys.
-      if (!passwordMode) {
-        focusTimer = setTimeout(() => {
-          focusTimer = null;
-          try {
-            ctx.byId("tfm-prompt-input")?.focus?.();
-          } catch {}
-        }, 10);
-      }
+      panel.open({ ...opts, resolve });
     });
 
   const handleKey = (ev: {
@@ -257,7 +215,7 @@ export const makePrompt = (ctx: PromptCtx) => {
     open,
     close,
     handleKey,
-    isOpen: (): boolean => opened,
+    isOpen: (): boolean => panel.isOpen(),
     // test seam: drive the value without Input events
     setValue: (v: string): void => {
       if (passwordMode) {

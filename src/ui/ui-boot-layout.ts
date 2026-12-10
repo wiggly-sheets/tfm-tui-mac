@@ -172,19 +172,13 @@ export const buildAppContainer = (o: AppContainerOpts): SlotElement =>
 // same shape. `host` is returned so wiring/panes can mount the scroller in it. ---
 
 // [ui] pathbar-position: where the breadcrumb toolbar sits in the column.
-// wiring/panes builds the columns (a caller this module doesn't own), so the
-// position arrives through this seam, set once by wireChrome before any column
-// exists. Default "top" = the byte-identical pre-key child order.
-let pathbarPosition: () => PathbarPosition = () => "top";
-
-export const setPathbarPosition = (fn: () => PathbarPosition): void => {
-  pathbarPosition = fn;
-};
-
+// wiring/panes supplies it per call (() => core.config.ui.pathbarPosition);
+// there is no module-level fallback, so a missing value is a wiring bug.
 export const buildPaneColumn = (o: {
   id: PaneId;
   toolbarShell: SlotElement;
   tabBarVisible: boolean;
+  pathbarPosition: () => PathbarPosition;
 }): { col: SlotElement; host: SlotElement } => {
   const host = Box({ id: paneHostId(o.id), flexGrow: 1, width: "100%", flexDirection: "column" });
   const tabbar = Box({
@@ -198,7 +192,7 @@ export const buildPaneColumn = (o: {
     overflow: "hidden",
     visible: o.tabBarVisible,
   });
-  const pos = pathbarPosition();
+  const pos = o.pathbarPosition();
   const kids: SlotElement[] =
     pos === "bottom"
       ? [tabbar, host, o.toolbarShell]
