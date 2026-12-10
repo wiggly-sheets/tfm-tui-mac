@@ -206,7 +206,7 @@ const rmrf = (p: string): void => {
 const SOURCE_FILE = ".tfm-source.json";
 type SourceRecord = { url: string; ref?: string; subdir?: string };
 
-const readSource = (dest: string): SourceRecord | null => {
+export const readSourceManifest = (dest: string): SourceRecord | null => {
   try {
     const parsed: unknown = JSON.parse(readFileSync(path.join(dest, SOURCE_FILE), "utf8"));
     if (typeof parsed !== "object" || parsed === null) return null;
@@ -305,7 +305,7 @@ export const updatePlugin = async (opts: { dir: string; name: string; exec?: Exe
   // refresh path: folder/subdir installs carry provenance but no .git, so
   // re-clone and copy the same plugin over the live folder. state.json
   // (enabled flag, keybinds) and the provenance record survive the refresh.
-  const src = readSource(dest);
+  const src = readSourceManifest(dest);
   if (!src) throw new Error(`"${name}" is not a git checkout (installed manually?)`);
   // re-validate provenance: install gated the URL through parseGitUrl, update
   // must too — a tampered .tfm-source.json could otherwise smuggle a
