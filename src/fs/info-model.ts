@@ -1,5 +1,6 @@
 import path from "node:path";
 import { fmtBytes, fmtDate, idName, mimeLabelFor, permWords } from "./propsinfo";
+import { tildePath } from "../lib/uiutil";
 
 // --- Pure info-sidebar model: a resolved selection in, display rows out. No
 // fs, no renderer, no app state — the UI module (./ui-info) does the stat'ing
@@ -73,7 +74,7 @@ export const infoRows = (sel: InfoSelection): InfoRow[] => {
     // permission words reuse permWords (execute reads as "enter" for folders)
     { label: "permissions", value: `${permOctal(st.mode)} · ${permWords(st.mode, 6, isDir)}` },
     { label: "owner", value: `${idName(st.uid)}:${idName(st.gid)}` },
-    { label: "path", value: p.replace(sel.home, "~") },
+    { label: "path", value: tildePath(p, sel.home) },
   );
   return rows;
 };

@@ -44,11 +44,8 @@ const readHead = (p: string): Uint8Array | undefined => {
 export const classifyPath = (p: string): ExecutableInfo => {
   try {
     const st = statSync(p);
-    if (st.isDirectory()) return { executable: false, needsChmod: false };
-    if ((st.mode & 0o111) !== 0) return { executable: true, needsChmod: false };
-    const head = readHead(p);
-    if (head && isRunnableHead(head)) return { executable: true, needsChmod: true };
-    return { executable: false, needsChmod: false };
+    const head = st.isDirectory() || (st.mode & 0o111) !== 0 ? undefined : readHead(p);
+    return classifyExecutable(st.mode, st.isDirectory(), head);
   } catch {
     return { executable: false, needsChmod: false };
   }

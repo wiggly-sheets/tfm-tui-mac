@@ -45,6 +45,17 @@ export const finderOpenArgs = (target: string): string[] => [
   target,
 ];
 
+export const finderRevealArgs = (target: string): string[] => [
+  "-e",
+  "on run {f}",
+  "-e",
+  'tell application "Finder" to reveal POSIX file f',
+  "-e",
+  "end run",
+  "--",
+  target,
+];
+
 // --- trash: /usr/bin/trash first (ships macOS 26+, renames collisions itself
 // as "<base> HH-MM-SS.txt"), else JXA NSFileManager, else Finder delete. Never
 // rm — a silent rm -rf is exactly what the trash op must never become. ---
@@ -500,18 +511,21 @@ export const parseDarwinPosixList = (out: string): string[] => {
   return found;
 };
 
-// HFS path (Macintosh HD:Users:name:file) → POSIX (/Volumes/... or /)
+// HFS path (Macintosh HD:Users:name:file) → POSIX. The boot volume name is
+// not knowable here, so a name guess that turned a volume called "HD2" into
+// /Users/... (a wrong file copied) is gone. A single bare volume name is the
+// root (best-effort); a named volume always lands under /Volumes/<name> and
+// fails the existence check when it is actually the boot volume, instead of
+// resolving to the wrong file.
 const hfsToPosix = (hfs: string): string => {
   const parts = hfs.split(":").filter(Boolean);
   if (!parts.length) return "";
-  // Boot volume: "Macintosh HD" -> "/" (or /System/Volumes/Data on APFS)
+  // a bare volume name is the boot volume's root
   if (parts.length === 1) return "/";
   const vol = parts[0];
   if (!vol) return "";
   const rest = parts.slice(1).join("/");
-  // Heuristic: if volume name contains "HD" or "SSD" or "Macintosh", treat as boot
-  const isBoot = /(Macintosh|HD|SSD)/i.test(vol);
-  return isBoot ? `/${rest}` : `/Volumes/${vol}/${rest}`;
+  return `/Volumes/${vol}/${rest}`;
 };
 
 // one pbpaste -Prefer stdout → absolute paths. Splits on any whitespace so

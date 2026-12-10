@@ -35,6 +35,8 @@ import {
   parseListingLine,
   parseToolLine,
   readArchiveEntry,
+  readTarEntries,
+  readZipEntryInfos,
   runArchiveTask,
   runArchiveTool,
   selectArchiveLane,
@@ -600,12 +602,96 @@ describe("countTarEntries", () => {
     expect(countTarEntries(new Uint8Array(0))).toBe(0);
     expect(countTarEntries(new Uint8Array([1, 2, 3]))).toBe(0);
     expect(countTarEntries(tarBytes().slice(0, 700))).toBe(0);
+    // the count stays all-or-nothing even where the listing keeps the
+    // complete entries before the cut (a.txt completes at byte 1024)
+    expect(countTarEntries(tarBytes().slice(0, 1100))).toBe(0);
   });
 
   test("base-256 (GNU >8GB) sizes yield 0 instead of a misparse", () => {
     const bytes = tarBytes();
     bytes[124] = 0x80; // high bit set = base-256, unrepresentable past the guard
     expect(countTarEntries(bytes)).toBe(0);
+  });
+});
+
+describe("readTarEntries", () => {
+  // hand-built headers like tarBytes above, plus prefix/linkname fields
+  const header = (name: string, size: number, type: string, extra?: { prefix?: string; link?: string }): Uint8Array => {
+    const h = new Uint8Array(512);
+    h.set(new TextEncoder().encode(name), 0);
+    h.set(new TextEncoder().encode(size.toString(8).padStart(11, "0")), 124);
+    h.set(new TextEncoder().encode(type), 156);
+    if (extra?.link) h.set(new TextEncoder().encode(extra.link), 157);
+    h.set(new TextEncoder().encode("ustar"), 257);
+    if (extra?.prefix) h.set(new TextEncoder().encode(extra.prefix), 345);
+    return h;
+  };
+  const fileParts = (name: string, body: string): Uint8Array[] => {
+    const raw = new TextEncoder().encode(body);
+    const data = new Uint8Array(Math.ceil(raw.length / 512) * 512);
+    data.set(raw);
+    return [header(name, raw.length, "0"), data];
+  };
+
+  test("text fields keep spaces: name, ustar prefix and link target list in full", () => {
+    const parts: Uint8Array[] = [...fileParts("my file.txt", "hi")];
+    parts.push(header("a file.txt", 2, "0", { prefix: "my dir" }), new Uint8Array(512));
+    parts.push(header("the link", 0, "2", { link: "my target.txt" }));
+    parts.push(new Uint8Array(1024)); // end-of-archive zero blocks
+    const entries = readTarEntries(Buffer.concat(parts));
+    expect(entries?.map((e) => e.name)).toEqual(["my file.txt", "my dir/a file.txt", "the link"]);
+    expect(entries?.[2]?.linkTarget).toBe("my target.txt");
+    expect(entries?.[2]?.symlink).toBe(true);
+  });
+
+  test("corrupt with no complete entry yields null, not an empty listing", () => {
+    expect(readTarEntries(new Uint8Array([1, 2, 3]))).toBeNull();
+    // first entry's data block truncated away
+    expect(readTarEntries(tarBytes().slice(0, 700))).toBeNull();
+    // garbage where a header should be (the size field is not octal)
+    expect(readTarEntries(new Uint8Array(512).fill(0x61))).toBeNull();
+  });
+
+  test("truncated after complete entries keeps the entries parsed so far", () => {
+    // tarBytes: a.txt (header + one data block) completes at byte 1024;
+    // slicing at 1100 cuts the next header partway
+    expect(readTarEntries(tarBytes().slice(0, 1100))?.map((e) => e.name)).toEqual(["a.txt"]);
+  });
+
+  test("a valid empty tar yields [], distinct from corrupt null", () => {
+    expect(readTarEntries(new Uint8Array(1024))).toEqual([]);
+  });
+
+  test("maxEntries caps the walk (the preview's row limit)", () => {
+    expect(readTarEntries(tarBytes())?.length).toBe(3);
+    expect(readTarEntries(tarBytes(), 2)?.map((e) => e.name)).toEqual(["a.txt", "sub"]);
+    // the cap is checked before a step, so 0 never parses a byte: even
+    // corrupt input yields [] instead of the full walk's null
+    expect(readTarEntries(new Uint8Array([1, 2, 3]), 0)).toEqual([]);
+  });
+});
+
+describe("readZipEntryInfos", () => {
+  test("strips a leading ./ like the tar and spawn lanes", async () => {
+    const { zipSync } = await import("fflate");
+    const bytes = zipSync({
+      "./a.txt": new TextEncoder().encode("hi"),
+      "./sub/": new Uint8Array(0),
+      "./sub/b.txt": new TextEncoder().encode("yo"),
+    });
+    const entries = readZipEntryInfos(bytes);
+    expect(entries?.map((e) => e.name)).toEqual(["a.txt", "sub", "sub/b.txt"]);
+    expect(entries?.[1]?.isDir).toBe(true);
+  });
+
+  test("maxEntries caps the central-directory walk", async () => {
+    const { zipSync } = await import("fflate");
+    const bytes = zipSync({
+      "a.txt": new TextEncoder().encode("hi"),
+      "b.txt": new TextEncoder().encode("yo"),
+      "c.txt": new TextEncoder().encode("ok"),
+    });
+    expect(readZipEntryInfos(bytes, 2)?.map((e) => e.name)).toEqual(["a.txt", "b.txt"]);
   });
 });
 
@@ -1031,8 +1117,9 @@ describe("js zip traversal guards", () => {
       const stage = path.join(dir, "stage");
       mkdirSync(stage);
       const e = await runArchiveTask({ op: "extract", fmt: "zip", file: arch, destDir: stage }, { which: none });
-      // the refused write-through counts as a skipped member (warning, code 1)
-      expect(e.code).toBe(1);
+      // the link cannot land where an earlier member already made a real
+      // directory: a WRITE failure is code 2, never a "skipped" warning
+      expect(e.code).toBe(2);
       // readdir, NOT existsSync: the write-through lands as a DANGLING
       // symlink, which existsSync reports as missing (false green)
       expect(readdirSync(dir)).not.toContain("pwn");
@@ -1066,6 +1153,27 @@ describe("js zip traversal guards", () => {
     }
   });
 });
+describe("js zip write failures", () => {
+  test("a failed disk write is an error (code 2), never a 'skipped' warning", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-wfail-"));
+    try {
+      const { zipSync } = await import("fflate");
+      const arch = path.join(dir, "a.zip");
+      writeFileSync(arch, Buffer.from(zipSync({ "blocked/child.txt": new TextEncoder().encode("x") })));
+      const stage = path.join(dir, "stage");
+      mkdirSync(stage);
+      // a regular file where the archive needs a directory: the mkdir throws
+      writeFileSync(path.join(stage, "blocked"), "not a dir");
+      const e = await runArchiveTask({ op: "extract", fmt: "zip", file: arch, destDir: stage }, { which: () => null });
+      // a partial extraction must never report as a warning-level success
+      expect(e.code).toBe(2);
+      expect(e.stderr).not.toBe("");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("unsafe entry names (zip-slip / symlink-escape preflight)", () => {
   test("absolute, empty and ..-escaping member names are unsafe", () => {
     expect(isUnsafeEntryName("../evil.txt")).toBe(true);

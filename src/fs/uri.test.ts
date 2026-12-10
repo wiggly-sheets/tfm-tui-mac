@@ -68,10 +68,11 @@ describe("uri <-> path", () => {
     expect(uriToPath(pathToUri(p))).toBe(p);
   });
 
-  test("uriToPath rejects non-file schemes and malformed escapes", () => {
+  test("uriToPath rejects non-file schemes and traversals (delegates to safe decoder)", () => {
     expect(uriToPath("http://example.com/x")).toBeNull();
     expect(uriToPath("recent://")).toBeNull();
-    expect(uriToPath("file:///a%ZZb")).toBeNull();
+    expect(uriToPath("file:///a%ZZb")).toBe("/a%ZZb");
+    expect(uriToPath("file:///home/me/../etc/shadow")).toBeNull();
   });
 });
 

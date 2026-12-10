@@ -228,13 +228,9 @@ export const readDarwinClipboard = async (
         ? { op: "copy", paths: resolvedDarwin }
         : (parseCopiedFiles(furlRaw) ?? parsePlainPaths(furlRaw));
     }
-    const furlPaths = furl?.paths ?? [];
-    const best =
-      posixPaths && furl
-        ? furlPaths.length >= posixPaths.length
-          ? furl
-          : { op: "copy" as const, paths: posixPaths }
-        : (furl ?? (posixPaths ? { op: "copy" as const, paths: posixPaths } : null));
+    const wider = (a: CopiedFiles | null, b: CopiedFiles | null): CopiedFiles | null =>
+      !a ? b : !b ? a : b.paths.length > a.paths.length ? b : a;
+    const best = wider(furl, posixPaths ? { op: "copy" as const, paths: posixPaths } : null);
     if (best) return best;
   }
   const text = await run("pbpaste", []);

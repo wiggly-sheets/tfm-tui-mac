@@ -5,7 +5,8 @@
 // try/catch covers Bun-style throwers. No timeout: nothing waits on the
 // child, so a wedged helper holds no queue. `spawn` is injectable for tests.
 import { spawnSafe } from "./spawn-safe";
-import { finderOpenArgs, isDarwin, openerBin } from "./darwin";
+import { finderOpenArgs, finderRevealArgs, isDarwin, openerBin } from "./darwin";
+import { statSync } from "node:fs";
 import path from "node:path";
 import type { NotifyLevel } from "../lib/notify-level";
 
@@ -38,13 +39,18 @@ export const spawnOpenTarget = (
   const isUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(target);
   if (!isUrl) {
     try {
-      const { statSync } = require("node:fs");
-      if (!statSync(finalTarget).isFile() && !statSync(finalTarget).isDirectory()) {
+      const st = statSync(finalTarget);
+      if (!st.isFile() && !st.isDirectory()) {
         onFail(new Error(`not a file or directory: ${finalTarget}`));
         return;
       }
-    } catch {
-      onFail(new Error(`no such file or directory: ${finalTarget}`));
+    } catch (err) {
+      const code = (err as { code?: unknown })?.code;
+      const msg =
+        code === "EACCES" || code === "EPERM"
+          ? `permission denied: ${finalTarget}`
+          : `no such file or directory: ${finalTarget}`;
+      onFail(new Error(msg));
       return;
     }
   }
@@ -59,18 +65,7 @@ export const spawnOpenTarget = (
       // script parameter (see finderOpenArgs) — never interpolated.
       if (darwin) {
         try {
-          const script = reveal
-            ? [
-                "-e",
-                "on run {f}",
-                "-e",
-                'tell application "Finder" to reveal POSIX file f',
-                "-e",
-                "end run",
-                "--",
-                target,
-              ]
-            : finderOpenArgs(target);
+          const script = reveal ? finderRevealArgs(target) : finderOpenArgs(target);
           spawn("/usr/bin/osascript", script, { stdio: "ignore" }, onFail).unref?.();
           return;
         } catch (e) {

@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createReadStream, createWriteStream, type ReadStream, type Stats } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import {
   chmod,
   link,
@@ -55,6 +56,49 @@ export type TransferSink = {
   clearStream: (rs: ReadStream) => void;
   repaint: (full?: boolean) => void;
 };
+
+// typed error so callers can branch without matching the message text; the
+// message stays byte-identical to the plain-Error form ('already exists: <name>').
+export class AlreadyExistsError extends Error {
+  constructor(name: string) {
+    super(`already exists: ${name}`);
+    this.name = "AlreadyExistsError";
+  }
+}
+
+// factory used by the wiring to build a sink over the progress state it owns
+// (keeps fs/ free of a ui/ import — the state is structurally ProgressState).
+export type TransferSinkState = {
+  paused: boolean;
+  cancelled: boolean;
+  bytes: number;
+  doneFiles: number;
+  currentRs: ReadStream | null;
+};
+export const makeTransferSink = (
+  prog: TransferSinkState,
+  ctx: { pauseGate: () => Promise<void>; paintProgress: (full?: boolean) => void },
+): TransferSink => ({
+  checkpoint: async () => {
+    await ctx.pauseGate();
+    if (prog.cancelled) throw new Error("cancelled");
+  },
+  paused: () => prog.paused,
+  cancelled: () => prog.cancelled,
+  addBytes: (n) => {
+    prog.bytes += n;
+  },
+  fileDone: () => {
+    prog.doneFiles++;
+  },
+  setStream: (rs) => {
+    prog.currentRs = rs;
+  },
+  clearStream: (rs) => {
+    if (prog.currentRs === rs) prog.currentRs = null;
+  },
+  repaint: (full) => ctx.paintProgress(full),
+});
 
 // onTick (optional) fires every SCAN_TICK_FILES found files — nautilus updates
 // its "Preparing…" counter at the same rate so a huge-source scan never looks
@@ -124,11 +168,11 @@ export const landCopiedFile = async (
     await doLink(tmp, dest);
     return fileIdOf(tmp);
   } catch (err) {
-    if (errCode(err) === "EEXIST") throw new Error(`already exists: ${path.basename(dest)}`);
-    if (!["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK"].includes(String(errCode(err)))) throw err;
+    if (errCode(err) === "EEXIST") throw new AlreadyExistsError(path.basename(dest));
+    if (!["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK"].includes(errCode(err) ?? "")) throw err;
     const meta = await lstat(tmp);
     const out = await open(dest, "wx", meta.mode & 0o7777).catch((openErr: unknown) => {
-      if (errCode(openErr) === "EEXIST") throw new Error(`already exists: ${path.basename(dest)}`);
+      if (errCode(openErr) === "EEXIST") throw new AlreadyExistsError(path.basename(dest));
       throw openErr;
     });
     const st = await out.stat().catch(async (statErr: unknown) => {
@@ -162,126 +206,93 @@ export const landCopiedFile = async (
   }
 };
 
-export const copyFileProgress = (src: string, dest: string, sink: TransferSink): Promise<FileId | null> =>
-  new Promise((resolve, reject) => {
-    // claim the tmp BEFORE stat/stream setup: a shared .tfm-part-* name would
-    // interleave two copies' bytes (EEXIST retry inside claimTmp)
-    claimTmp(dest).then(
-      (tmp) =>
-        // stat first for mode/mtime preservation (lstat: copy the link target's
-        // meta only when src is a regular file — symlinks never reach here)
-        lstat(src).then(
-          (srcStat) => {
-            mkdir(path.dirname(dest), { recursive: true }).then(
-              () => {
-                const rs = createReadStream(src);
-                const ws = createWriteStream(tmp, { mode: 0o600 });
-                sink.setStream(rs);
-                rs.on("data", (c: unknown) => {
-                  const n =
-                    typeof c === "string"
-                      ? Buffer.byteLength(c)
-                      : c instanceof Uint8Array
-                        ? c.length
-                        : typeof (c as { length?: unknown })?.length === "number"
-                          ? (c as unknown as { length: number }).length
-                          : 0;
-                  sink.addBytes(n);
-                  if (sink.paused()) {
-                    try {
-                      rs.pause();
-                    } catch {}
-                  }
-                  if (sink.cancelled()) {
-                    try {
-                      rs.destroy(new Error("cancelled"));
-                    } catch {}
-                  }
-                  sink.repaint();
-                });
-                let cleared = false;
-                const done = () => {
-                  // exactly-once: finish/fail AND stream close all call this, and
-                  // the TransferSink contract doesn't require idempotent
-                  // clearStream (fakes log a double close)
-                  if (cleared) return;
-                  cleared = true;
-                  sink.clearStream(rs);
-                };
-                let settled = false;
-                const cleanupTmp = async (): Promise<void> => {
-                  try {
-                    await rm(tmp, { force: true });
-                  } catch (err) {
-                    // a part file that survives cleanup is real disk garbage (the
-                    // .tfm-part sweep only catches it on the next transfer)
-                    swallow("transfer part-file cleanup", err);
-                  }
-                };
-                ws.on("finish", () => {
-                  if (settled) return;
-                  settled = true;
-                  done();
-                  // durability + fidelity: fsync content, restore mode/mtime,
-                  // then claim the destination without replacing an occupant
-                  (async () => {
-                    try {
-                      await fsyncPath(tmp, "r+");
-                      try {
-                        await chmod(tmp, srcStat.mode & 0o7777);
-                      } catch {}
-                      try {
-                        await utimes(tmp, srcStat.atime, srcStat.mtime);
-                      } catch {}
-                      const id = await landCopiedFile(tmp, dest);
-                      // Finder metadata lives in xattrs a byte-stream copy drops
-                      // (macOS only, best-effort — never rejects). Enqueued on a
-                      // serialized background lane so per-file progress never waits
-                      // on the xattr spawn; awaitXattrQueue() drains it.
-                      enqueueXattr(() => preserveXattrs(src, dest));
-                      await cleanupTmp();
-                      await fsyncParentDir(dest);
-                      resolve(id);
-                    } catch (e) {
-                      await cleanupTmp();
-                      reject(e);
-                    }
-                  })();
-                });
-                const fail = (e: unknown) => {
-                  // destroy the write stream too: it was left open while the
-                  // tmp/dest cleanup unlinked the partial file — the fd and its
-                  // allocated blocks lingered until a GC finalizer bun may never run
-                  try {
-                    ws.destroy();
-                  } catch {}
-                  if (!settled) {
-                    settled = true;
-                    done();
-                    void cleanupTmp().then(() => reject(e));
-                  } else {
-                    void cleanupTmp();
-                  }
-                };
-                ws.on("error", fail);
-                rs.on("error", fail);
-                rs.on("close", done);
-                rs.pipe(ws);
-              },
-              (e) => reject(e),
-            );
-          },
-          (e) => {
-            // stat failed (missing source): the just-claimed tmp is ours and
-            // empty — remove it before rejecting or it orphans (nothing streams)
-            void rm(tmp, { force: true })
-              .catch(() => {})
-              .then(() => reject(e));
-          },
-        ),
-      (e) => reject(e),
-    );
+export const copyFileProgress = async (src: string, dest: string, sink: TransferSink): Promise<FileId | null> => {
+  // claim the tmp BEFORE stat/stream setup: a shared .tfm-part-* name would
+  // interleave two copies' bytes (EEXIST retry inside claimTmp)
+  const tmp = await claimTmp(dest);
+  // stat first for mode/mtime preservation (lstat: copy the link target's meta
+  // only when src is a regular file — symlinks never reach here)
+  let srcStat: Stats;
+  try {
+    srcStat = await lstat(src);
+  } catch (err) {
+    // the just-claimed tmp is ours and empty — remove it before rejecting or
+    // it orphans (nothing streams into it)
+    await rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
+  await mkdir(path.dirname(dest), { recursive: true });
+  const rs = createReadStream(src);
+  const ws = createWriteStream(tmp, { mode: 0o600 });
+  sink.setStream(rs);
+  let cleared = false;
+  const clear = (): void => {
+    if (cleared) return;
+    cleared = true;
+    sink.clearStream(rs);
+  };
+  const cleanupTmp = async (): Promise<void> => {
+    try {
+      await rm(tmp, { force: true });
+    } catch (err) {
+      // a part file that survives cleanup is real disk garbage (the
+      // .tfm-part sweep only catches it on the next transfer)
+      swallow("transfer part-file cleanup", err);
+    }
+  };
+  // typed chunks: node read streams emit Buffer (never string here)
+  rs.on("data", (chunk: Buffer) => {
+    sink.addBytes(chunk.length);
+    if (sink.paused()) {
+      try {
+        rs.pause();
+      } catch {}
+    }
+    if (sink.cancelled()) {
+      try {
+        rs.destroy(new Error("cancelled"));
+      } catch {}
+    }
+    sink.repaint();
   });
+  try {
+    await pipeline(rs, ws);
+  } catch (err) {
+    clear();
+    // destroy the write stream too: it was left open while the tmp/dest
+    // cleanup unlinked the partial file — the fd and its allocated blocks
+    // lingered until a GC finalizer bun may never run
+    try {
+      ws.destroy();
+    } catch {}
+    await cleanupTmp();
+    throw err;
+  }
+  clear();
+  // durability + fidelity: fsync content, restore mode/mtime, then claim the
+  // destination without replacing an occupant
+  try {
+    await fsyncPath(tmp, "r+");
+    try {
+      await chmod(tmp, srcStat.mode & 0o7777);
+    } catch {}
+    try {
+      await utimes(tmp, srcStat.atime, srcStat.mtime);
+    } catch {}
+    const id = await landCopiedFile(tmp, dest);
+    // Finder metadata lives in xattrs a byte-stream copy drops (macOS only,
+    // best-effort — never rejects). Enqueued on a serialized background lane
+    // so per-file progress never waits on the xattr spawn; awaitXattrQueue()
+    // drains it.
+    enqueueXattr(() => preserveXattrs(src, dest));
+    await cleanupTmp();
+    await fsyncParentDir(dest);
+    return id;
+  } catch (err) {
+    await cleanupTmp();
+    throw err;
+  }
+};
 
 export const copyTreeProgress = async (src: string, dest: string, sink: TransferSink): Promise<FileId | null> => {
   const st = await lstat(src);
@@ -296,7 +307,7 @@ export const copyTreeProgress = async (src: string, dest: string, sink: Transfer
       // a raced occupant (conflict resolved, then a concurrent create landed)
       // must fail loudly like the file branches — swallowing EEXIST keeps the
       // old link and reports a copy that never happened
-      if (errCode(err) === "EEXIST") throw new Error(`already exists: ${path.basename(dest)}`);
+      if (errCode(err) === "EEXIST") throw new AlreadyExistsError(path.basename(dest));
       throw err;
     }
     // a symlink has no children to walk — its own attrs are all there is
@@ -333,7 +344,7 @@ export const copyTreeProgress = async (src: string, dest: string, sink: Transfer
       return tmpId;
     } catch (err) {
       await rm(tmp, { recursive: true, force: true }).catch((cleanup) => swallow("transfer stage cleanup", cleanup));
-      if (errCode(err) === "EEXIST") throw new Error(`already exists: ${path.basename(dest)}`);
+      if (errCode(err) === "EEXIST") throw new AlreadyExistsError(path.basename(dest));
       throw err;
     }
   } else if (!st.isFile()) {

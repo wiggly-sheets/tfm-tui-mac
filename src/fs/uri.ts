@@ -26,15 +26,6 @@ export const parseIso = (s: string): number => {
   return Number.isFinite(t) ? t : 0;
 };
 
-export const uriToPath = (uri: string): string | null => {
-  if (!uri.startsWith("file://")) return null;
-  try {
-    return decodeURIComponent(uri.slice(7));
-  } catch {
-    return null;
-  }
-};
-
 // lenient file:// -> path decode for external payloads (kitty/yazi drops,
 // gnome-clipboard payloads): strips an optional authority part with the first
 // slash and swallows malformed percent escapes instead of dropping the line.
@@ -87,6 +78,13 @@ export const fileUriToPath = (uri: string, root?: string): string | null => {
   }
   return resolved;
 };
+
+// deprecated alias: there is ONE decoder. This one delegates to fileUriToPath,
+// so `..` segments are rejected and an optional root bounds the result — the old
+// blind decode let a file:///../../../etc/shadow through. Non-file schemes are
+// still rejected here (fileUriToPath assumes its caller saw the file:// prefix).
+export const uriToPath = (uri: string, root?: string): string | null =>
+  uri.startsWith("file://") ? fileUriToPath(uri, root) : null;
 
 // path -> file:// URI, percent-encoding every segment except the root slash.
 // (Named xmlEscapeUri in the monolith days — it escapes for URIs, not XML.)

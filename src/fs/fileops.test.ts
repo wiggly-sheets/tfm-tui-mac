@@ -20,7 +20,7 @@ import { makeFileOps, type FileOpsCtx } from "./fileops";
 import type { UndoJournalData } from "../app/undo";
 import { trashDir, enqueueXattr } from "./fsutil";
 import type { ArchiveRun, ToolSpec } from "./archive";
-import type { ProgressState } from "../ui/ui-progress";
+import type { ProgressState } from "../lib/file-op-types";
 import { sharedPluginHooks } from "../lib/plugin-hooks";
 
 // runTransfer is the only path copies/moves take — these tests pin the wiring:
@@ -665,13 +665,27 @@ describe("runTransfer: self-drop and orphan-sweep guards", () => {
     expect(readFileSync(src, "utf8")).toBe("A");
   });
 
+  // pid-free sweep: the sweep only deletes debris whose owner is gone (a live
+  // pid may be another tfm instance copying into the same dir)
+  const deadPid = (): number => {
+    for (let pid = 60000; pid < 60200; pid++) {
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if ((err as { code?: string }).code === "ESRCH") return pid;
+      }
+    }
+    throw new Error("no dead pid in probe range");
+  };
+
   test("orphan sweep removes only temp-shaped names, not user files", async () => {
     const h = makeHarness();
     const destDir = path.join(ROOT, "sweep-anchored");
     mkdirSync(destDir, { recursive: true });
-    // real orphaned temps (pid + 8-char rand) get swept
-    writeFileSync(path.join(destDir, "f.txt.tfm-part-1234-ab12cd34"), "x");
-    mkdirSync(path.join(destDir, ".tfm-extract-5678-ef56gh78"));
+    const pid = deadPid();
+    // real orphaned temps (dead pid + 8-char rand) get swept
+    writeFileSync(path.join(destDir, `f.txt.tfm-part-${pid}-ab12cd34`), "x");
+    mkdirSync(path.join(destDir, `.tfm-extract-${pid}-ef56gh78`));
     // user files that merely LOOK related must survive
     writeFileSync(path.join(destDir, "notes.tfm-part-2.md"), "keep me");
     mkdirSync(path.join(destDir, ".tfm-extract-backup"));
@@ -680,10 +694,27 @@ describe("runTransfer: self-drop and orphan-sweep guards", () => {
 
     await h.ops.runTransfer("copy", destDir, [src], "paste");
 
-    expect(existsSync(path.join(destDir, "f.txt.tfm-part-1234-ab12cd34"))).toBe(false);
-    expect(existsSync(path.join(destDir, ".tfm-extract-5678-ef56gh78"))).toBe(false);
+    expect(existsSync(path.join(destDir, `f.txt.tfm-part-${pid}-ab12cd34`))).toBe(false);
+    expect(existsSync(path.join(destDir, `.tfm-extract-${pid}-ef56gh78`))).toBe(false);
     expect(existsSync(path.join(destDir, "notes.tfm-part-2.md"))).toBe(true);
     expect(existsSync(path.join(destDir, ".tfm-extract-backup"))).toBe(true);
+  });
+
+  test("orphan sweep leaves a LIVE foreign process's temp tree alone", async () => {
+    // pid 1 is always alive on linux/macOS: the entry belongs to someone else's
+    // running op in this same directory, so deleting it destroys live data
+    const h = makeHarness();
+    const destDir = path.join(ROOT, "sweep-live-pid");
+    mkdirSync(destDir, { recursive: true });
+    writeFileSync(path.join(destDir, "live.tfm-part-1-ab12cd34"), "in flight");
+    mkdirSync(path.join(destDir, ".tfm-extract-1-ef56gh78"));
+    const src = path.join(ROOT, "sweep-live-src.txt");
+    W(src, "x");
+
+    await h.ops.runTransfer("copy", destDir, [src], "paste");
+
+    expect(existsSync(path.join(destDir, "live.tfm-part-1-ab12cd34"))).toBe(true);
+    expect(existsSync(path.join(destDir, ".tfm-extract-1-ef56gh78"))).toBe(true);
   });
 });
 
@@ -921,7 +952,7 @@ describe("trash guards", () => {
     const src = path.join(ROOT, "paste-guard-src.txt");
     W(src, "keep me");
     h.ops.setClipboard("copy", [{ path: src, isDir: false }]);
-    h.ops.pasteSmart(path.join(trashDir(), "files"));
+    h.ops.pasteSmart(path.join(trashDir(process.platform), "files"));
     expect(h.calls).toContain("notify:paste:error:Can't paste into Trash");
     expect(h.calls.some((c) => c.startsWith("undo:"))).toBe(false);
     expect(existsSync(src)).toBe(true);
@@ -931,7 +962,7 @@ describe("trash guards", () => {
     const h = makeHarness();
     const src = path.join(ROOT, "move-guard-src.txt");
     W(src, "keep me");
-    const trashFiles = path.join(trashDir(), "files");
+    const trashFiles = path.join(trashDir(process.platform), "files");
     await h.ops.moveInto(trashFiles, [{ path: src, isDir: false }]);
     expect(h.calls).toContain("notify:move:error:Can't move into Trash");
     expect(h.calls.some((c) => c.startsWith("undo:"))).toBe(false);

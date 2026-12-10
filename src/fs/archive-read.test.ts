@@ -66,6 +66,53 @@ describe("readArchiveEntries", () => {
     }
   });
 
+  test("corrupt tar yields null, truncated tar lists the entries completed before the cut", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-ar-corrupt-"));
+    try {
+      // one.txt's data block is cut away: no complete entry -> null, so the
+      // preview paints the generic card instead of a blank listing
+      const bad = path.join(dir, "bad.tar");
+      writeFileSync(bad, tarBytes([["one.txt", 3]]).slice(0, 600));
+      expect(await readArchiveEntries(bad)).toBeNull();
+
+      // one.txt completes at byte 1024; the cut lands inside two.txt's header
+      const cut = path.join(dir, "cut.tar");
+      writeFileSync(
+        cut,
+        tarBytes([
+          ["one.txt", 3],
+          ["two.txt", 3],
+        ]).slice(0, 1024 + 100),
+      );
+      expect((await readArchiveEntries(cut))?.map((e) => e.name)).toEqual(["one.txt"]);
+
+      // a valid empty tar (zero blocks only) is [], not null
+      const empty = path.join(dir, "empty.tar");
+      writeFileSync(empty, tarBytes([]));
+      expect(await readArchiveEntries(empty)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the row limit reaches the reader", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-ar-limit-"));
+    try {
+      const f = path.join(dir, "many.tar");
+      writeFileSync(
+        f,
+        tarBytes([
+          ["a.txt", 1],
+          ["b.txt", 1],
+          ["c.txt", 1],
+        ]),
+      );
+      expect((await readArchiveEntries(f, "tar", 2))?.map((e) => e.name)).toEqual(["a.txt", "b.txt"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("non-archives and missing files yield null", async () => {
     expect(await readArchiveEntries("/nonexistent/definitely-not.tar")).toBeNull();
     const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-ar-none-"));

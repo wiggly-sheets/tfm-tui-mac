@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { mimeForExt } from "./filetype";
-import { parseIso, pathToUri, uriToPath, xdgDataHome, xdgStateHome } from "./uri";
+import { fileUriToPath, parseIso, pathToUri, xdgDataHome, xdgStateHome } from "./uri";
 import { isDarwin } from "./darwin";
 import { swallow } from "../app/log";
 
@@ -85,22 +85,9 @@ const mergeRecent = (dated: XbelItem[], undated: XbelItem[]): XbelItem[] => {
   return uniq;
 };
 
-// sync variant: tests + linux (no mdfind). The darwin Spotlight supplement is
-// injected via `run` (a sync string producer) so tests stay hermetic; the boot
-// path uses readRecentXbelAsync instead (mdfind on Bun.spawn, never blocking
-// the main thread — a hung Spotlight daemon used to freeze the Recent pane's
-// first paint for up to 10s).
-export const readRecentXbel = (platform: string = process.platform, run: () => string = () => ""): XbelItem[] => {
-  // sandboxed tree (XDG_DATA_HOME set: tests, secondary profiles): the xbel
-  // is that context's whole truth — merging the host's global Spotlight
-  // recents would leak another profile's files into this one
-  const darwin = isDarwin(platform) && !process.env.XDG_DATA_HOME;
-  let xml = "";
-  try {
-    xml = readFileSync(xbelPath(), "utf8");
-  } catch {
-    return darwin ? mergeRecent([], readDarwinRecent(run)) : [];
-  }
+// Pure parser shared by both readers (one decoder — fileUriToPath, so a
+// traversal entry in a stale xbel is dropped instead of being copied).
+export const parseXbel = (xml: string): XbelItem[] => {
   const out: XbelItem[] = [];
   const bmRe = /<bookmark\b[^>]*href="([^"]+)"[^>]*>/g;
   let m: RegExpExecArray | null;
@@ -108,42 +95,40 @@ export const readRecentXbel = (platform: string = process.platform, run: () => s
   while ((m = bmRe.exec(xml))) {
     const href = m[1];
     if (href === undefined) continue;
-    const p = uriToPath(href);
+    const p = fileUriToPath(href);
     if (!p) continue;
-    // modified attr lives on the same tag; fall back to the application entry
-    const tag = m[0];
-    const mod = tag.match(/modified="([^"]+)"/)?.[1];
+    // modified attr lives on the same tag; fall back to 0
+    const mod = m[0].match(/modified="([^"]+)"/)?.[1];
     out.push({ path: p, modified: mod ? parseIso(mod) : 0 });
   }
-  // newest first, one row per file (+ darwin Spotlight supplement, deduped)
-  return darwin ? mergeRecent(out, readDarwinRecent(run)) : mergeRecent(out, []);
+  return out;
 };
+
+const readXbelFile = (): string | null => {
+  try {
+    return readFileSync(xbelPath(), "utf8");
+  } catch {
+    return null;
+  }
+};
+
+// sandboxed tree (XDG_DATA_HOME set: tests, secondary profiles): the xbel is
+// that context's whole truth — merging the host's global Spotlight recents
+// would leak another profile's files into this one.
+const hostDarwin = (platform: string): boolean => isDarwin(platform) && !process.env.XDG_DATA_HOME;
+
+const assembleRecent = (xml: string | null, supplement: XbelItem[]): XbelItem[] =>
+  mergeRecent(xml === null ? [] : parseXbel(xml), supplement);
+
+// sync variant: tests + linux (no mdfind). The darwin Spotlight supplement is
+// injected via `run` (a sync string producer) so tests stay hermetic.
+export const readRecentXbel = (platform: string = process.platform, run: () => string = () => ""): XbelItem[] =>
+  assembleRecent(readXbelFile(), hostDarwin(platform) ? readDarwinRecent(run) : []);
 
 // production boot path: async mdfind so a hung Spotlight daemon can't block the
 // event loop. Degrades to [] on any failure (same as the sync variant).
-export const readRecentXbelAsync = async (platform: string = process.platform): Promise<XbelItem[]> => {
-  const darwin = isDarwin(platform) && !process.env.XDG_DATA_HOME;
-  let xml = "";
-  try {
-    xml = readFileSync(xbelPath(), "utf8");
-  } catch {
-    return darwin ? mergeRecent([], await mdfindRecentAsync(200)) : [];
-  }
-  const out: XbelItem[] = [];
-  const bmRe = /<bookmark\b[^>]*href="([^"]+)"[^>]*>/g;
-  let m: RegExpExecArray | null;
-  // biome-ignore lint/suspicious/noAssignInExpressions: classic exec-loop idiom
-  while ((m = bmRe.exec(xml))) {
-    const href = m[1];
-    if (href === undefined) continue;
-    const p = uriToPath(href);
-    if (!p) continue;
-    const tag = m[0];
-    const mod = tag.match(/modified="([^"]+)"/)?.[1];
-    out.push({ path: p, modified: mod ? parseIso(mod) : 0 });
-  }
-  return darwin ? mergeRecent(out, await mdfindRecentAsync(200)) : mergeRecent(out, []);
-};
+export const readRecentXbelAsync = async (platform: string = process.platform): Promise<XbelItem[]> =>
+  assembleRecent(readXbelFile(), hostDarwin(platform) ? await mdfindRecentAsync(200) : []);
 
 // bumped whenever the Recent/Starred sources change, so listDir's short-lived
 // virtual-place cache can invalidate immediately instead of waiting the TTL
@@ -151,7 +136,6 @@ let recentListGen = 0;
 export const recentListingGen = (): number => recentListGen;
 
 export const upsertRecentXbel = async (paths: string[]): Promise<void> => {
-  recentListGen++;
   try {
     let xml = "";
     try {
@@ -234,10 +218,8 @@ export const writeStarredList = async (paths: string[]): Promise<void> => {
 };
 
 export const starredRegistryAdd = (p: string): void => {
-  recentListGen++;
   void writeStarredList([...readStarredList(), p]);
 };
 export const starredRegistryRemove = (p: string): void => {
-  recentListGen++;
   void writeStarredList(readStarredList().filter((x) => x !== p));
 };

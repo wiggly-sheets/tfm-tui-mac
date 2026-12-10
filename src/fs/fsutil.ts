@@ -120,9 +120,9 @@ export const awaitXattrQueue = (): Promise<void> => xattrLane;
 // it also switches the lanes to the XDG layout, so the root named here is the
 // same one trash/restore/empty/sidebar all use. Resolved per call, not at
 // import, so env redirection works.
-export const trashDir = (): string => {
+export const trashDir = (platform: string): string => {
   if (process.env.XDG_DATA_HOME) return path.join(process.env.XDG_DATA_HOME, "Trash");
-  if (isDarwin()) return path.join(os.homedir(), ".Trash");
+  if (isDarwin(platform)) return path.join(os.homedir(), ".Trash");
   return path.join(os.homedir(), ".local/share", "Trash");
 };
 
@@ -130,7 +130,7 @@ export const trashDir = (): string => {
 // itself for a native darwin trash (.Trash / .Trashes/<uid> — a files/ subdir
 // would hide entries from Finder and from the empty/count/listing passes)
 export const trashFilesDir = (platform: string = process.platform): string => {
-  const root = trashDir();
+  const root = trashDir(platform);
   return isDarwin(platform) && isDarwinTrashRoot(root) ? root : path.join(root, "files");
 };
 
@@ -411,8 +411,8 @@ export class TrashPartialMoveError extends Error {
 
 // A move that LANDED its destination but could not remove the SOURCE: the
 // destination holds the only complete copy, so the caller must keep it and
-// report the partial state (the message text is what
-// `isPrivilegeError` matches, so it stays "source partially removed: <text>").
+// report the partial state. `isPrivilegeError` classifies by the INNER
+// removalError code, never by this message text.
 export class SourceRemovalFailedError extends Error {
   readonly destPath: string;
   readonly removalError: unknown;
@@ -424,12 +424,25 @@ export class SourceRemovalFailedError extends Error {
   }
 }
 
+// Typed errors whose FULL message is the report (it names the path/reason):
+// the generic branch below would cut it at the first colon and lose the
+// filename. AlreadyExistsError lives in ./transfer — matched by name here so
+// fsutil never imports ./transfer (transfer imports errCode from here).
+const FULL_MESSAGE_ERROR_NAMES = new Set([
+  "TrashStrandedError",
+  "TrashPartialMoveError",
+  "SourceRemovalFailedError",
+  "AlreadyExistsError",
+]);
+
 export const fsErrText = (err: unknown): string => {
-  // a stranded trash file names its path — the whole message IS the report
-  // (the generic branch would cut it at the first colon)
-  if (err instanceof TrashStrandedError) return err.message;
-  // a partial move names the trash path AND the reason — same rule
-  if (err instanceof TrashPartialMoveError) return err.message;
+  if (
+    err instanceof TrashStrandedError ||
+    err instanceof TrashPartialMoveError ||
+    err instanceof SourceRemovalFailedError ||
+    (err instanceof Error && FULL_MESSAGE_ERROR_NAMES.has(err.name))
+  )
+    return err.message;
   const code = errCode(err);
   if (typeof code === "string") return FS_ERR_TEXT[code] ?? code.toLowerCase();
   return err instanceof Error ? (err.message.split(":")[0]?.toLowerCase() ?? "unknown error") : "unknown error";
@@ -458,8 +471,11 @@ export const canReadSync = (p: string): boolean => {
 
 // errno-style .code off an unknown caught value (fs renames, child-proc
 // failures) — structural narrowing instead of `any`
-export const errCode = (err: unknown): unknown => {
-  if (typeof err === "object" && err !== null && "code" in err) return err.code;
+export const errCode = (err: unknown): string | undefined => {
+  if (typeof err === "object" && err !== null && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
   return undefined;
 };
 
@@ -543,9 +559,13 @@ export const safeRestoreMove = async (src: string, dest: string): Promise<string
 
 // best-effort removal of one trashinfo sidecar (undo/restore cleanup). Never
 // throws — a stale .trashinfo is cosmetic, failing the whole undo over it is not.
-export const rmTrashInfo = async (name: string, log?: (msg: string) => void): Promise<void> => {
+export const rmTrashInfo = async (
+  name: string,
+  log?: (msg: string) => void,
+  platform: string = process.platform,
+): Promise<void> => {
   try {
-    await rm(path.join(trashDir(), "info", `${name}.trashinfo`));
+    await rm(path.join(trashDir(platform), "info", `${name}.trashinfo`));
   } catch (err) {
     log?.(`trashinfo cleanup ${name}: ${fsErrText(err)}`);
   }
@@ -599,7 +619,7 @@ export const rmTrashInfoForPath = async (
     }
     return;
   }
-  await rmTrashInfo(path.basename(trashFilePath), log);
+  await rmTrashInfo(path.basename(trashFilePath), log, platform);
 };
 
 // --- XDG trash spec helpers ---
@@ -616,7 +636,7 @@ export const encodeTrashPath = (p: string): string => pathToUri(path.resolve(p))
 // Resolved per call for env-redirection tests. Device comparison rides
 // lstatSync().dev — the same stat `stat -f %d` reports, without a spawn.
 const trashRootsFor = (target: string, platform: string = process.platform): string[] => {
-  const home = trashDir();
+  const home = trashDir(platform);
   // unreadable home-parent (the XDG data dir may not exist yet) = home trash
   // only — the old homedir fallback was unreachable (inside one try, the
   // first lstat's throw jumped straight to catch), so deviceOf must not make
@@ -1006,19 +1026,9 @@ export const trashIfSameFile = async (
   await xdgTrashMove(p, platform);
 };
 
-// tmp+rename write: a crash or EDQUOT mid-write never leaves a truncated
-// file at the target path. Used for caches keyed by content version — a
-// partial write there would be served as a valid hit forever.
-export const atomicWriteFile = async (p: string, data: Uint8Array | string): Promise<void> => {
-  const tmp = `${p}.tmp-${process.pid}-${Date.now()}`;
-  await writeFile(tmp, data);
-  try {
-    await fsRename(tmp, p);
-  } catch (err) {
-    await rm(tmp, { force: true }).catch(() => {});
-    throw err;
-  }
-};
+// atomicWriteFile lives in ../lib/atomic-write (leaf) so ../config/config
+// need not import this module; re-exported here for existing importers.
+export { atomicWriteFile } from "../lib/atomic-write";
 
 // Crash-orphan temp name — the orphan sweep regex in fileops anchors to this
 // exact shape (`<base>.tfm-part-<pid>-<rand8>` sibling tmp); a substring

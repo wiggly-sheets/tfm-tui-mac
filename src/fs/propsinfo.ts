@@ -77,26 +77,21 @@ export const fmtDate = (ms?: number): string => {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 };
 
+const MIME_LABEL_BY_CATEGORY: Record<string, string> = {
+  "file-image": "image/*",
+  "file-video": "video/*",
+  "file-music": "audio/*",
+  "zip-box": "archive",
+  "file-pdf-box": "application/pdf",
+  "file-code": "code",
+  "file-document": "document",
+};
+
 export const mimeLabelFor = (name: string): string => {
   const ext = extOf(name);
   const mime = mimeForExt(ext);
   if (mime) return mime;
-  const cat = FILE_ICON_BY_EXT[ext];
-  return cat === "file-image"
-    ? "image/*"
-    : cat === "file-video"
-      ? "video/*"
-      : cat === "file-music"
-        ? "audio/*"
-        : cat === "zip-box"
-          ? "archive"
-          : cat === "file-pdf-box"
-            ? "application/pdf"
-            : cat === "file-code"
-              ? "code"
-              : cat === "file-document"
-                ? "document"
-                : "data";
+  return MIME_LABEL_BY_CATEGORY[FILE_ICON_BY_EXT[ext] ?? ""] ?? "data";
 };
 
 // on-disk identity for totals: two names sharing dev+ino (hardlinks) are one

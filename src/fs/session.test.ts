@@ -43,7 +43,26 @@ describe("saveSession", () => {
 
       saveSessionSync(panes, 1);
       expect(readdirSync(path.dirname(sessionFile()))).toEqual(["session.json"]);
-      expect(JSON.parse(readFileSync(sessionFile(), "utf8")).activePane).toBe(1);
+      // the legacy 0|1 call form still writes the leaf id
+      expect(JSON.parse(readFileSync(sessionFile(), "utf8")).activePane).toBe("p1");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("writes every leaf with its id, and the active pane as a PaneId", async () => {
+    const root = sandbox();
+    try {
+      await saveSession(
+        [
+          { id: "p0", tabs: [{ history: [root], histIdx: 0 }], activeTab: 0 },
+          { id: "p2", tabs: [{ history: [os.tmpdir()], histIdx: 0 }], activeTab: 0 },
+        ],
+        "p2",
+      );
+      const doc = JSON.parse(readFileSync(sessionFile(), "utf8"));
+      expect(doc.panes.map((p: { id: string }) => p.id)).toEqual(["p0", "p2"]);
+      expect(doc.activePane).toBe("p2");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -67,16 +86,16 @@ describe("readRestoredSession", () => {
       await saveSession(panes, 1);
       const doc = readRestoredSession();
       expect(doc).not.toBeNull();
-      expect(doc!.panes[0].tabs[0]!.histIdx).toBe(1);
-      expect(doc!.panes[1].tabs.length).toBe(2);
-      expect(doc!.panes[1].activeTab).toBe(1);
-      expect(doc!.activePane).toBe(1);
+      expect(doc!.panes[0]!.tabs[0]!.histIdx).toBe(1);
+      expect(doc!.panes[1]!.tabs.length).toBe(2);
+      expect(doc!.panes[1]!.activeTab).toBe(1);
+      expect(doc!.activePane).toBe("p1");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  test("filters dead dirs, clamps activeTab, and mirrors a surviving pane", () => {
+  test("filters dead dirs, clamps activeTab, and drops (never mirrors) a dead pane", () => {
     const root = sandbox();
     try {
       writeDoc({
@@ -88,11 +107,14 @@ describe("readRestoredSession", () => {
       });
       const doc = readRestoredSession();
       expect(doc).not.toBeNull();
-      expect(doc!.panes[0].tabs[0]!.history).toEqual([os.tmpdir()]);
-      expect(doc!.panes[0].tabs[0]!.histIdx).toBe(0);
-      expect(doc!.panes[0].activeTab).toBe(0);
-      // pane 1 had nothing usable; it falls back to pane 0's survivor
-      expect(doc!.panes[1].tabs[0]!.history).toEqual([os.tmpdir()]);
+      expect(doc!.panes[0]!.tabs[0]!.history).toEqual([os.tmpdir()]);
+      expect(doc!.panes[0]!.tabs[0]!.histIdx).toBe(0);
+      expect(doc!.panes[0]!.activeTab).toBe(0);
+      // pane 1 had nothing usable; the keyed reader drops it (no projection
+      // onto p1, no mirrored copy) — adoption leaves p1 at its default tab
+      expect(doc!.panes).toHaveLength(1);
+      expect(doc!.panes[0]!.id).toBe("p0");
+      expect(doc!.panes[1]).toBeUndefined();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -124,11 +146,11 @@ describe("readRestoredSession", () => {
         activePane: 1,
       });
       const doc = readRestoredSession();
-      expect(doc!.panes[0].tabs.length).toBe(2);
-      expect(doc!.panes[0].tabs[1]!.history).toEqual([os.tmpdir()]);
-      expect(doc!.panes[1].tabs[0]!.history).toEqual([right]);
-      expect(doc!.panes[0].activeTab).toBe(1);
-      expect(doc!.activePane).toBe(1);
+      expect(doc!.panes[0]!.tabs.length).toBe(2);
+      expect(doc!.panes[0]!.tabs[1]!.history).toEqual([os.tmpdir()]);
+      expect(doc!.panes[1]!.tabs[0]!.history).toEqual([right]);
+      expect(doc!.panes[0]!.activeTab).toBe(1);
+      expect(doc!.activePane).toBe("p1");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -139,8 +161,8 @@ describe("readRestoredSession", () => {
     try {
       writeDoc({ tabs: [{ history: [os.tmpdir()], histIdx: 0 }], activeTab: 0 });
       const doc = readRestoredSession();
-      expect(doc!.panes[0].tabs[0]!.history).toEqual([os.tmpdir()]);
-      expect(doc!.panes[1].tabs[0]!.history).toEqual([os.tmpdir()]);
+      expect(doc!.panes[0]!.tabs[0]!.history).toEqual([os.tmpdir()]);
+      expect(doc!.panes[1]!.tabs[0]!.history).toEqual([os.tmpdir()]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -153,10 +175,10 @@ describe("readRestoredSession", () => {
       const doc = readRestoredSession();
       expect(doc).toEqual({
         panes: [
-          { tabs: [{ history: [os.tmpdir()], histIdx: 0 }], activeTab: 0 },
-          { tabs: [{ history: [os.tmpdir()], histIdx: 0 }], activeTab: 0 },
+          { id: "p0", tabs: [{ history: [os.tmpdir()], histIdx: 0 }], activeTab: 0 },
+          { id: "p1", tabs: [{ history: [os.tmpdir()], histIdx: 0 }], activeTab: 0 },
         ],
-        activePane: 0,
+        activePane: "p0",
       });
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -173,12 +195,98 @@ describe("readRestoredSession", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  test("a p1-only save (p0 closed) restores keyed by its own leaf id", () => {
+    const root = sandbox();
+    try {
+      writeDoc({
+        panes: [{ id: "p1", tabs: [{ history: [os.tmpdir()], histIdx: 0 }], activeTab: 0 }],
+        activePane: "p1",
+      });
+      const doc = readRestoredSession();
+      expect(doc!.panes).toHaveLength(1);
+      expect(doc!.panes[0]!.id).toBe("p1");
+      expect(doc!.panes[0]!.tabs[0]!.history).toEqual([os.tmpdir()]);
+      expect(doc!.activePane).toBe("p1");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a p2+ leaf restores keyed by id and keeps focus (no p0/p1 projection)", () => {
+    const root = sandbox();
+    try {
+      writeDoc({
+        panes: [{ id: "p2", tabs: [{ history: [os.tmpdir()], histIdx: 0 }], activeTab: 0 }],
+        activePane: "p2",
+      });
+      const doc = readRestoredSession();
+      expect(doc!.panes).toHaveLength(1);
+      expect(doc!.panes[0]!.id).toBe("p2");
+      expect(doc!.panes[0]!.tabs[0]!.history).toEqual([os.tmpdir()]);
+      expect(doc!.activePane).toBe("p2");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("3-pane round-trip restores every leaf keyed by id with the saved active leaf", async () => {
+    const root = sandbox();
+    try {
+      await saveSession(
+        [
+          { id: "p0", tabs: [{ history: [root], histIdx: 0 }], activeTab: 0 },
+          { id: "p1", tabs: [{ history: [os.tmpdir()], histIdx: 0 }], activeTab: 0 },
+          { id: "p2", tabs: [{ history: [os.homedir()], histIdx: 0 }], activeTab: 0 },
+        ],
+        "p2",
+      );
+      const doc = readRestoredSession();
+      expect(doc).not.toBeNull();
+      expect(doc!.panes.map((p) => p.id)).toEqual(["p0", "p1", "p2"]);
+      expect(doc!.panes[2]!.tabs[0]!.history).toEqual([os.homedir()]);
+      expect(doc!.activePane).toBe("p2");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("non-contiguous saved ids ([p0,p2], [p2,p3]) restore as-is, unclaimed entries never dropped", () => {
+    const root = sandbox();
+    try {
+      writeDoc({
+        panes: [
+          { id: "p0", tabs: [{ history: [root], histIdx: 0 }], activeTab: 0 },
+          { id: "p2", tabs: [{ history: [os.tmpdir()], histIdx: 0 }], activeTab: 0 },
+        ],
+        activePane: "p2",
+      });
+      let doc = readRestoredSession();
+      expect(doc!.panes.map((p) => p.id)).toEqual(["p0", "p2"]);
+      expect(doc!.panes[1]!.tabs[0]!.history).toEqual([os.tmpdir()]);
+      expect(doc!.activePane).toBe("p2");
+
+      writeDoc({
+        panes: [
+          { id: "p2", tabs: [{ history: [root], histIdx: 0 }], activeTab: 0 },
+          { id: "p3", tabs: [{ history: [os.tmpdir()], histIdx: 0 }], activeTab: 0 },
+        ],
+        activePane: "p3",
+      });
+      doc = readRestoredSession();
+      expect(doc!.panes.map((p) => p.id)).toEqual(["p2", "p3"]);
+      expect(doc!.panes[1]!.tabs[0]!.history).toEqual([os.tmpdir()]);
+      expect(doc!.activePane).toBe("p3");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("a pane with only a usable recent:// history restores", () => {
     const root = sandbox();
     try {
       writeDoc({ panes: [{ tabs: [{ history: ["recent://"], histIdx: 0 }] }, { tabs: [] }] });
       const doc = readRestoredSession();
-      expect(doc!.panes[0].tabs[0]!.history).toEqual(["recent://"]);
+      expect(doc!.panes[0]!.tabs[0]!.history).toEqual(["recent://"]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

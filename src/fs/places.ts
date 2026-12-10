@@ -45,12 +45,16 @@ type MountEntry = { label: string; target: string; removable: boolean; device: s
 
 type BookmarkEntry = { p: string; label: string; remote?: boolean; uri?: string };
 
+// Last snapshot loadSystemPlaces() returned, kept so the no-arg readers
+// (loadedSystemPlaces(), the buildSections() default, the isBookmarked()
+// fallback) still work for callers holding no snapshot. Not dead:
+// loadSystemPlaces itself falls back to sysMounts when a mount probe fails.
 let sysUserDirs: UserDir[] = [];
 let sysBookmarks: BookmarkEntry[] = [];
 let sysMounts: MountEntry[] = [];
 let sysNetwork: NetworkMount[] = [];
 
-export const loadSystemPlaces = async (): Promise<void> => {
+export const loadSystemPlaces = async (): Promise<SystemPlaces> => {
   // warm the darwin mount-table cache before user actions: isNetworkPath must
   // never spawn synchronously on the watcher/trash hot paths (Linux never
   // reads that cache, so don't pay for the probe there)
@@ -69,6 +73,14 @@ export const loadSystemPlaces = async (): Promise<void> => {
   // one wedged diskutil/lsblk does not empty the Devices section
   sysMounts = mounts ?? sysMounts;
   sysNetwork = network;
+  // sliced copies: a caller mutating its snapshot must never corrupt the
+  // module globals the no-arg readers (loadedSystemPlaces/isBookmarked) use
+  const snapshot: SystemPlaces = {
+    userDirs: [...sysUserDirs],
+    bookmarks: [...sysBookmarks],
+    mounts: [...sysMounts],
+    network: [...sysNetwork],
+  };
   // The Trash row shows as soon as [ui] sidebar-show-trash is on, even before
   // the first item is trashed — make sure its FILES dir exists so the view is
   // an empty trash rather than a can't-open-this-folder error pane. Best-effort:
@@ -76,6 +88,7 @@ export const loadSystemPlaces = async (): Promise<void> => {
   try {
     await mkdir(trashFilesDir(), { recursive: true });
   } catch {}
+  return snapshot;
 };
 
 const xdgUserDirsFile = () => path.join(process.env.XDG_CONFIG_HOME ?? path.join(home, ".config"), "user-dirs.dirs");
@@ -95,9 +108,20 @@ const expandXdgValue = (raw: string): string => {
 };
 
 async function readUserDirs(): Promise<UserDir[]> {
+  // stat gate is shared by both the XDG and the darwin fallback lists
+  const out: UserDir[] = [];
+  const add = (key: string, label: string, p: string): void => {
+    // XDG rule (and nautilus): pointing at $HOME disables the entry
+    if (!p || p === home) return;
+    try {
+      if (!statSync(p).isDirectory()) return;
+    } catch {
+      return;
+    }
+    out.push({ key, label, p });
+  };
   try {
     const text = await readFile(xdgUserDirsFile(), "utf8");
-    const out: UserDir[] = [];
     for (const line of text.split("\n")) {
       const m = line.match(/^(XDG_[A-Z_]+_DIR)\s*=\s*(.+)$/);
       const key = m?.[1];
@@ -105,22 +129,13 @@ async function readUserDirs(): Promise<UserDir[]> {
       if (!key || !value) continue;
       const label = XDG_LABELS[key];
       if (!label) continue;
-      const p = expandXdgValue(value);
-      // XDG rule (and nautilus): pointing at $HOME disables the entry
-      if (!p || p === home) continue;
-      try {
-        if (!statSync(p).isDirectory()) continue;
-      } catch {
-        continue;
-      }
-      out.push({ key, label, p });
+      add(key, label, expandXdgValue(value));
     }
     return out.sort((a, b) => (a.key < b.key ? -1 : 1));
   } catch {
     // darwin has no user-dirs.dirs: fall back to the standard mac folders
     // (Movies, not Videos) so the Folders section isn't empty by default
     if (!isDarwin()) return [];
-    const out: UserDir[] = [];
     for (const [dir, label] of [
       ["Desktop", "Desktop"],
       ["Downloads", "Downloads"],
@@ -130,13 +145,7 @@ async function readUserDirs(): Promise<UserDir[]> {
       ["Movies", "Movies"],
       ["Public", "Public"],
     ] as Array<[string, string]>) {
-      const p = path.join(home, dir);
-      try {
-        if (!statSync(p).isDirectory()) continue;
-      } catch {
-        continue;
-      }
-      out.push({ key: dir, label, p });
+      add(dir, label, path.join(home, dir));
     }
     return out;
   }
@@ -189,10 +198,15 @@ async function readBookmarks(): Promise<BookmarkEntry[]> {
 const gtkBookmarksFile = (): string =>
   path.join(process.env.XDG_CONFIG_HOME ?? path.join(home, ".config"), "gtk-3.0", "bookmarks");
 
-export const isBookmarked = (dir: string): boolean =>
-  sysBookmarks.some((b) => !b.remote && b.p && path.resolve(b.p) === path.resolve(dir));
+// Without an explicit snapshot this reads the module-level last-loaded
+// bookmarks (sysBookmarks, updated by loadSystemPlaces) — the properties
+// dialog opens without a snapshot in hand, so the fallback stays load-bearing.
+export const isBookmarked = (dir: string, sys?: SystemPlaces): boolean =>
+  (sys ? sys.bookmarks : sysBookmarks).some((b) => !b.remote && b.p && path.resolve(b.p) === path.resolve(dir));
 
-// rewrite preserving order + custom labels; additions go last (nautilus does too)
+// rewrite preserving order + custom labels; additions go last (nautilus does too).
+// Reads/writes the gtk file directly, never sysBookmarks — callers re-run
+// loadSystemPlaces() after toggling so the sidebar snapshot follows.
 export const setBookmarked = async (dir: string, on: boolean): Promise<void> => {
   const file = gtkBookmarksFile();
   let lines: string[] = [];
@@ -335,11 +349,11 @@ export type SystemPlaces = {
   network: NetworkMount[];
 };
 
-const loadedSystemPlaces = (): SystemPlaces => ({
-  userDirs: sysUserDirs,
-  bookmarks: sysBookmarks,
-  mounts: sysMounts,
-  network: sysNetwork,
+export const loadedSystemPlaces = (): SystemPlaces => ({
+  userDirs: [...sysUserDirs],
+  bookmarks: [...sysBookmarks],
+  mounts: [...sysMounts],
+  network: [...sysNetwork],
 });
 
 export function buildSections(vis: SidebarVisibility = {}, sys: SystemPlaces = loadedSystemPlaces()): SidebarSection[] {

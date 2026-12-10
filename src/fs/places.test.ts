@@ -2,7 +2,14 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildSections, loadSystemPlaces, parseLsblk } from "./places";
+import {
+  buildSections,
+  isBookmarked,
+  loadedSystemPlaces,
+  loadSystemPlaces,
+  parseLsblk,
+  type SystemPlaces,
+} from "./places";
 import { trashFilesDir } from "./fsutil";
 import { listDir } from "./listing";
 import { isVirtualUri } from "./uri";
@@ -87,6 +94,30 @@ describe("loadSystemPlaces + buildSections", () => {
   });
 });
 
+describe("snapshot isolation", () => {
+  test("mutating a returned snapshot cannot corrupt the module globals", async () => {
+    const tmp = mkdtempAndDirs();
+    try {
+      process.env.XDG_CONFIG_HOME = tmp.configHome;
+      const snap = await loadSystemPlaces();
+      const before = snap.userDirs.length;
+      expect(before).toBeGreaterThan(0);
+      snap.userDirs.push({ key: "BOGUS", label: "Bogus", p: "/bogus" });
+      snap.bookmarks.length = 0;
+      const loaded = loadedSystemPlaces();
+      expect(loaded.userDirs).toHaveLength(before);
+      expect(loaded.userDirs.some((d) => d.key === "BOGUS")).toBe(false);
+      expect(loaded.bookmarks.length).toBeGreaterThan(0);
+      // the isBookmarked no-arg fallback still reads the untouched globals
+      expect(isBookmarked(tmp.bookmarkDir)).toBe(true);
+      // and mutating a loadedSystemPlaces() copy is equally inert
+      loaded.mounts.push({ label: "Bogus", target: "/bogus", removable: false, device: "/dev/bogus" });
+      expect(loadedSystemPlaces().mounts.some((m) => m.target === "/bogus")).toBe(false);
+    } finally {
+      rmSync(tmp.root, { recursive: true, force: true });
+    }
+  });
+});
 describe("virtual place uris used by places", () => {
   test("recent/starred are virtual", () => {
     expect(isVirtualUri("recent://")).toBe(true);
@@ -208,6 +239,43 @@ describe("buildSections section titles", () => {
         showNetwork: false,
       }).map((s) => s.title);
       expect(titles).toEqual(["Places"]);
+    } finally {
+      rmSync(tmp.root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("explicit snapshot threading", () => {
+  test("buildSections(vis, sys) renders the given snapshot, not the loaded globals", async () => {
+    const tmp = mkdtempAndDirs();
+    try {
+      process.env.XDG_CONFIG_HOME = tmp.configHome;
+      await loadSystemPlaces();
+      const empty: SystemPlaces = { userDirs: [], bookmarks: [], mounts: [], network: [] };
+      const flat = buildSections({}, empty).flatMap((s) => s.places);
+      expect(flat.some((p) => p.label === "Documents")).toBe(false);
+      expect(flat.some((p) => p.label === "Home")).toBe(true);
+      // globals still hold the loaded snapshot for no-arg callers
+      expect(
+        buildSections()
+          .flatMap((s) => s.places)
+          .some((p) => p.label === "Documents"),
+      ).toBe(true);
+    } finally {
+      rmSync(tmp.root, { recursive: true, force: true });
+    }
+  });
+
+  test("isBookmarked(dir, sys) reads the given snapshot; no-arg reads last loaded", async () => {
+    const tmp = mkdtempAndDirs();
+    try {
+      process.env.XDG_CONFIG_HOME = tmp.configHome;
+      await loadSystemPlaces();
+      expect(isBookmarked(tmp.bookmarkDir)).toBe(true);
+      const empty: SystemPlaces = { userDirs: [], bookmarks: [], mounts: [], network: [] };
+      expect(isBookmarked(tmp.bookmarkDir, empty)).toBe(false);
+      const snap: SystemPlaces = { ...empty, bookmarks: [{ p: tmp.bookmarkDir, label: "x" }] };
+      expect(isBookmarked(tmp.bookmarkDir, snap)).toBe(true);
     } finally {
       rmSync(tmp.root, { recursive: true, force: true });
     }

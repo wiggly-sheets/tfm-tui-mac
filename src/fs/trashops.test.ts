@@ -55,11 +55,11 @@ describe("trashPaths", () => {
       const ops = makeTrashOps(sink, "linux");
       ops.trashPaths([file]);
 
-      const hit = path.join(trashDir(), "files", "doomed.txt");
+      const hit = path.join(trashDir(process.platform), "files", "doomed.txt");
       await settleUntil(() => existsSync(hit));
       expect(existsSync(hit)).toBe(true);
       expect(existsSync(file)).toBe(false);
-      expect(existsSync(path.join(trashDir(), "info", "doomed.txt.trashinfo"))).toBe(true);
+      expect(existsSync(path.join(trashDir(process.platform), "info", "doomed.txt.trashinfo"))).toBe(true);
       // the undo batch is pushed by the same fire-and-forget op AFTER the
       // move lands — settling only on the file races it under suite load
       await settleUntil(() => sink.batches.length === 1);
@@ -120,9 +120,15 @@ describe("trashOrigPath", () => {
   test("parses Path= with url-decoding, file:// prefix tolerated", async () => {
     const root = sandbox();
     try {
-      mkdirSync(path.join(trashDir(), "info"), { recursive: true });
-      writeFileSync(path.join(trashDir(), "info", "a.txt.trashinfo"), "[Trash Info]\nPath=/tmp/a%20b.txt\n");
-      writeFileSync(path.join(trashDir(), "info", "b.txt.trashinfo"), "[Trash Info]\nPath=file:///tmp/b.txt\n");
+      mkdirSync(path.join(trashDir(process.platform), "info"), { recursive: true });
+      writeFileSync(
+        path.join(trashDir(process.platform), "info", "a.txt.trashinfo"),
+        "[Trash Info]\nPath=/tmp/a%20b.txt\n",
+      );
+      writeFileSync(
+        path.join(trashDir(process.platform), "info", "b.txt.trashinfo"),
+        "[Trash Info]\nPath=file:///tmp/b.txt\n",
+      );
       expect(await trashOrigPath("a.txt")).toBe("/tmp/a b.txt");
       expect(await trashOrigPath("b.txt")).toBe("/tmp/b.txt");
       expect(await trashOrigPath("nope.txt")).toBeNull();
@@ -157,8 +163,11 @@ describe("trashOrigPath", () => {
   test("a per-mount file with no sibling info never resolves to a home entry of the same name", async () => {
     const root = sandbox();
     try {
-      mkdirSync(path.join(trashDir(), "info"), { recursive: true });
-      writeFileSync(path.join(trashDir(), "info", "clash.txt.trashinfo"), "[Trash Info]\nPath=/home/user/clash.txt\n");
+      mkdirSync(path.join(trashDir(process.platform), "info"), { recursive: true });
+      writeFileSync(
+        path.join(trashDir(process.platform), "info", "clash.txt.trashinfo"),
+        "[Trash Info]\nPath=/home/user/clash.txt\n",
+      );
       const mnt = path.join(root, "mnt-clash");
       mkdirSync(path.join(mnt, "files"), { recursive: true });
       mkdirSync(path.join(mnt, "info"), { recursive: true });
@@ -176,15 +185,18 @@ describe("restoreFromTrash", () => {
     try {
       const origDir = path.join(root, "orig");
       mkdirSync(origDir, { recursive: true });
-      mkdirSync(path.join(trashDir(), "files"), { recursive: true });
-      mkdirSync(path.join(trashDir(), "info"), { recursive: true });
-      writeFileSync(path.join(trashDir(), "files", "gone.txt"), "data");
-      writeFileSync(path.join(trashDir(), "info", "gone.txt.trashinfo"), `[Trash Info]\nPath=${origDir}/gone.txt\n`);
+      mkdirSync(path.join(trashDir(process.platform), "files"), { recursive: true });
+      mkdirSync(path.join(trashDir(process.platform), "info"), { recursive: true });
+      writeFileSync(path.join(trashDir(process.platform), "files", "gone.txt"), "data");
+      writeFileSync(
+        path.join(trashDir(process.platform), "info", "gone.txt.trashinfo"),
+        `[Trash Info]\nPath=${origDir}/gone.txt\n`,
+      );
       const sink = recordingSink();
-      makeTrashOps(sink, "linux").restoreFromTrash([path.join(trashDir(), "files", "gone.txt")]);
+      makeTrashOps(sink, "linux").restoreFromTrash([path.join(trashDir(process.platform), "files", "gone.txt")]);
       await settleUntil(() => existsSync(path.join(origDir, "gone.txt")));
       expect(existsSync(path.join(origDir, "gone.txt"))).toBe(true);
-      expect(existsSync(path.join(trashDir(), "info", "gone.txt.trashinfo"))).toBe(false);
+      expect(existsSync(path.join(trashDir(process.platform), "info", "gone.txt.trashinfo"))).toBe(false);
       expect(sink.notes.some((n) => n === "notify:restore:success:Restored 1 item · ctrl+z to undo")).toBe(true);
       // restore is reversible: undo batch re-trashes the restored item
       expect(sink.batches.length).toBe(1);
@@ -199,13 +211,16 @@ describe("restoreFromTrash", () => {
     try {
       const origDir = path.join(root, "orig");
       mkdirSync(origDir, { recursive: true });
-      mkdirSync(path.join(trashDir(), "files"), { recursive: true });
-      mkdirSync(path.join(trashDir(), "info"), { recursive: true });
-      writeFileSync(path.join(trashDir(), "files", "gone.txt"), "restored-data");
-      writeFileSync(path.join(trashDir(), "info", "gone.txt.trashinfo"), `[Trash Info]\nPath=${origDir}/gone.txt\n`);
+      mkdirSync(path.join(trashDir(process.platform), "files"), { recursive: true });
+      mkdirSync(path.join(trashDir(process.platform), "info"), { recursive: true });
+      writeFileSync(path.join(trashDir(process.platform), "files", "gone.txt"), "restored-data");
+      writeFileSync(
+        path.join(trashDir(process.platform), "info", "gone.txt.trashinfo"),
+        `[Trash Info]\nPath=${origDir}/gone.txt\n`,
+      );
       writeFileSync(path.join(origDir, "gone.txt"), "current-data");
       const sink = recordingSink();
-      makeTrashOps(sink, "linux").restoreFromTrash([path.join(trashDir(), "files", "gone.txt")]);
+      makeTrashOps(sink, "linux").restoreFromTrash([path.join(trashDir(process.platform), "files", "gone.txt")]);
       await settleUntil(() => existsSync(path.join(origDir, "gone (copy).txt")));
       expect(readFileSync(path.join(origDir, "gone.txt"), "utf8")).toBe("current-data");
       expect(readFileSync(path.join(origDir, "gone (copy).txt"), "utf8")).toBe("restored-data");
@@ -274,7 +289,7 @@ describe("darwin native trash (origin sidecar)", () => {
   test("emptyTrash skips .tfm-info and prunes stale sidecars", async () => {
     const root = sandbox();
     try {
-      const homeFiles = path.join(trashDir(), "files");
+      const homeFiles = path.join(trashDir(process.platform), "files");
       mkdirSync(homeFiles, { recursive: true });
       writeFileSync(path.join(homeFiles, "home.txt"), "h");
       const trashRoot = nativeRoot(root);
@@ -303,10 +318,10 @@ describe("darwin native trash (origin sidecar)", () => {
       const src = path.join(root, "xdg.txt");
       writeFileSync(src, "x");
       // the sidebar/empty/count path and the move lane resolve the same root
-      expect(trashFilesDir("darwin")).toBe(path.join(trashDir(), "files"));
+      expect(trashFilesDir("darwin")).toBe(path.join(trashDir(process.platform), "files"));
       const loc = await xdgTrashMove(src, "darwin");
-      expect(loc).toBe(path.join(trashDir(), "files", "xdg.txt"));
-      expect(existsSync(path.join(trashDir(), "info", "xdg.txt.trashinfo"))).toBe(true);
+      expect(loc).toBe(path.join(trashDir(process.platform), "files", "xdg.txt"));
+      expect(existsSync(path.join(trashDir(process.platform), "info", "xdg.txt.trashinfo"))).toBe(true);
       expect(await trashOrigPathForFile(loc, "darwin")).toBe(src);
       expect(existsSync(path.join(root, ".Trash"))).toBe(false);
     } finally {
@@ -319,15 +334,15 @@ describe("deleteForever / emptyTrash", () => {
   test("delete removes files+info without undo batch", async () => {
     const root = sandbox();
     try {
-      mkdirSync(path.join(trashDir(), "files"), { recursive: true });
-      mkdirSync(path.join(trashDir(), "info"), { recursive: true });
-      writeFileSync(path.join(trashDir(), "files", "x.txt"), "1");
-      writeFileSync(path.join(trashDir(), "info", "x.txt.trashinfo"), "[Trash Info]\nPath=/tmp/x\n");
+      mkdirSync(path.join(trashDir(process.platform), "files"), { recursive: true });
+      mkdirSync(path.join(trashDir(process.platform), "info"), { recursive: true });
+      writeFileSync(path.join(trashDir(process.platform), "files", "x.txt"), "1");
+      writeFileSync(path.join(trashDir(process.platform), "info", "x.txt.trashinfo"), "[Trash Info]\nPath=/tmp/x\n");
       const sink = recordingSink();
-      makeTrashOps(sink, "linux").deleteForever([path.join(trashDir(), "files", "x.txt")]);
-      await settleUntil(() => !existsSync(path.join(trashDir(), "info", "x.txt.trashinfo")));
-      expect(existsSync(path.join(trashDir(), "files", "x.txt"))).toBe(false);
-      expect(existsSync(path.join(trashDir(), "info", "x.txt.trashinfo"))).toBe(false);
+      makeTrashOps(sink, "linux").deleteForever([path.join(trashDir(process.platform), "files", "x.txt")]);
+      await settleUntil(() => !existsSync(path.join(trashDir(process.platform), "info", "x.txt.trashinfo")));
+      expect(existsSync(path.join(trashDir(process.platform), "files", "x.txt"))).toBe(false);
+      expect(existsSync(path.join(trashDir(process.platform), "info", "x.txt.trashinfo"))).toBe(false);
       expect(sink.batches.length).toBe(0);
       expect(sink.notes.some((n) => n === "notify:delete:success:Deleted 1 item · cannot be undone")).toBe(true);
     } finally {
@@ -338,14 +353,14 @@ describe("deleteForever / emptyTrash", () => {
   test("emptyTrash wipes everything and reports count", async () => {
     const root = sandbox();
     try {
-      mkdirSync(path.join(trashDir(), "files"), { recursive: true });
-      mkdirSync(path.join(trashDir(), "info"), { recursive: true });
-      writeFileSync(path.join(trashDir(), "files", "a"), "1");
-      writeFileSync(path.join(trashDir(), "files", "b"), "2");
+      mkdirSync(path.join(trashDir(process.platform), "files"), { recursive: true });
+      mkdirSync(path.join(trashDir(process.platform), "info"), { recursive: true });
+      writeFileSync(path.join(trashDir(process.platform), "files", "a"), "1");
+      writeFileSync(path.join(trashDir(process.platform), "files", "b"), "2");
       const sink = recordingSink();
       makeTrashOps(sink, "linux").emptyTrash();
-      await settleUntil(() => !existsSync(path.join(trashDir(), "files", "a")));
-      expect(existsSync(path.join(trashDir(), "files", "a"))).toBe(false);
+      await settleUntil(() => !existsSync(path.join(trashDir(process.platform), "files", "a")));
+      expect(existsSync(path.join(trashDir(process.platform), "files", "a"))).toBe(false);
       expect(sink.notes.some((n) => n === "notify:empty:success:Emptied 2 items · cannot be undone")).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -392,9 +407,9 @@ describe("makeTrashConfirms", () => {
   test("empty-trash prompt names the count, exact verb and danger flag", async () => {
     const root = sandbox();
     try {
-      mkdirSync(path.join(trashDir(), "files"), { recursive: true });
-      writeFileSync(path.join(trashDir(), "files", "a"), "1");
-      writeFileSync(path.join(trashDir(), "files", "b"), "2");
+      mkdirSync(path.join(trashDir(process.platform), "files"), { recursive: true });
+      writeFileSync(path.join(trashDir(process.platform), "files", "a"), "1");
+      writeFileSync(path.join(trashDir(process.platform), "files", "b"), "2");
       const { asked, confirms, runYes, fired } = mkEnv();
       await confirms.confirmEmptyTrash();
       expect(asked[0]).toEqual({
@@ -557,10 +572,10 @@ describe("delete progress driver", () => {
   test("emptyTrash streams through the same driver", async () => {
     const root = sandbox();
     try {
-      mkdirSync(path.join(trashDir(), "files"), { recursive: true });
-      mkdirSync(path.join(trashDir(), "info"), { recursive: true });
-      writeFileSync(path.join(trashDir(), "files", "a"), "1");
-      writeFileSync(path.join(trashDir(), "files", "b"), "2");
+      mkdirSync(path.join(trashDir(process.platform), "files"), { recursive: true });
+      mkdirSync(path.join(trashDir(process.platform), "info"), { recursive: true });
+      writeFileSync(path.join(trashDir(process.platform), "files", "a"), "1");
+      writeFileSync(path.join(trashDir(process.platform), "files", "b"), "2");
       const sink = recordingSink();
       const p = fakeDriver();
       sink.deleteProgress = p.driver;
@@ -777,8 +792,8 @@ describe("emptyTrash per-mount coverage", () => {
   test("empties mounted per-mount trashes alongside home", async () => {
     const root = sandbox();
     try {
-      const homeFiles = path.join(trashDir(), "files");
-      const homeInfo = path.join(trashDir(), "info");
+      const homeFiles = path.join(trashDir(process.platform), "files");
+      const homeInfo = path.join(trashDir(process.platform), "info");
       mkdirSync(homeFiles, { recursive: true });
       mkdirSync(homeInfo, { recursive: true });
       writeFileSync(path.join(homeFiles, "h.txt"), "home");
@@ -804,7 +819,7 @@ describe("emptyTrash per-mount coverage", () => {
   test("an unreadable extra root does not block emptying home", async () => {
     const root = sandbox();
     try {
-      const homeFiles = path.join(trashDir(), "files");
+      const homeFiles = path.join(trashDir(process.platform), "files");
       mkdirSync(homeFiles, { recursive: true });
       writeFileSync(path.join(homeFiles, "h.txt"), "home");
       const sink = recordingSink();
@@ -830,7 +845,7 @@ describe("non-rejecting op contract", () => {
       };
       // must resolve (outcomes go to the sink / log, never to the caller)
       await makeTrashOps(sink, "linux").trashPaths([file]);
-      expect(existsSync(path.join(trashDir(), "files", "doomed.txt"))).toBe(true);
+      expect(existsSync(path.join(trashDir(process.platform), "files", "doomed.txt"))).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

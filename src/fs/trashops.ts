@@ -18,7 +18,7 @@ import {
   xdgTrashMove,
   safeRestoreMove,
 } from "./fsutil";
-import { defaultSudoExec, isPrivilegeError, runSudoTool, sudoRmArgv, type SudoExecFn } from "./elevate";
+import { defaultSudoExec, isPrivilegeError, makeSudoGate, runSudoTool, sudoRmArgv, type SudoExecFn } from "./elevate";
 import { rmTreeProgress, scanTree, type TransferSink } from "./transfer";
 import { sharedOpQueue } from "../lib/op-queue";
 import { checkPluginVeto, sharedPluginHooks } from "../lib/plugin-hooks";
@@ -85,9 +85,9 @@ export type TrashOpsSink = {
 
 // XDG trashinfo -> original absolute path. Spec says URL-encoded; nautilus
 // writes bare encoded abs paths (and sometimes file:// URIs).
-export const trashOrigPath = async (name: string): Promise<string | null> => {
+export const trashOrigPath = async (name: string, platform: string = process.platform): Promise<string | null> => {
   try {
-    const raw = await readFile(path.join(trashDir(), "info", `${name}.trashinfo`), "utf8");
+    const raw = await readFile(path.join(trashDir(platform), "info", `${name}.trashinfo`), "utf8");
     return parseTrashOrig(raw);
   } catch {
     return null;
@@ -113,7 +113,7 @@ export const trashOrigPathForFile = async (
       return null;
     }
   }
-  return trashOrigPath(path.basename(trashFilePath));
+  return trashOrigPath(path.basename(trashFilePath), platform);
 };
 
 const parseTrashOrig = (raw: string): string | null => {
@@ -357,7 +357,8 @@ export const makeTrashOps = (sink: TrashOpsSink, platform: string = process.plat
     let ok = 0;
     let cancelled = false;
     const failWhy = new Set<string>();
-    let sudoOk: boolean | null = null;
+    // one password gate per batch: a "no" must not re-prompt per file
+    const needSudo = makeSudoGate(sink.ensureSudo, sudoLabel);
     try {
       for (const p of items) {
         if (dp?.cancelled()) {
@@ -381,7 +382,7 @@ export const makeTrashOps = (sink: TrashOpsSink, platform: string = process.plat
           // must abort, not exec.
           let failure: unknown = err;
           if (isPrivilegeError(err)) {
-            if (sudoOk === null) sudoOk = sink.ensureSudo ? await sink.ensureSudo(sudoLabel) : false;
+            const sudoOk = await needSudo();
             if (dp?.cancelled()) {
               cancelled = true;
               break;

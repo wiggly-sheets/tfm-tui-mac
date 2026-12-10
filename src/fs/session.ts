@@ -5,10 +5,19 @@ import path from "node:path";
 import { RECENT_URI, STARRED_URI, isVirtualUri } from "./uri";
 import { atomicWriteFile } from "./fsutil";
 import type { Tab } from "../app/tabs";
+import { paneIdOf, type PaneId } from "../app/layout";
 
 // --- Session persistence: each pane's tab list survives restarts, plus which
 // pane was focused. Pure read/write of the session document; the caller owns
-// when to save and how to adopt the restored slots. Legacy docs — the
+// when to save and how to adopt the restored slots.
+//
+// The document carries every leaf of the pane TREE (p0..pN) as
+// {id, tabs, activeTab} and the focused pane as a PaneId. The pane tree itself
+// is in-memory only (sizes are not restored), so the reader returns every
+// saved leaf keyed by id and the adopt path (app/nav) ensures a leaf exists
+// for each saved id beyond the boot pair (p0/p1) before adopting its tabs.
+//
+// Legacy docs — the 2-tuple {panes:[left,right]} with a numeric activePane, the
 // shared-tabs dual format ({tabs:[{panes:[left,right]}]}), the pre-dual-pane
 // per-tab {history,histIdx}, and the old single {cwd} — all still read. ---
 
@@ -20,22 +29,36 @@ export const sessionFile = (): string =>
   path.join(process.env.XDG_STATE_HOME ?? path.join(os.homedir(), ".local/state"), "tfm", "session.json");
 
 export type PaneTabs = { tabs: Tab[]; activeTab: number };
-export type RestoredSession = { panes: [PaneTabs, PaneTabs]; activePane: 0 | 1 };
+// One pane in the document. `id` names its layout leaf; a caller still holding
+// the legacy 2-tuple (no ids) leaves it out and the array index names the leaf.
+export type SavedPane = PaneTabs & { id?: PaneId };
+// The active pane arrives as a PaneId; a numeric 0|1 is the legacy form.
+export type ActivePane = PaneId | 0 | 1;
 
-export const saveSession = async (panes: [PaneTabs, PaneTabs], activePane: 0 | 1): Promise<void> => {
+// Every saved pane, in document order, keyed by leaf id; activePane is the
+// saved focused leaf (first saved pane when the saved id is absent/stale).
+export type RestoredSession = { panes: Array<SavedPane & { id: PaneId }>; activePane: PaneId };
+
+// The document form: one entry per pane, id resolved.
+const docPanes = (panes: readonly SavedPane[]): Required<SavedPane>[] =>
+  panes.map((p, i) => ({ id: p.id ?? paneIdOf(i), tabs: p.tabs, activeTab: p.activeTab }));
+
+const activeId = (a: ActivePane): PaneId => (typeof a === "number" ? paneIdOf(a) : a);
+
+export const saveSession = async (panes: readonly SavedPane[], activePane: ActivePane): Promise<void> => {
   const file = sessionFile();
   await mkdir(path.dirname(file), { recursive: true });
   // tmp+rename: a crash/EDQUOT mid-write must not leave a truncated session
-  await atomicWriteFile(file, JSON.stringify({ panes, activePane }));
+  await atomicWriteFile(file, JSON.stringify({ panes: docPanes(panes), activePane: activeId(activePane) }));
 };
 
 // synchronous final write for quit: process.exit() kills pending async IO,
 // so the debounced save would lose the last navigation
-export const saveSessionSync = (panes: [PaneTabs, PaneTabs], activePane: 0 | 1): void => {
+export const saveSessionSync = (panes: readonly SavedPane[], activePane: ActivePane): void => {
   const file = sessionFile();
   mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
-  writeFileSync(tmp, JSON.stringify({ panes, activePane }));
+  writeFileSync(tmp, JSON.stringify({ panes: docPanes(panes), activePane: activeId(activePane) }));
   try {
     renameSync(tmp, file);
   } catch (err) {
@@ -84,21 +107,33 @@ const sanitizePaneTabs = (raw: unknown): PaneTabs | null => {
 export const readRestoredSession = (): RestoredSession | null => {
   try {
     const doc = JSON.parse(readFileSync(sessionFile(), "utf8"));
-    const activePane: 0 | 1 = doc?.activePane === 1 ? 1 : 0;
+    const rawActive: unknown = doc?.activePane;
+    // a PaneId names its leaf; a legacy numeric 0|1 names p0/p1. Anything else
+    // (missing/garbage) falls back to the first saved pane below.
+    const wantActive: PaneId | null =
+      typeof rawActive === "string" && rawActive ? rawActive : rawActive === 1 ? "p1" : rawActive === 0 ? "p0" : null;
+    // numeric form for the legacy tabs formats, which only ever had two slots
+    const activePane: 0 | 1 = wantActive === "p1" ? 1 : 0;
 
-    // current format: two independent pane tab lists
+    // current format: one entry per pane, each naming its layout leaf. Entries
+    // without an id are the legacy 2-tuple, numbered by position. No projection
+    // onto p0/p1: every surviving leaf is returned keyed by id (first entry
+    // claims a duplicated id), and the adopt path ensures leaves for p2+.
     if (Array.isArray(doc?.panes)) {
-      const a = sanitizePaneTabs(doc.panes[0]);
-      const b = sanitizePaneTabs(doc.panes[1]);
-      const base = a ?? b;
-      if (!base) return null;
-      return {
-        panes: [
-          a ?? { tabs: base.tabs.map((t) => ({ history: [...t.history], histIdx: t.histIdx })), activeTab: 0 },
-          b ?? { tabs: base.tabs.map((t) => ({ history: [...t.history], histIdx: t.histIdx })), activeTab: 0 },
-        ],
-        activePane,
-      };
+      const saved: Array<SavedPane & { id: PaneId }> = [];
+      const claimed = new Set<PaneId>();
+      doc.panes.forEach((raw: unknown, i: number) => {
+        const t = sanitizePaneTabs(raw);
+        if (!t) return;
+        const rawId: unknown = (raw as { id?: unknown })?.id;
+        const id: PaneId = typeof rawId === "string" && rawId ? rawId : paneIdOf(i);
+        if (claimed.has(id)) return;
+        claimed.add(id);
+        saved.push({ ...t, id });
+      });
+      const first = saved[0];
+      if (!first) return null;
+      return { panes: saved, activePane: wantActive && claimed.has(wantActive) ? wantActive : first.id };
     }
 
     if (Array.isArray(doc?.tabs)) {
@@ -139,10 +174,10 @@ export const readRestoredSession = (): RestoredSession | null => {
         if (statSync(cwd).isDirectory()) {
           return {
             panes: [
-              { tabs: [paneAt(cwd)], activeTab: 0 },
-              { tabs: [paneAt(cwd)], activeTab: 0 },
+              { id: "p0", tabs: [paneAt(cwd)], activeTab: 0 },
+              { id: "p1", tabs: [paneAt(cwd)], activeTab: 0 },
             ],
-            activePane: 0,
+            activePane: "p0",
           };
         }
       } catch {}
@@ -159,5 +194,11 @@ const finishPanes = (left: Tab[], right: Tab[], activeTab: number, activePane: 0
     tabs: tabs.length ? tabs : base.map((t) => ({ history: [...t.history], histIdx: t.histIdx })),
     activeTab: Math.min(activeTab, (tabs.length ? tabs : base).length - 1),
   });
-  return { panes: [mk(left), mk(right)], activePane };
+  return {
+    panes: [
+      { id: "p0", ...mk(left) },
+      { id: "p1", ...mk(right) },
+    ],
+    activePane: paneIdOf(activePane),
+  };
 };

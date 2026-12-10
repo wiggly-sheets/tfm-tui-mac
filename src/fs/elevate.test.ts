@@ -12,7 +12,7 @@ import {
   sudoOpenArgv,
   sudoRmArgv,
 } from "./elevate";
-import { errCode, fsErrText } from "./fsutil";
+import { errCode, fsErrText, SourceRemovalFailedError } from "./fsutil";
 
 describe("isPrivilegeError", () => {
   test("EACCES/EPERM qualify, others do not", () => {
@@ -23,6 +23,15 @@ describe("isPrivilegeError", () => {
   });
   test("wrapped source-partially-removed with permission denied qualifies", () => {
     expect(isPrivilegeError(new Error("source partially removed: permission denied"))).toBe(true);
+  });
+  test("typed partial-removal errors classify by the inner removalError code", () => {
+    const denied = Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+    expect(isPrivilegeError(new SourceRemovalFailedError("/dest", denied))).toBe(true);
+    // inner code wins over a misleading message: ENOENT inner = not privilege
+    const gone = Object.assign(new Error("permission denied"), { code: "ENOENT" });
+    expect(isPrivilegeError(new SourceRemovalFailedError("/dest", gone))).toBe(false);
+    // codeless inner falls back to the message match
+    expect(isPrivilegeError(new SourceRemovalFailedError("/dest", new Error("permission denied")))).toBe(true);
   });
 });
 

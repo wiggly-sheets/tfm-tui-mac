@@ -5,14 +5,35 @@ import { errCode } from "./fsutil";
 import { errMessage } from "../lib/uiutil";
 import { isDarwin } from "./darwin";
 
+// one password gate per op, memoized: the first call runs the caller's
+// ensure (prompt-backed; absent = no sudo), every later call reuses the answer
+// (a "no" must not re-prompt per file). Extracts the needSudo closure that was
+// hand-rolled in every transfer/rename/extract/compress/trash loop.
+export const makeSudoGate = (
+  ensure: ((opLabel: string) => Promise<boolean>) | undefined,
+  label: string,
+): (() => Promise<boolean>) => {
+  let ok: boolean | null = null;
+  return async () => {
+    if (ok === null) ok = ensure ? await ensure(label) : false;
+    return ok;
+  };
+};
+
 export const isPrivilegeError = (err: unknown): boolean => {
+  // Typed partial-removal errors (SourceRemovalFailedError /
+  // TrashPartialMoveError) carry the real cause on .removalError: classify
+  // by the INNER code, never regex the wrapped message.
+  if (typeof err === "object" && err !== null && "removalError" in err) {
+    const inner = (err as { removalError: unknown }).removalError;
+    if (inner !== err) return isPrivilegeError(inner);
+  }
   const code = errCode(err);
   if (code === "EACCES" || code === "EPERM") return true;
-  // fsMove wraps cross-device rm failures as "source partially removed: <text>"
-  // where the inner text already went through fsErrText ("permission denied");
-  // tool stderr uses capital "Permission denied" — match case-insensitively
-  if (err instanceof Error && /permission denied/i.test(err.message)) return true;
-  return false;
+  if (code !== undefined) return false;
+  // Last resort, only for foreign errors with no code at all (tool stderr
+  // wrapped in a plain Error): message match. Typed errors never reach here.
+  return err instanceof Error && /permission denied/i.test(err.message);
 };
 
 export const sudoAvailable = (which: (bin: string) => string | null = Bun.which): boolean => which("sudo") !== null;

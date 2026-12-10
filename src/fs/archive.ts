@@ -1,135 +1,211 @@
-import type { ChildProcess, SpawnOptions } from "node:child_process";
-import type { Stats } from "node:fs";
-import { chmodSync, existsSync, mkdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { lstat, readdir, readlink } from "node:fs/promises";
+import type { ChildProcess } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
 import { errMessage } from "../lib/uiutil";
 import path from "node:path";
 import { spawnSafe } from "./spawn-safe";
 import { isDarwin } from "./darwin";
+import { JS_ARCHIVE_MEMORY_LIMIT, readZipEntries, runJsArchive } from "./archive-js";
+import type {
+  ArchiveFormat,
+  ArchiveRun,
+  ArchiveRunOpts,
+  ArchiveRunResult,
+  ArchiveTaskRun,
+  CompressionFormat,
+  SpawnFn,
+  ToolSpec,
+  WhichFn,
+} from "./archive-types";
 
 // --- Archive engine: extension -> format detection, exact argv for tar/unzip/
 // zip/7z, listing for a total count, and a line-streaming child runner. Pure
 // (spawn/which injectable) so tests never shell out; fileops owns the
 // orchestration (conflict/undo/progress). Single-file compressed streams
 // (bare .gz/.xz/…) are deliberately out of scope — everything here is a
-// multi-entry archive. One COMPRESSIONS table drives availability, argv and
-// labels so a new format is a single row. ---
+// multi-entry archive. One FORMATS table drives detection, availability, argv,
+// labels and the fallback lane so a new format is a single row. ---
 
-export type ArchiveFormat =
-  | "tar"
-  | "tar.gz"
-  | "tar.bz2"
-  | "tar.xz"
-  | "tar.lzma"
-  | "tar.zst"
-  | "tar.lz4"
-  | "tar.br"
-  | "tar.lz"
-  | "tar.lzo"
-  | "tar.Z"
-  | "zip"
-  | "7z";
-// every format we can create we can also list/extract
-export type CompressionFormat = ArchiveFormat;
-export type ToolSpec = { tool: string; args: string[] };
-// `bytes` is set only for a raw run (opts.maxBytes): one member's content
-// streamed out of the container for the preview pane (text capture would
-// corrupt binary and cap it at 256KB).
-export type ArchiveRunResult = { code: number; stdout: string; stderr: string; bytes?: Uint8Array };
-export type ArchiveRunOpts = {
-  cwd?: string;
-  // every line of stdout AND stderr, for progress (both pipes are streamed;
-  // tar -v and unzip write entry names to stdout, 7z -bso2 to stderr)
-  onLine?: (line: string) => void;
-  // the live child, so the caller can register cancel (SIGTERM) / pause
-  // (SIGSTOP/SIGCONT)
-  onChild?: (child: ChildProcess) => void;
-  spawn?: SpawnFn;
-  // cooperative control for the in-process (js) lanes, which have no child
-  // to signal: polled between entries, so ✕/pause behave like the spawn path
-  isCancelled?: () => boolean;
-  pauseGate?: () => Promise<void>;
-  // fidelity report from the tar-family js create (its input is content-only,
-  // so exec bits/symlinks are dropped): fired once on success with what the
-  // walk saw, so fileops can warn without a second walk. The zip lane
-  // preserves both and never fires it.
-  // hung-tool backstop: a child that never exits wedges the serial op queue
-  // (quit/restart refuse while busy, and ✕ needs an armed toast). Armed tools
-  // pass a generous budget; expiry SIGKILLs (SIGCONT first — a paused child
-  // ignores SIGKILL until resumed) and resolves code -1 like any spawn failure.
-  timeoutMs?: number;
-  onLoss?: (loss: { exec: number; links: number }) => void;
-  // raw stdout mode: collect BYTES (up to this many, the head of the stream)
-  // instead of decoded text, and resolve them as `bytes` — one archive member
-  // for the preview reader. The child is not killed at the cap: the tail is
-  // simply dropped (a preview shows the head anyway).
-  maxBytes?: number;
-};
-export type ArchiveRun = (spec: ToolSpec, opts?: ArchiveRunOpts) => Promise<ArchiveRunResult>;
-type SpawnFn = (cmd: string, args: string[], opts: SpawnOptions, onFail: (err: Error) => void) => ChildProcess;
-export type WhichFn = (bin: string) => string | null;
+// shared engine types live in the leaf ./archive-types; re-exported so every
+// importer of ./archive is unchanged
+export type {
+  ArchiveFormat,
+  ArchiveRun,
+  ArchiveRunOpts,
+  ArchiveRunResult,
+  ArchiveTask,
+  ArchiveTaskRun,
+  CompressionFormat,
+  ToolSpec,
+  WhichFn,
+} from "./archive-types";
 
-type CompressionDef = {
+type FormatDef = {
   fmt: ArchiveFormat;
+  // primary extension: the picker's output suffix (case kept for `compress`)
   ext: string;
+  // every suffix that detects this format, primary first. Lowercase, because
+  // detection lowercases the filename. The bare single-stream extensions
+  // (.gz, .xz, …) are intentionally absent — one member is not an archive.
+  suffixes: string[];
   hint: string;
   kind: "tar" | "zip" | "7z";
   // tar argv filter used for create AND extract AND list (GNU tar needs it on
   // extract for -I filters — lz4/brotli are not auto-detected)
   filter: string[];
+  // native binaries the spawn lane needs; [] = any zip tool (zipCreateTool)
   need: string[];
+  // a pure-JS lane exists (Bun.Archive for tar/tar.gz, fflate for zip). The
+  // rest route through their binary or are unavailable.
+  js: boolean;
 };
 
-// picker order: most common first
-const COMPRESSIONS: CompressionDef[] = [
-  { fmt: "tar.gz", ext: ".tar.gz", hint: "gzip", kind: "tar", filter: ["-z"], need: ["tar", "gzip"] },
-  { fmt: "zip", ext: ".zip", hint: "zip", kind: "zip", filter: [], need: [] },
-  { fmt: "7z", ext: ".7z", hint: "7z", kind: "7z", filter: [], need: ["7z", "7za", "7zr", "7zz"] },
-  { fmt: "tar", ext: ".tar", hint: "tar (no compression)", kind: "tar", filter: [], need: ["tar"] },
-  { fmt: "tar.xz", ext: ".tar.xz", hint: "xz", kind: "tar", filter: ["-J"], need: ["tar", "xz"] },
-  { fmt: "tar.bz2", ext: ".tar.bz2", hint: "bzip2", kind: "tar", filter: ["-j"], need: ["tar", "bzip2"] },
-  { fmt: "tar.zst", ext: ".tar.zst", hint: "zstd", kind: "tar", filter: ["--zstd"], need: ["tar", "zstd"] },
-  { fmt: "tar.lzma", ext: ".tar.lzma", hint: "lzma", kind: "tar", filter: ["--lzma"], need: ["tar", "lzma"] },
-  { fmt: "tar.lz4", ext: ".tar.lz4", hint: "lz4", kind: "tar", filter: ["-I", "lz4"], need: ["tar", "lz4"] },
-  { fmt: "tar.br", ext: ".tar.br", hint: "brotli", kind: "tar", filter: ["-I", "brotli"], need: ["tar", "brotli"] },
-  { fmt: "tar.lz", ext: ".tar.lz", hint: "lzip", kind: "tar", filter: ["--lzip"], need: ["tar", "lzip"] },
-  { fmt: "tar.lzo", ext: ".tar.lzo", hint: "lzop", kind: "tar", filter: ["--lzop"], need: ["tar", "lzop"] },
-  { fmt: "tar.Z", ext: ".tar.Z", hint: "compress", kind: "tar", filter: ["-Z"], need: ["tar", "compress"] },
+// picker order: most common first. ONE row per format drives detection,
+// availability, argv, labels and the fallback lane.
+const FORMATS: FormatDef[] = [
+  {
+    fmt: "tar.gz",
+    ext: ".tar.gz",
+    suffixes: [".tar.gz", ".tgz"],
+    hint: "gzip",
+    kind: "tar",
+    filter: ["-z"],
+    need: ["tar", "gzip"],
+    js: true,
+  },
+  { fmt: "zip", ext: ".zip", suffixes: [".zip"], hint: "zip", kind: "zip", filter: [], need: [], js: true },
+  {
+    fmt: "7z",
+    ext: ".7z",
+    suffixes: [".7z"],
+    hint: "7z",
+    kind: "7z",
+    filter: [],
+    need: ["7z", "7za", "7zr", "7zz"],
+    js: false,
+  },
+  {
+    fmt: "tar",
+    ext: ".tar",
+    suffixes: [".tar"],
+    hint: "tar (no compression)",
+    kind: "tar",
+    filter: [],
+    need: ["tar"],
+    js: true,
+  },
+  {
+    fmt: "tar.xz",
+    ext: ".tar.xz",
+    suffixes: [".tar.xz", ".txz"],
+    hint: "xz",
+    kind: "tar",
+    filter: ["-J"],
+    need: ["tar", "xz"],
+    js: false,
+  },
+  {
+    fmt: "tar.bz2",
+    ext: ".tar.bz2",
+    suffixes: [".tar.bz2", ".tbz2", ".tbz"],
+    hint: "bzip2",
+    kind: "tar",
+    filter: ["-j"],
+    need: ["tar", "bzip2"],
+    js: false,
+  },
+  {
+    fmt: "tar.zst",
+    ext: ".tar.zst",
+    suffixes: [".tar.zst", ".tzst"],
+    hint: "zstd",
+    kind: "tar",
+    filter: ["--zstd"],
+    need: ["tar", "zstd"],
+    js: false,
+  },
+  {
+    fmt: "tar.lzma",
+    ext: ".tar.lzma",
+    suffixes: [".tar.lzma"],
+    hint: "lzma",
+    kind: "tar",
+    filter: ["--lzma"],
+    need: ["tar", "lzma"],
+    js: false,
+  },
+  {
+    fmt: "tar.lz4",
+    ext: ".tar.lz4",
+    suffixes: [".tar.lz4"],
+    hint: "lz4",
+    kind: "tar",
+    filter: ["-I", "lz4"],
+    need: ["tar", "lz4"],
+    js: false,
+  },
+  {
+    fmt: "tar.br",
+    ext: ".tar.br",
+    suffixes: [".tar.br"],
+    hint: "brotli",
+    kind: "tar",
+    filter: ["-I", "brotli"],
+    need: ["tar", "brotli"],
+    js: false,
+  },
+  {
+    fmt: "tar.lz",
+    ext: ".tar.lz",
+    suffixes: [".tar.lz"],
+    hint: "lzip",
+    kind: "tar",
+    filter: ["--lzip"],
+    need: ["tar", "lzip"],
+    js: false,
+  },
+  {
+    fmt: "tar.lzo",
+    ext: ".tar.lzo",
+    suffixes: [".tar.lzo"],
+    hint: "lzop",
+    kind: "tar",
+    filter: ["--lzop"],
+    need: ["tar", "lzop"],
+    js: false,
+  },
+  {
+    fmt: "tar.Z",
+    ext: ".tar.Z",
+    suffixes: [".tar.z"],
+    hint: "compress",
+    kind: "tar",
+    filter: ["-Z"],
+    need: ["tar", "compress"],
+    js: false,
+  },
 ];
 
-const DEF = new Map<ArchiveFormat, CompressionDef>(COMPRESSIONS.map((d) => [d.fmt, d]));
+const DEF = new Map<ArchiveFormat, FormatDef>(FORMATS.map((d) => [d.fmt, d]));
 
-// COMPRESSIONS is the single source of truth and DEF is built from it, so a
-// miss means the two drifted — a programming error, never a caller's input.
-// Named accessor so every read is one call instead of an assertion.
-const defOf = (fmt: ArchiveFormat): CompressionDef => {
+// FORMATS is the single source of truth and DEF is built from it, so a miss
+// means the two drifted — a programming error, never a caller's input. Named
+// accessor so every read is one call instead of an assertion.
+const defOf = (fmt: ArchiveFormat): FormatDef => {
   const d = DEF.get(fmt);
   if (!d) throw new Error(`archive: no definition for format ${fmt}`);
   return d;
 };
 
-// longest suffixes first: `.tar.lzma` must beat `.tar.lz`, `.tar.zst` beat
-// `.tar.z`; the bare single-stream extensions are intentionally absent
-const SUFFIXES: Array<[string, ArchiveFormat]> = [
-  [".tar.lzma", "tar.lzma"],
-  [".tar.bz2", "tar.bz2"],
-  [".tar.zst", "tar.zst"],
-  [".tar.lz4", "tar.lz4"],
-  [".tar.lzo", "tar.lzo"],
-  [".tar.gz", "tar.gz"],
-  [".tar.xz", "tar.xz"],
-  [".tar.lz", "tar.lz"],
-  [".tar.br", "tar.br"],
-  [".tar.z", "tar.Z"],
-  [".tbz2", "tar.bz2"],
-  [".tbz", "tar.bz2"],
-  [".tgz", "tar.gz"],
-  [".txz", "tar.xz"],
-  [".tzst", "tar.zst"],
-  [".tar", "tar"],
-  [".zip", "zip"],
-  [".7z", "7z"],
-];
+// the one binary to name when no lane is left. tar-family rows list the codec
+// second (need = [tar, codec]); 7-Zip's aliases collapse to "7z".
+const installHint = (def: FormatDef): string =>
+  def.kind === "7z" ? "7z" : (def.need[1] ?? def.need[0] ?? "zip/unzip/7z");
+
+// longest suffix first: `.tar.lzma` must beat `.tar.lz`, `.tar.zst` beat
+// `.tar.z` (two equal-length suffixes can never both match one name)
+const SUFFIXES = FORMATS.flatMap((d) => d.suffixes.map((s) => [s, d.fmt] as const)).sort(
+  (a, b) => b[0].length - a[0].length,
+);
 
 export const detectArchiveFormat = (file: string): ArchiveFormat | null => {
   const lower = file.toLowerCase();
@@ -146,32 +222,30 @@ export const detectArchiveFormat = (file: string): ArchiveFormat | null => {
 // 7-Zip ships under several names: `7z` (Windows/Arch), `7za` (static),
 // `7zr` (embedded), `7zz` (Homebrew sevenzip). The argv is identical for all
 // of them, so pick the first that exists and use it as the tool name.
-// Returns null when none are installed — callers must not treat a default
-// string as "available" (that made every zip check pass on a bare machine).
+// Returns null when none are installed — NEVER treat a default string as
+// "available" (that made every zip check pass on a bare machine).
+// sevenZipArgv is the only place allowed to fall back, and only while building
+// the argv of a lane the caller already probed.
 const sevenZipBin = (which: WhichFn): string | null => ["7z", "7za", "7zr", "7zz"].find((b) => which(b)) ?? null;
+const sevenZipArgv = (which: WhichFn): string => sevenZipBin(which) ?? "7z";
 const zipCreateTool = (which: WhichFn): string | null => (which("zip") ? "zip" : sevenZipBin(which));
 const zipExtractTool = (which: WhichFn, platform: string = process.platform): string | null =>
   which("unzip") ? "unzip" : isDarwin(platform) && which("ditto") ? "ditto" : sevenZipBin(which);
 
-const canCreate = (def: CompressionDef, which: WhichFn): boolean =>
+// does the native lane exist? create and extract pick different zip tools;
+// every other format needs its whole `need` list.
+const hasNative = (def: FormatDef, mode: "create" | "extract", which: WhichFn, platform: string): boolean =>
   def.kind === "zip"
-    ? !!which("zip") || !!sevenZipBin(which)
+    ? (mode === "create" ? zipCreateTool(which) : zipExtractTool(which, platform)) !== null
     : def.kind === "7z"
-      ? !!sevenZipBin(which)
-      : def.need.every((b) => !!which(b));
-
-const canExtractFmt = (def: CompressionDef, which: WhichFn, platform: string = process.platform): boolean =>
-  def.kind === "zip"
-    ? !!which("unzip") || (isDarwin(platform) && !!which("ditto")) || !!sevenZipBin(which)
-    : def.kind === "7z"
-      ? !!sevenZipBin(which)
-      : def.need.every((b) => !!which(b));
+      ? sevenZipBin(which) !== null
+      : def.need.every((b) => which(b) !== null);
 
 const listTool = (fmt: ArchiveFormat, which: WhichFn, platform: string = process.platform): string => {
   const def = defOf(fmt);
   if (def.kind === "tar") return "tar";
-  if (def.kind === "7z") return sevenZipBin(which) ?? "7z";
-  return zipExtractTool(which, platform) ?? "7z";
+  if (def.kind === "7z") return sevenZipArgv(which);
+  return zipExtractTool(which, platform) ?? sevenZipArgv(which);
 };
 
 // bsdtar (macOS) rejects GNU `-I prog` filters and needs no filter on read
@@ -202,15 +276,14 @@ export const extractPlan = (
   // -bso2: the entry log goes to stderr (unbuffered) — 7z block-buffers piped
   // stdout, so without it every line arrives at exit and the bar sits at 0/N
   // then jumps to done (probed; tar -v and unzip flush per entry and need nothing)
-  if (def.kind === "7z")
-    return { tool: sevenZipBin(which) ?? "7z", args: ["x", "-bb1", "-bso2", "-y", `-o${destDir}`, file] };
+  if (def.kind === "7z") return { tool: sevenZipArgv(which), args: ["x", "-bb1", "-bso2", "-y", `-o${destDir}`, file] };
   const tool = zipExtractTool(which, platform);
   // ditto (darwin fallback): extract-only, no list/progress lines — the op
   // proceeds with a 0 total instead of failing a machine that can do the work
   if (tool === "ditto") return { tool: "ditto", args: ["-x", "-k", file, destDir] };
   return tool === "unzip"
     ? { tool: "unzip", args: ["-o", file, "-d", destDir] }
-    : { tool: sevenZipBin(which) ?? "7z", args: ["x", "-bb1", "-bso2", "-y", `-o${destDir}`, file] };
+    : { tool: sevenZipArgv(which), args: ["x", "-bb1", "-bso2", "-y", `-o${destDir}`, file] };
 };
 
 export const listArgs = (
@@ -249,7 +322,7 @@ export const compressPlan = (
   // but 7z is not, and without it the file-count bar never advances.
   // -bso2: same piped-stdout freeze as extract (entry log to stderr, live).
   if (def.kind === "7z")
-    return { tool: sevenZipBin(which) ?? "7z", args: ["a", "-bb1", "-bso2", "-t7z", "-y", outFile, "--", ...names] };
+    return { tool: sevenZipArgv(which), args: ["a", "-bb1", "-bso2", "-t7z", "-y", outFile, "--", ...names] };
   const zipNames = names.map((n) => (n.startsWith("-") ? `./${n}` : n));
   if (zipCreateTool(which) === "zip") {
     const args = ["-r", outFile, ...zipNames];
@@ -259,54 +332,17 @@ export const compressPlan = (
     // behavior). Without stdbuf the plain spec runs: degraded, never failed.
     return which("stdbuf") ? { tool: "stdbuf", args: ["-o0", "-e0", "zip", ...args] } : { tool: "zip", args };
   }
-  return { tool: sevenZipBin(which) ?? "7z", args: ["a", "-bb1", "-bso2", "-tzip", "-y", outFile, "--", ...zipNames] };
-};
-
-export const availableCompressionFormats = (which: WhichFn = Bun.which): CompressionFormat[] =>
-  // tar/tar.gz/zip always show: the js fallback covers a tool-less machine
-  // (7z and exotic tar filters still need their binaries and hide without)
-  COMPRESSIONS.filter((d) => canCreate(d, which) || JS_FORMATS.has(d.fmt)).map((d) => d.fmt);
-
-export const canExtract = (file: string, which: WhichFn = Bun.which, platform: string = process.platform): boolean => {
-  const fmt = detectArchiveFormat(file);
-  if (!fmt) return false;
-  return canExtractFmt(defOf(fmt), which, platform) || JS_FORMATS.has(fmt);
+  return { tool: sevenZipArgv(which), args: ["a", "-bb1", "-bso2", "-tzip", "-y", outFile, "--", ...zipNames] };
 };
 
 // --- fallback lanes: tar/tar.gz/zip work with no system tools (Bun.Archive
 // + fflate); 7z and the exotic tar filters stay host-gated (no pure-JS 7z
-// exists, and those users already install toolchains). canExtract /
-// availableCompressionFormats above flip unconditionally for the three in a
-// later step, once the js engine below lands. ---
+// exists, and those users already install toolchains). The `js` flag in
+// FORMATS is the single record of which formats have one. ---
 
 export type ArchiveLane = "spawn" | "js" | "unavailable";
 
-// per-format capability of the js fallback lane. Bun.Archive handles raw tar and
-// gzip; fflate handles zip. Everything else (xz/bz2/zst/lzma/lz4/brotli/lzip/
-// lzop/compress) has no pure-JS decoder — routing it through jsTarExtract would
-// surface as an opaque Bun/fflate error instead of a named "install xz"
-// refusal. `hint` is the single binary the user needs.
-const JS_CAPS: Record<ArchiveFormat, { ok: boolean; hint?: string }> = {
-  tar: { ok: true },
-  "tar.gz": { ok: true },
-  zip: { ok: true },
-  "tar.xz": { ok: false, hint: "xz" },
-  "tar.bz2": { ok: false, hint: "bzip2" },
-  "tar.zst": { ok: false, hint: "zstd" },
-  "tar.lzma": { ok: false, hint: "lzma" },
-  "tar.lz4": { ok: false, hint: "lz4" },
-  "tar.br": { ok: false, hint: "brotli" },
-  "tar.lz": { ok: false, hint: "lzip" },
-  "tar.lzo": { ok: false, hint: "lzop" },
-  "tar.Z": { ok: false, hint: "compress" },
-  "7z": { ok: false, hint: "7z" },
-};
-const jsCanHandle = (fmt: ArchiveFormat): boolean => JS_CAPS[fmt]?.ok === true;
-// legacy set: the three formats the js lane actually implements
-const JS_FORMATS: ReadonlySet<ArchiveFormat> = new Set(
-  (Object.entries(JS_CAPS) as [ArchiveFormat, { ok: boolean }][]).filter(([, c]) => c.ok).map(([f]) => f),
-);
-
+// the ONE lane decision: native tool -> spawn, else the js engine, else refuse
 export const selectArchiveLane = (
   fmt: ArchiveFormat,
   mode: "create" | "extract",
@@ -314,8 +350,18 @@ export const selectArchiveLane = (
   platform: string = process.platform,
 ): ArchiveLane => {
   const def = defOf(fmt);
-  if (mode === "create" ? canCreate(def, which) : canExtractFmt(def, which, platform)) return "spawn";
-  return jsCanHandle(fmt) ? "js" : "unavailable";
+  if (hasNative(def, mode, which, platform)) return "spawn";
+  return def.js ? "js" : "unavailable";
+};
+
+export const availableCompressionFormats = (which: WhichFn = Bun.which): CompressionFormat[] =>
+  // tar/tar.gz/zip always show: the js fallback covers a tool-less machine
+  // (7z and exotic tar filters still need their binaries and hide without)
+  FORMATS.filter((d) => selectArchiveLane(d.fmt, "create", which) !== "unavailable").map((d) => d.fmt);
+
+export const canExtract = (file: string, which: WhichFn = Bun.which, platform: string = process.platform): boolean => {
+  const fmt = detectArchiveFormat(file);
+  return fmt ? selectArchiveLane(fmt, "extract", which, platform) !== "unavailable" : false;
 };
 
 // entry count for the js lanes (no tool to ask): walk the container headers
@@ -362,8 +408,8 @@ export const unsafeEntryReason = (e: ArchiveEntryInfo): string | null => {
 // return (the round-trip totals test pins the equality).
 // one header at `off`: the single walk step behind the count AND the browser
 // listing. "end" = the zero blocks (or the byte-aligned end of the container),
-// "bad" = unparseable — both readers below treat bad as an all-or-nothing
-// failure (a plausible-looking partial listing is worse than none).
+// "bad" = unparseable (short header/data, bad size). The listing keeps the
+// entries completed before a bad step; the count treats any bad step as 0.
 type TarStep =
   | { kind: "end" }
   | { kind: "bad" }
@@ -380,22 +426,30 @@ const tarStep = (bytes: Uint8Array, off: number): TarStep => {
     }
   }
   if (zero) return { kind: "end" };
-  // header-relative field read: stop at the field's null/space pad
-  const field = (start: number, len: number): string => {
+  // header-relative field reads: numeric fields are null/space padded, text
+  // fields (name/prefix/linkname) are null-terminated only — a space is a
+  // legal name byte, so stopping text at 0x20 truncates "my file.txt" to "my"
+  const fieldNum = (start: number, len: number): string => {
     let end = off + start;
     const stop = off + start + len;
     while (end < stop && bytes[end] !== 0 && bytes[end] !== 0x20) end++;
     return Buffer.from(bytes.slice(off + start, end)).toString("latin1");
   };
-  const size = parseInt(field(124, 12), 8);
+  const fieldText = (start: number, len: number): string => {
+    let end = off + start;
+    const stop = off + start + len;
+    while (end < stop && bytes[end] !== 0) end++;
+    return Buffer.from(bytes.slice(off + start, end)).toString("latin1");
+  };
+  const size = parseInt(fieldNum(124, 12), 8);
   // base-256 (GNU >8GB) sizes can't occur on the fallback path (the fileops
   // size guard refuses long before) — treat as corrupt, not a lie
   if (!Number.isSafeInteger(size) || size < 0) return { kind: "bad" };
   const type = String.fromCharCode(bytes[off + 156] ?? 0);
   // ustar prefix (fields >100 chars): tar joins it like GNU/bsdtar do, so a
   // long member name is not listed as its first 100 bytes
-  const raw = field(0, 100);
-  const prefix = field(345, 155);
+  const raw = fieldText(0, 100);
+  const prefix = fieldText(345, 155);
   const name = (prefix ? `${prefix}/${raw}` : raw).replace(/^\.\//, "");
   const nextOff = off + 512 + Math.ceil(size / 512) * 512;
   if (nextOff > bytes.length) return { kind: "bad" };
@@ -406,29 +460,44 @@ const tarStep = (bytes: Uint8Array, off: number): TarStep => {
       isDir: type === "5" || name.endsWith("/"),
       size,
       symlink: type === "2",
-      ...(type === "2" ? { linkTarget: field(157, 100) } : {}),
+      ...(type === "2" ? { linkTarget: fieldText(157, 100) } : {}),
     },
     dataOff: off + 512,
     nextOff,
   };
 };
 
-// member list; [] on corruption like the count below
-export const readTarEntries = (bytes: Uint8Array): ArchiveEntryInfo[] => {
-  const out: ArchiveEntryInfo[] = [];
+// one header walk behind the listing and the count. `bad` marks a failed step
+// (short header/data, unparseable size); entries completed before it survive
+// in `entries` — the listing keeps them, the count discards the whole walk.
+const walkTarEntries = (bytes: Uint8Array, maxEntries?: number): { entries: ArchiveEntryInfo[]; bad: boolean } => {
+  const entries: ArchiveEntryInfo[] = [];
   for (let off = 0; ; ) {
+    // the preview's row cap: stop before parsing the tail, so an over-limit
+    // container costs no more than one exactly at the limit
+    if (maxEntries !== undefined && entries.length >= maxEntries) return { entries, bad: false };
     const s = tarStep(bytes, off);
-    if (s.kind === "end") return out;
-    if (s.kind === "bad") return [];
+    if (s.kind === "end") return { entries, bad: false };
+    if (s.kind === "bad") return { entries, bad: true };
     // eslint-disable-next-line no-bitwise
-    if (bytes[off + 156] !== 0x78 && bytes[off + 156] !== 0x67) out.push(s.info); // 'x' / 'g'
+    if (bytes[off + 156] !== 0x78 && bytes[off + 156] !== 0x67) entries.push(s.info); // 'x' / 'g'
     off = s.nextOff;
   }
 };
 
+// member list, or null on corruption with no complete entry parsed — mirrors
+// the zip reader, so callers paint the generic card for a corrupt container
+// instead of a blank (valid-but-empty) listing. A bad step AFTER complete
+// entries keeps those entries, like `tar -t` printing up to the failure.
+export const readTarEntries = (bytes: Uint8Array, maxEntries?: number): ArchiveEntryInfo[] | null => {
+  const { entries, bad } = walkTarEntries(bytes, maxEntries);
+  return bad && entries.length === 0 ? null : entries;
+};
+
 export const countTarEntries = (bytes: Uint8Array): number => {
   try {
-    return readTarEntries(bytes).length;
+    const { entries, bad } = walkTarEntries(bytes);
+    return bad ? 0 : entries.length;
   } catch {
     return 0;
   }
@@ -441,13 +510,16 @@ export const countTarEntries = (bytes: Uint8Array): number => {
 export const countZipEntries = (bytes: Uint8Array): number => readZipEntries(bytes)?.length ?? 0;
 
 // member list from the same central directory (the js lane's browser source)
-export const readZipEntryInfos = (bytes: Uint8Array): ArchiveEntryInfo[] | null =>
-  readZipEntries(bytes)?.map((e) => ({
-    name: e.dir ? e.name.replace(/\/+$/, "") : e.name,
-    isDir: e.dir,
-    size: e.size,
-    symlink: e.symlink,
-  })) ?? null;
+export const readZipEntryInfos = (bytes: Uint8Array, maxEntries?: number): ArchiveEntryInfo[] | null =>
+  readZipEntries(bytes, maxEntries)?.map((e) => {
+    const name = e.name.replace(/^\.\//, ""); // tar lane and spawn lanes strip it too
+    return {
+      name: e.dir ? name.replace(/\/+$/, "") : name,
+      isDir: e.dir,
+      size: e.size,
+      symlink: e.symlink,
+    };
+  }) ?? null;
 
 // basename + ext-aware "(copy)" naming: uniqueTarget would split "foo.tar.gz"
 // as "foo.tar" + ".gz" and yield "foo.tar (copy).gz"
@@ -613,27 +685,9 @@ export const listArchiveEntries = async (
   return n;
 };
 
-// --- in-process fallback engine: tar/tar.gz via Bun.Archive, zip via fflate.
-// Used when selectArchiveLane says "js" (no native tools). Same
-// ArchiveRunResult contract as the spawn path — and the same never-throws
-// rule (a throw would escape fileops' fire-and-forget `void` into the crash
-// handler): every failure resolves { code: 2, stderr }. Cancellation is
-// cooperative via opts.isCancelled/pauseGate (no child to signal); on cancel
-// the op resolves code 0 unwritten and fileops' prog.cancelled check owns
-// the outcome, exactly like the spawn path. ---
-
-// everything here holds the archive (and its decompressed form) in RAM, so
-// refuse past this instead of OOM-crashing the renderer. The spawn path
-// streams and has no such ceiling — the refusal names the missing tool.
-export const JS_ARCHIVE_MEMORY_LIMIT = 512 * 1024 * 1024;
-
-export type ArchiveTask =
-  | { op: "extract"; fmt: ArchiveFormat; file: string; destDir: string }
-  | { op: "compress"; fmt: CompressionFormat; outFile: string; names: string[]; parent: string };
-export type ArchiveTaskRun = (
-  task: ArchiveTask,
-  opts?: ArchiveRunOpts & { run?: ArchiveRun; which?: WhichFn; platform?: string },
-) => Promise<ArchiveRunResult>;
+// the in-process fallback engine lives in ./archive-js; its memory ceiling
+// stays re-exported here because it is part of this module's public surface
+export { JS_ARCHIVE_MEMORY_LIMIT };
 
 // tool-aware entry count: native listing when tools exist, header walks when
 // on the js lane. Never throws (missing/unreadable file -> 0).
@@ -657,381 +711,6 @@ export const countArchiveEntries = async (
   } catch {
     return 0;
   }
-};
-
-// central-directory entries with their unix metadata (local headers don't
-// carry it). Null on any corruption — callers treat it like a 0 count.
-type ZipEntry = { name: string; dir: boolean; symlink: boolean; mode: number; size: number };
-const readZipEntries = (bytes: Uint8Array): ZipEntry[] | null => {
-  try {
-    if (bytes.length < 22) return null;
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
-    const floor = Math.max(0, bytes.length - (65557 + 22));
-    for (let eocd = bytes.length - 22; eocd >= floor; eocd--) {
-      if (view.getUint32(eocd, true) !== 0x06054b50) continue;
-      const total = view.getUint16(eocd + 10, true);
-      const cdOff = view.getUint32(eocd + 16, true);
-      if (total === 0xffff) return null; // zip64 — no total rather than a misparse
-      const out: ZipEntry[] = [];
-      let p = cdOff;
-      let ok = true;
-      for (let i = 0; i < total; i++) {
-        if (p + 46 > bytes.length || view.getUint32(p, true) !== 0x02014b50) {
-          ok = false;
-          break;
-        }
-        const nameLen = view.getUint16(p + 28, true);
-        const nameBytes = bytes.slice(p + 46, p + 46 + nameLen);
-        // general-purpose flag (+8) bit 11 = UTF-8; otherwise the name is in
-        // a legacy codepage (cp437/latin1) — decoding it as UTF-8 would
-        // produce mojibake keys that match nothing (and previously extracted
-        // as silent 0-byte files)
-        // eslint-disable-next-line no-bitwise
-        const rawName =
-          (view.getUint16(p + 8, true) & 0x800) !== 0
-            ? Buffer.from(nameBytes).toString("utf8")
-            : Buffer.from(nameBytes).toString("latin1");
-        // version-made-by is version(+4)/os(+5): unix attrs are valid only for os 3
-        // eslint-disable-next-line no-bitwise
-        const mode = view.getUint8(p + 5) === 3 ? view.getUint32(p + 38, true) >>> 16 : 0;
-        out.push({
-          name: rawName,
-          dir: rawName.endsWith("/"),
-          // eslint-disable-next-line no-bitwise
-          symlink: mode !== 0 && (mode & 0o170000) === 0o120000,
-          mode,
-          size: view.getUint32(p + 24, true),
-        });
-        p += 46 + view.getUint16(p + 28, true) + view.getUint16(p + 30, true) + view.getUint16(p + 32, true);
-      }
-      if (ok) return out;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-};
-
-const stopRequested = (opts: ArchiveRunOpts): boolean => opts.isCancelled?.() === true;
-
-// one shared selection walk for both js create lanes (vanished entries skip,
-// cancel/pause checked between entries): the per-node sink is the only
-// caller-specific part. Returns false when the walk stopped early.
-const walkSelection = async (
-  names: string[],
-  parent: string,
-  opts: ArchiveRunOpts,
-  onNode: (rel: string, abs: string, st: Stats) => Promise<boolean>,
-): Promise<boolean> => {
-  const walk = async (rel: string): Promise<boolean> => {
-    const abs = path.join(parent, rel);
-    let st: Stats | undefined;
-    try {
-      st = await lstat(abs);
-    } catch {
-      return true; // vanished mid-walk: skip (spawn warns exit-1 and proceeds too)
-    }
-    if (!(await onNode(rel, abs, st))) return false;
-    if (st.isDirectory()) {
-      for (const kid of await readdir(abs)) {
-        if (stopRequested(opts)) return false;
-        await opts.pauseGate?.();
-        if (!(await walk(path.join(rel, kid)))) return false;
-      }
-    }
-    return true;
-  };
-  for (const n of names) {
-    if (stopRequested(opts)) return false;
-    await opts.pauseGate?.();
-    if (!(await walk(n))) return false;
-  }
-  return true;
-};
-
-const jsTarCompress = async (
-  names: string[],
-  parent: string,
-  outFile: string,
-  gzip: boolean,
-  opts: ArchiveRunOpts,
-): Promise<ArchiveRunResult> => {
-  try {
-    const rec: Record<string, Uint8Array> = {};
-    let held = 0;
-    let exec = 0;
-    let links = 0;
-    const done = await walkSelection(names, parent, opts, async (rel, abs, st) => {
-      const key = rel.split(path.sep).join("/");
-      if (st.isDirectory()) {
-        rec[`${key}/`] = new Uint8Array(0);
-        opts.onLine?.(rel);
-        return true;
-      }
-      // links land as their target's bytes — Bun.Archive has no link entries.
-      // Counted here so fileops can warn via onLoss without a second walk.
-      if (st.isSymbolicLink()) links++;
-      // eslint-disable-next-line no-bitwise
-      else if ((st.mode & 0o111) !== 0) exec++;
-      const data = await Bun.file(abs).bytes();
-      held += data.length;
-      if (held > JS_ARCHIVE_MEMORY_LIMIT)
-        throw new Error(`source too large for fallback (>${JS_ARCHIVE_MEMORY_LIMIT / 1048576}MB held): install tar`);
-      rec[key] = data;
-      opts.onLine?.(rel);
-      return true;
-    });
-    if (!done) return { code: 0, stdout: "", stderr: "" };
-    // one last gate before the heavy serialize+write tail (a walk of many
-    // small files can hand hundreds of MB to this single uninterruptible
-    // stretch — don't start it on an already-cancelled op)
-    if (stopRequested(opts)) return { code: 0, stdout: "", stderr: "" };
-    await opts.pauseGate?.();
-    // NOTE: Bun.write(out, arch) ignores { compress } on 1.4.0 (writes raw
-    // tar — probed) and Bun.file refs write 0-byte entries (#28459): bytes
-    // in, .bytes() out is the only correct sink until upstream fixes both.
-    const arch = new Bun.Archive(rec, gzip ? { compress: "gzip" } : undefined);
-    await Bun.write(outFile, await arch.bytes());
-    opts.onLoss?.({ exec, links });
-    return { code: 0, stdout: "", stderr: "" };
-  } catch (err) {
-    return { code: 2, stdout: "", stderr: errMessage(err) };
-  }
-};
-
-const jsTarExtract = async (
-  file: string,
-  destDir: string,
-  gunzip: boolean,
-  opts: ArchiveRunOpts,
-): Promise<ArchiveRunResult> => {
-  try {
-    // stat BEFORE the read: the guard must fire before the load it guards
-    const st = statSync(file, { throwIfNoEntry: false });
-    if (!st) return { code: 2, stdout: "", stderr: `cannot read ${file}` };
-    if (st.size > JS_ARCHIVE_MEMORY_LIMIT)
-      return { code: 2, stdout: "", stderr: `archive too large for fallback: install tar` };
-    const raw = await Bun.file(file).bytes();
-    const data = gunzip ? Bun.gunzipSync(raw) : raw;
-    if (data.length > JS_ARCHIVE_MEMORY_LIMIT)
-      return { code: 2, stdout: "", stderr: `archive too large for fallback: install tar` };
-    if (stopRequested(opts)) return { code: 0, stdout: "", stderr: "" };
-    // Bun.Archive.extract restores modes/symlinks/empty dirs of real
-    // tarballs (probed) — the create-side loss above doesn't apply here.
-    // No per-entry callback exists, so progress lands as one honest jump.
-    const n = await new Bun.Archive(data).extract(destDir);
-    for (let i = 0; i < n; i++) {
-      if (stopRequested(opts)) break;
-      opts.onLine?.("entry");
-    }
-    return { code: 0, stdout: "", stderr: "" };
-  } catch (err) {
-    return { code: 2, stdout: "", stderr: errMessage(err) };
-  }
-};
-
-const jsZipCompress = async (
-  names: string[],
-  parent: string,
-  outFile: string,
-  opts: ArchiveRunOpts,
-): Promise<ArchiveRunResult> => {
-  // lazy import INSIDE the guarded promise: only zip-fallback runs pay the
-  // module load (~84ms cold, benched) — and an import failure resolves
-  // {code:2} instead of rejecting into fileops' fire-and-forget `void`.
-  let settled = false;
-  return new Promise<ArchiveRunResult>((resolve) => {
-    const done = (r: ArchiveRunResult): void => {
-      if (!settled) {
-        settled = true;
-        resolve(r);
-      }
-    };
-    (async () => {
-      try {
-        const { Zip, ZipDeflate, ZipPassThrough } = await import("fflate");
-        const chunks: Uint8Array[] = [];
-        let outBytes = 0;
-        const zip = new Zip((err, data, final) => {
-          if (err) {
-            done({ code: 2, stdout: "", stderr: errMessage(err) });
-            return;
-          }
-          if (data.length) {
-            chunks.push(data);
-            outBytes += data.length;
-          }
-          if (final) {
-            Bun.write(outFile, Buffer.concat(chunks)).then(
-              () => done({ code: 0, stdout: "", stderr: "" }),
-              (e: unknown) => done({ code: 2, stdout: "", stderr: errMessage(e) }),
-            );
-          }
-        });
-        const overLimit = (): boolean => outBytes > JS_ARCHIVE_MEMORY_LIMIT;
-        try {
-          let held = 0;
-          const finished = await walkSelection(names, parent, opts, async (rel, abs, st) => {
-            // output chunks live in RAM until zip.end(): bail loudly (code 2,
-            // never a silent partial) past the limit on ANY entry kind
-            if (overLimit())
-              throw new Error(
-                `source too large for fallback (>${JS_ARCHIVE_MEMORY_LIMIT / 1048576}MB held): install zip`,
-              );
-            const key = rel.split(path.sep).join("/");
-            if (st.isDirectory()) {
-              const d = new ZipPassThrough(`${key}/`);
-              d.os = 3;
-              // eslint-disable-next-line no-bitwise
-              d.attrs = (st.mode << 16) >>> 0;
-              zip.add(d);
-              d.push(new Uint8Array(0), true);
-              opts.onLine?.(rel);
-              return true;
-            }
-            const f = new ZipDeflate(key, { level: 6 });
-            // instance props, NOT ctor opts (ctor only reads level — probed:
-            // opts form silently writes FAT defaults and drops exec bits)
-            f.os = 3;
-            if (st.isSymbolicLink()) {
-              let target: string;
-              try {
-                target = await readlink(abs);
-              } catch {
-                return true; // raced away mid-walk: skip like a vanished file
-              }
-              // eslint-disable-next-line no-bitwise
-              f.attrs = (0o120777 << 16) >>> 0;
-              zip.add(f);
-              f.push(new TextEncoder().encode(target), true);
-            } else {
-              // eslint-disable-next-line no-bitwise
-              f.attrs = (st.mode << 16) >>> 0;
-              zip.add(f);
-              const data = await Bun.file(abs).bytes();
-              held += data.length;
-              if (held > JS_ARCHIVE_MEMORY_LIMIT || overLimit())
-                throw new Error(
-                  `source too large for fallback (>${JS_ARCHIVE_MEMORY_LIMIT / 1048576}MB held): install zip`,
-                );
-              f.push(data, true);
-            }
-            opts.onLine?.(rel);
-            return true;
-          });
-          if (!finished) {
-            done({ code: 0, stdout: "", stderr: "" });
-            return;
-          }
-          zip.end();
-        } catch (err) {
-          done({ code: 2, stdout: "", stderr: errMessage(err) });
-        }
-      } catch (err) {
-        done({ code: 2, stdout: "", stderr: errMessage(err) });
-      }
-    })();
-  });
-};
-
-const jsZipExtract = async (file: string, destDir: string, opts: ArchiveRunOpts): Promise<ArchiveRunResult> => {
-  try {
-    const { unzipSync } = await import("fflate");
-    const st = statSync(file, { throwIfNoEntry: false });
-    if (!st) return { code: 2, stdout: "", stderr: `cannot read ${file}` };
-    if (st.size > JS_ARCHIVE_MEMORY_LIMIT)
-      return { code: 2, stdout: "", stderr: `archive too large for fallback: install unzip` };
-    const raw = await Bun.file(file).bytes();
-    const entries = readZipEntries(raw);
-    if (!entries) return { code: 2, stdout: "", stderr: `cannot list ${file}` };
-    const total = entries.reduce((n, e) => n + e.size, 0);
-    if (total > JS_ARCHIVE_MEMORY_LIMIT)
-      return { code: 2, stdout: "", stderr: `archive too large for fallback: install unzip` };
-    if (stopRequested(opts)) return { code: 0, stdout: "", stderr: "" };
-    const map = unzipSync(raw);
-    const base = path.resolve(destDir);
-    // skipped entries are counted, not silent: the spawn lane exits >=1 on
-    // them, and a code-0 success toast over skipped members is a lie
-    let skipped = 0;
-    const writeOne = (e: (typeof entries)[number]): boolean => {
-      // empty names and escapes never touch disk: skip, don't fail (spawn
-      // unzip has its own rules; a new parser must not add a traversal).
-      if (!e.name) return false;
-      const dest = path.resolve(base, e.name);
-      if (dest !== base && !dest.startsWith(`${base}${path.sep}`)) return false;
-      if (e.dir) {
-        mkdirSync(dest, { recursive: true });
-      } else if (!e.symlink) {
-        const data = map[e.name];
-        if (!data) return false; // undecodable entry: skip rather than a 0-byte success file
-        mkdirSync(path.dirname(dest), { recursive: true });
-        writeFileSync(dest, Buffer.from(data));
-        // mask to rwx: never restore setuid/setgid/sticky from an archive,
-        // and one bad mode skips its file instead of aborting the op
-        try {
-          // eslint-disable-next-line no-bitwise
-          if (e.mode !== 0) chmodSync(dest, e.mode & 0o777);
-        } catch {}
-      }
-      // links land DEAD LAST (second pass below): an entry that resolves
-      // through an on-disk link would otherwise write outside staging.
-      return true;
-    };
-    for (const e of entries) {
-      if (e.symlink) continue;
-      if (stopRequested(opts)) return { code: 0, stdout: "", stderr: "" };
-      await opts.pauseGate?.();
-      try {
-        if (!writeOne(e)) skipped++;
-      } catch {
-        skipped++;
-      }
-      opts.onLine?.(e.name);
-    }
-    for (const e of entries) {
-      if (!e.symlink) continue;
-      if (stopRequested(opts)) return { code: 0, stdout: "", stderr: "" };
-      await opts.pauseGate?.();
-      try {
-        if (!e.name) {
-          skipped++;
-          continue;
-        }
-        const dest = path.resolve(base, e.name);
-        if (dest !== base && !dest.startsWith(`${base}${path.sep}`)) {
-          skipped++;
-          continue;
-        }
-        const data = map[e.name];
-        if (!data) {
-          skipped++;
-          continue;
-        }
-        mkdirSync(path.dirname(dest), { recursive: true });
-        try {
-          symlinkSync(Buffer.from(data).toString("utf8"), dest);
-        } catch {
-          skipped++;
-        }
-      } catch {
-        skipped++;
-      }
-      opts.onLine?.(e.name);
-    }
-    // exit 1 is the cross-lane "warning" (some members skipped): fileops keeps
-    // the stage like the spawn path instead of discarding it
-    if (skipped > 0) return { code: 1, stdout: "", stderr: `${skipped} entr${skipped === 1 ? "y" : "ies"} skipped` };
-    return { code: 0, stdout: "", stderr: "" };
-  } catch (err) {
-    return { code: 2, stdout: "", stderr: errMessage(err) };
-  }
-};
-
-const runJsArchive = (task: ArchiveTask, opts: ArchiveRunOpts): Promise<ArchiveRunResult> => {
-  if (task.op === "extract" && task.fmt === "zip") return jsZipExtract(task.file, task.destDir, opts);
-  if (task.op === "extract") return jsTarExtract(task.file, task.destDir, task.fmt === "tar.gz", opts);
-  if (task.op === "compress" && task.fmt === "zip") return jsZipCompress(task.names, task.parent, task.outFile, opts);
-  return jsTarCompress(task.names, task.parent, task.outFile, task.fmt === "tar.gz", opts);
 };
 
 // spawn when tools exist, js fallback for tar/tar.gz/zip, refusal otherwise.
@@ -1068,20 +747,10 @@ export const runArchiveTask: ArchiveTaskRun = async (task, opts = {}) => {
     return res;
   }
   if (lane === "js") return runJsArchive(task, opts);
-  // no native tool AND no js fallback: name the missing binary. For tar-family
-  // formats the js lane is the only other option and it has a per-format
-  // capability map (JS_CAPS) — a .tar.xz on a box without xz used to route
-  // through jsTarExtract and die with an opaque Bun error; here it says
-  // "install xz" instead.
-  const cap = JS_CAPS[task.fmt];
-  const need =
-    task.fmt === "7z"
-      ? "7z"
-      : cap && !cap.ok && cap.hint
-        ? cap.hint
-        : defOf(task.fmt).need.length
-          ? defOf(task.fmt).need.join(", ")
-          : "zip/unzip/7z";
+  // no native tool AND no js fallback: name the missing binary. A .tar.xz on a
+  // box without xz used to route through jsTarExtract and die with an opaque
+  // Bun error; here it says "install xz" instead.
+  const need = installHint(defOf(task.fmt));
   return {
     code: 127,
     stdout: "",
@@ -1200,10 +869,10 @@ export const entryReadPlan = (
   // `--`: a member named "-v" would otherwise be parsed as an option (probed:
   // both bsdtar and Info-ZIP unzip honor it, and both match the normalized name)
   if (def.kind === "tar") return { tool: "tar", args: ["-x", "-O", "-f", file, "--", name] };
-  if (def.kind === "7z") return { tool: sevenZipBin(which) ?? "7z", args: ["x", "-so", "-y", file, "--", name] };
+  if (def.kind === "7z") return { tool: sevenZipArgv(which), args: ["x", "-so", "-y", file, "--", name] };
   return zipExtractTool(which, platform) === "unzip"
     ? { tool: "unzip", args: ["-p", "--", file, name] }
-    : { tool: sevenZipBin(which) ?? "7z", args: ["x", "-so", "-y", file, "--", name] };
+    : { tool: sevenZipArgv(which), args: ["x", "-so", "-y", file, "--", name] };
 };
 
 // ONE member's bytes, for the preview pane. null = unreadable (no listing tool

@@ -2,13 +2,12 @@
 // (copy/move/paste/rename) funnels through runTransfer/performRename here so
 // overrides are asked once (conflict policy) and undo covers the whole batch.
 // The copy engine lives in ./transfer (pure, sink-injected) and the progress
-// toast in ./ui-progress — this factory owns the wiring between them plus the
-// internal clipboard. Same seam as grid-input.ts: no renderer imports. ---
+// toast in ./ui-progress — this factory owns the wiring between them. Same
+// seam as grid-input.ts: no renderer imports. ---
 
 import path from "node:path";
-import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, lstat, readdir, readlink, rm, rename as fsRename } from "node:fs/promises";
+import { lstat, readdir, rm, rename as fsRename } from "node:fs/promises";
 import { swallow } from "../app/log";
 import {
   awaitXattrQueue,
@@ -16,173 +15,70 @@ import {
   failSuffix,
   type FileId,
   fileIdMatches,
-  fileIdOf,
   fsErrText,
   fsMove,
-  extractStageName,
   isCrashedExtractStage,
-  keepExtractStage,
-  isInTrashFiles,
   isWithinOrEqual,
   rmTrashInfoForPath,
   safeRestoreMove,
   sameFile,
   shouldToast,
-  tmpName,
-  trashDir,
+  SourceRemovalFailedError,
   trashIfSameFile,
-  trashInfoPathForTrashFile,
   uniqueTarget,
-  xdgTrashMoveToRoot,
   xdgTrashMove,
   crossDevice as fsCrossDevice,
-  type TrashMoveOutcome,
 } from "./fsutil";
-import {
-  defaultSudoExec,
-  isPrivilegeError,
-  parseSudoStat,
-  runSudoTool,
-  sudoCpArgv,
-  sudoMvArgv,
-  sudoMvNoClobberArgv,
-  sudoRmArgv,
-  sudoStatArgv,
-  type SudoExecFn,
-} from "./elevate";
-import { copyTreeProgress, scanTree, type TransferSink } from "./transfer";
-import {
-  commonParent,
-  compressionExt,
-  countArchiveEntries,
-  detectArchiveFormat,
-  firstUnsafeMember,
-  runArchiveTask,
-  runArchiveTool,
-  uniqueArchiveTarget,
-  type ArchiveFormat,
-  type ArchiveRun,
-  type CompressionFormat,
-  type WhichFn,
-} from "./archive";
-import { publishPathsToSystemClipboard, readCopiedFilesFromSystemClipboard } from "./clipboard";
+import { defaultSudoExec, isPrivilegeError, makeSudoGate } from "./elevate";
+import { AlreadyExistsError, copyTreeProgress, makeTransferSink, scanTree } from "./transfer";
+import { makeSudoMove } from "./sudo-move";
+import { makeFileOpsClipboard } from "./fileops-clipboard";
+import { makeArchiveOps } from "./archive-ops";
+import { makeCollision, type CollisionDeps } from "./collision";
 import { sharedOpQueue } from "../lib/op-queue";
 import { checkPluginVeto, sharedPluginHooks } from "../lib/plugin-hooks";
-import type { ConflictChoice } from "../ui/ui-dialogs";
-import type { NotifyLevel } from "../lib/notify-level";
-import type { ProgressState } from "../ui/ui-progress";
-import type { UndoJournalData, UndoStep, UndoUnit } from "../app/undo";
-import type { ClipItem } from "../input/grid-input";
+import { restoreUnit } from "../app/undo";
+import type { UndoStep, UndoUnit } from "../app/undo";
 
-export type FileOpsCtx = {
-  conflict: {
-    resetPolicy(): void;
-    policy(): ConflictChoice | null;
-    promptConflict(destPath: string, remaining: number): Promise<ConflictChoice>;
-  };
-  // live progress state — the transfer sink reports into it (stable object ref)
-  prog: ProgressState;
-  paintProgress(full?: boolean): void;
-  showProgressToast(): void;
-  finishProgressToast(msg: string): void;
-  pauseGate(): Promise<void>;
-  pushUndoBatch(label: string, units: UndoUnit[], redos: UndoUnit[], data?: UndoJournalData): void;
-  renderAll(): void;
-  notify(msg: string, title?: string, level?: NotifyLevel): void;
-  home: string;
-  // cut-tile dimming repaint (tile visuals live in ./selection)
-  refreshCutVisuals(): void;
-  // injectable for tests — real impl lstats st.dev (fsutil)
-  crossDevice?(a: string, b: string): boolean;
-  // injectable source-removal for cross-device moves (tests force a partial
-  // rm failure); real impl is rm(p, { recursive: true })
-  removeTree?(p: string): Promise<void>;
-  // injectable stash (tests force a failed replace-stash); real impl moves
-  // the victim to trash via xdgTrashMove
-  stashVictim?: (
-    victimDest: string,
-    units: UndoUnit[],
-    dUnits: UndoStep[],
-    onStashFailed: (err: unknown) => void,
-  ) => Promise<boolean>;
-  // archive engine seam (tests inject; default = src/fs/archive, which spawns
-  // native tools when present and falls back to the in-process engine
-  // otherwise — see selectArchiveLane)
-  runArchive?: ArchiveRun;
-  listArchive?: (fmt: ArchiveFormat, file: string) => Promise<number>;
-  // tool probe for archive lane selection (tests force the fallback with
-  // () => null); defaults to the real PATH probe
-  archiveWhich?: WhichFn;
-  // sudo escalation seams (wiring injects the prompt-backed impl; tests fake):
-  // ensureSudo prompts for the password (cached-timestamp-first) once per op,
-  // sudoExec runs one sudo argv and reports its exit (default = runSudo)
-  ensureSudo?: (opLabel: string) => Promise<boolean>;
-  sudoExec?: SudoExecFn;
-  // platform override for the trash lane (tests pin "linux" so sandbox trashes
-  // stay xdg-style on darwin hosts); defaults to the live platform
-  platform?: string;
-  // /tmp/tfm-dnd.log debug sink
-  log(msg: string): void;
-  // plugin event fan-out (optional; never throws into the transfer).
-  // Always fires on completion — including cancel/failure, with the outcome
-  // attached — so plugins can't mistake a cancelled op for a success.
-  onFileOp?: (op: string, paths: string[], dest?: string, outcome?: { cancelled: boolean; failed: number }) => void;
+import type { FileOpsCtx } from "./fileops-types";
+
+export type { FileOpsCtx };
+
+// Per-file transfer attempt: what the copy engine produced and what the
+// recovery helpers must undo. One record instead of five loop locals, so
+// recoverPrivileged/cleanupHalfCopy can own their logic.
+type TransferAttempt = {
+  src: string;
+  target: string;
+  copyId: FileId | null;
+  copiedHere: boolean;
+  sourceRemovalFailed: boolean;
+};
+
+// pid embedded in a temp name (`<name>.tfm-part-<pid>-<rand8>`,
+// `.tfm-extract-<pid>-<rand8>`). Shapes live in ./fsutil; this only reads the
+// pid back out so the crash sweep can tell live debris from a dead process's.
+const tempOwnerPid = (name: string): number | null => {
+  const m = /\.tfm-part-(\d+)-[0-9a-z]{8}$/.exec(name) ?? /^\.tfm-extract-(\d+)-[0-9a-z]{8}$/.exec(name);
+  return m ? Number(m[1]) : null;
+};
+
+// is the temp name's owner still running? EPERM means "alive, not ours".
+const pidAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return errCode(err) === "EPERM";
+  }
 };
 
 export const makeFileOps = (ctx: FileOpsCtx) => {
   const { prog, conflict } = ctx;
   // trash-lane platform (darwin = native Finder trash, hermetic xdg-style in
   // tests via ctx.platform)
-  const platform = ctx.platform ?? process.platform;
+  const platform = ctx.platform;
   const queue = sharedOpQueue();
-  const runArchive: ArchiveRun = ctx.runArchive ?? runArchiveTool;
-  const archiveWhich = ctx.archiveWhich ?? Bun.which;
-  const listArchive =
-    ctx.listArchive ?? ((fmt: ArchiveFormat, file: string) => countArchiveEntries(fmt, file, runArchive, archiveWhich));
-  // one task call per archive op: spawn when tools exist, in-process fallback
-  // otherwise. Cooperative hooks (no child to signal on the js lane — ✕/pause
-  // flow through prog like the spawn path).
-  const runArchiveOp = (
-    task: Parameters<typeof runArchiveTask>[0],
-    opts: { onLine?: (line: string) => void; cwd?: string; onLoss?: (loss: { exec: number; links: number }) => void },
-  ): Promise<{ code: number; stdout: string; stderr: string }> =>
-    runArchiveTask(task, {
-      run: runArchive,
-      which: archiveWhich,
-      cwd: opts.cwd,
-      onLine: opts.onLine,
-      onChild: onArchiveChild,
-      isCancelled: () => prog.cancelled,
-      pauseGate: () => ctx.pauseGate(),
-      onLoss: opts.onLoss,
-      // hung-tool backstop (a wedged tar/7z holds the serial queue, and
-      // quit/restart refuse while busy): generous enough for multi-GB
-      // archives, fatal only for a truly stuck child
-      timeoutMs: 15 * 60 * 1000,
-    });
-
-  // archive progress helpers: reset shared flags per op (stale-cancel lesson),
-  // arm the toast only when the total clears shouldToast
-  const resetProg = (): void => {
-    prog.paused = false;
-    prog.cancelled = false;
-    prog.doneFiles = 0;
-    prog.bytes = 0;
-    prog.totalFiles = 0;
-    prog.totalBytes = 0;
-  };
-  const setProgVerb = (verb: string, totalFiles: number, totalBytes = 0): void => {
-    prog.verb = verb;
-    prog.totalFiles = totalFiles;
-    prog.totalBytes = totalBytes;
-  };
-  const armProgressToast = (): void => {
-    if (shouldToast(prog.totalBytes, prog.totalFiles)) {
-      prog.active = true;
-      ctx.showProgressToast();
-      ctx.paintProgress(true);
-    }
-  };
   // Shared op-summary tail (transfer/extract/compress — the three tails with
   // the same shape): joined message + toast finish (noun variants) + leveled
   // notify + plugin emit. Bulk rename's tail differs (no toast, title/level
@@ -250,47 +146,6 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
     }
     return { files, bytes, armed };
   };
-  // register the live child so the toast's ✕ kills it (SIGKILL, SIGCONT first
-  // when paused) and the pause button stops/resumes it (SIGSTOP/SIGCONT) —
-  // archive tools report no bytes, so the ReadStream path never applies
-  const onArchiveChild = (child: ChildProcess): void => {
-    prog.processCancel = () => {
-      // SIGCONT first: a paused (SIGSTOPped) child ignores SIGTERM/SIGKILL
-      // until it is resumed, and a stuck child would lock the serial op queue
-      try {
-        child.kill("SIGCONT");
-      } catch {}
-      try {
-        child.kill("SIGKILL");
-      } catch {}
-    };
-    prog.processPause = () => {
-      if (!child.pid) return;
-      try {
-        process.kill(child.pid, prog.paused ? "SIGSTOP" : "SIGCONT");
-      } catch {}
-    };
-  };
-  const clearArchiveChild = (): void => {
-    prog.processCancel = null;
-    prog.processPause = null;
-  };
-
-  // first actionable stderr line of a failure. 7z -bso2 moved its whole entry
-  // log to stderr, so a 7z failure opens with the version banner — report the
-  // trailing error block (Error:/errno lines, probed) instead. No other tool's
-  // stderr opens with that banner, so they keep the head untouched.
-  const firstErrLine = (s: string): string => {
-    const lines: string[] = [];
-    for (const line of s.split("\n")) {
-      const t = line.trim();
-      if (t) lines.push(t);
-    }
-    const [head] = lines;
-    if (head && /^(7-Zip|p7zip) /.test(head)) return lines.at(-1) ?? "";
-    return head ?? "";
-  };
-
   // plugin veto channel: a beforeFileOp hook returning { skip: true } blocks the
   // op before any work. Sync + isolated inside the hook bus.
   const vetoedByPlugin = (op: string, paths: string[], dest?: string): boolean =>
@@ -332,7 +187,7 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
         const trashLoc = await xdgTrashMove(victimDest, platform);
         units.push(async () => {
           await safeRestoreMove(trashLoc, victimDest);
-          await rmTrashInfoForPath(trashLoc, ctx.log);
+          await rmTrashInfoForPath(trashLoc, ctx.log, platform);
         });
         dUnits.push({ op: "restore-move", from: trashLoc, to: victimDest });
         dUnits.push({ op: "rm-trashinfo", name: path.basename(trashLoc), path: trashLoc });
@@ -344,128 +199,68 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
     });
 
   // wire the copy engine (./transfer) to the live progress state
-  const transferSink: TransferSink = {
-    checkpoint: async () => {
-      await ctx.pauseGate();
-      if (prog.cancelled) throw new Error("cancelled");
-    },
-    paused: () => prog.paused,
-    cancelled: () => prog.cancelled,
-    addBytes: (n) => {
-      prog.bytes += n;
-    },
-    fileDone: () => {
-      prog.doneFiles++;
-    },
-    setStream: (rs) => {
-      prog.currentRs = rs;
-    },
-    clearStream: (rs) => {
-      if (prog.currentRs === rs) prog.currentRs = null;
-    },
-    repaint: ctx.paintProgress,
-  };
+  const transferSink = makeTransferSink(prog, ctx);
   const copyTreeProgressWired = (src: string, dest: string): Promise<FileId | null> =>
     copyTreeProgress(src, dest, transferSink);
-  const isCrossDevice = (a: string, b: string): boolean => (ctx.crossDevice ?? fsCrossDevice)(a, b);
+  const crossDeviceFn = ctx.crossDevice ?? fsCrossDevice;
+  const isCrossDevice = (a: string, b: string): boolean => crossDeviceFn(a, b);
   const removeTree = ctx.removeTree ?? ((p: string) => rm(p, { recursive: true }));
   const sudoExec = ctx.sudoExec ?? defaultSudoExec;
 
-  // sudo retry: one password gate per op (memoized by the caller), then the
-  // same end-state as the normal path via cp -a / mv so undo units below can
-  // be reused untouched. Throws the tool's first stderr line on failure.
-  const sudoFileIdOf = async (p: string): Promise<FileId | null> => {
-    const r = await sudoExec(sudoStatArgv(p, platform));
-    if (r.status !== 0) return null;
-    return parseSudoStat(r.stdout?.trim() ?? "", platform);
+  // sudo retry lane (sudoCopy/sudoMove/sudoStashVictim) lives in
+  // ./sudo-move; the exec seam stays ctx.sudoExec (defaulted above).
+  const { sudoFileIdOf, sudoCopy, sudoMove, sudoRemove, sudoStashVictim } = makeSudoMove({
+    sudoExec,
+    platform,
+    log: ctx.log,
+    ensureSudo: ctx.ensureSudo,
+  });
+
+  // is this file still the copy WE made? Undo/cleanup must never touch a
+  // target that was replaced since (a stranger's file). A sudo-path copy has no
+  // readable inode for us, so it takes a sudo stat — only behind a gate that
+  // already authenticated.
+  const isStillOurCopy = async (a: TransferAttempt, sudoPassed: boolean): Promise<boolean> => {
+    if (!a.copyId) return false;
+    if (fileIdMatches(a.copyId, a.target)) return true;
+    if (!sudoPassed) return false;
+    const current = await sudoFileIdOf(a.target).catch(() => null);
+    return (
+      !!current &&
+      current.dev === a.copyId.dev &&
+      current.ino === a.copyId.ino &&
+      (a.copyId.born === undefined || current.born === a.copyId.born)
+    );
   };
-  const sudoCopy = async (src: string, target: string): Promise<FileId> => {
-    const stage = tmpName(target);
-    await runSudoTool(sudoExec, ["sudo", "-n", "mkdir", "--", stage]);
-    try {
-      await runSudoTool(sudoExec, sudoCpArgv(src, stage));
-      const staged = path.join(stage, path.basename(src));
-      const id = fileIdOf(staged) ?? (await sudoFileIdOf(staged));
-      if (!id) throw new Error("cannot identify staged copy");
-      await runSudoTool(sudoExec, sudoMvNoClobberArgv(staged, target, platform));
-      const remains = await sudoExec(["sudo", "-n", "test", "-e", staged]);
-      if (remains.status === 0) throw new Error(`already exists: ${path.basename(target)}`);
-      if (remains.status !== 1 || remains.stderr.trim())
-        throw new Error(remains.stderr || "cannot verify copy destination");
-      const linkRemains = await sudoExec(["sudo", "-n", "test", "-L", staged]);
-      if (linkRemains.status === 0) throw new Error(`already exists: ${path.basename(target)}`);
-      if (linkRemains.status !== 1 || linkRemains.stderr.trim())
-        throw new Error(linkRemains.stderr || "cannot verify copy destination");
-      return id;
-    } finally {
-      try {
-        await runSudoTool(sudoExec, sudoRmArgv(stage));
-      } catch (err) {
-        ctx.log(`sudo copy stage cleanup ${stage}: ${fsErrText(err)}`);
-      }
-    }
+
+  // replace-collision decision (skip/keepBoth/replace-stash), one home for
+  // transfer, rename, extract and compress. Rename never consults a lingering
+  // batch policy: a single target has no "…all" row.
+  const collisionDeps: CollisionDeps = {
+    policy: () => conflict.policy(),
+    promptConflict: (destPath, remaining) => conflict.promptConflict(destPath, remaining),
+    stashVictim,
+    sudoStashVictim,
+    log: ctx.log,
   };
-  // the sudo-mv seam reports the trash-move OUTCOME: a sudo-mv that lands
-  // the file but cannot remove the source is a partial move (the entry is
-  // restorable, the source still holds leftovers) — the trash loop names the
-  // trash path for it
-  const sudoMove = async (src: string, target: string): Promise<TrashMoveOutcome> => {
-    await runSudoTool(sudoExec, sudoMvArgv(src, target));
-    return { kind: "moved" };
-  };
-  const sudoRemove = (target: string): Promise<void> => runSudoTool(sudoExec, sudoRmArgv(target));
-  // sudo replace-stash: the normal stashVictim runs unprivileged BEFORE any
-  // sudo retry, so a privileged victim would abort the op as "Replace failed"
-  // without ever reaching the gate. Same claim/rename/finalize loop as
-  // xdgTrashMoveToRoot with sudo-mv (one loop in fsutil, not a near-clone) —
-  // any failure returns false (the caller aborts that iteration).
-  //
-  // The pushed undo unit is sudo-aware: a sudo-moved victim is root-owned in
-  // the user's trash, so the unprivileged restore fails EACCES — retry
-  // privileged behind one gate instead of stranding the victim (the failure
-  // mode trash/restore refuse to create by never escalating). Journal replay
-  // stays best-effort unprivileged (the persisted steps carry no privilege),
-  // covered by the "(may need permission)" hint.
-  const sudoStashVictim = async (victimDest: string, units: UndoUnit[], dUnits: UndoStep[]): Promise<boolean> => {
-    try {
-      const trashLoc = await xdgTrashMoveToRoot(victimDest, trashDir(), sudoMove);
-      const tid = fileIdOf(trashLoc);
-      units.push(async () => {
-        if (!existsSync(trashLoc)) return;
-        if (tid && !fileIdMatches(tid, trashLoc)) {
-          ctx.log(`undo replace ${victimDest}: trashed copy changed, skipped`);
-          return;
-        }
-        let gated: boolean | null = null;
-        const gate = async (): Promise<boolean> => {
-          if (gated === null) gated = ctx.ensureSudo ? await ctx.ensureSudo("undo replace") : false;
-          return gated;
-        };
-        try {
-          await safeRestoreMove(trashLoc, victimDest);
-        } catch (err) {
-          if (!isPrivilegeError(err) || !(await gate())) throw err;
-          await sudoMove(trashLoc, victimDest);
-        }
-        await rmTrashInfoForPath(trashLoc, ctx.log);
-        const infoPath = trashInfoPathForTrashFile(trashLoc);
-        // cosmetic cleanup only: never prompt for a password just for a
-        // sidecar — escalate only when the gate already passed above
-        if (infoPath && existsSync(infoPath) && gated === true) {
-          try {
-            await sudoRemove(infoPath);
-          } catch (infoErr) {
-            ctx.log(`undo replace sidecar cleanup ${infoPath}: ${fsErrText(infoErr)}`);
-          }
-        }
-      });
-      dUnits.push({ op: "restore-move", from: trashLoc, to: victimDest });
-      dUnits.push({ op: "rm-trashinfo", name: path.basename(trashLoc), path: trashLoc });
-      return true;
-    } catch {
-      return false;
-    }
-  };
+  const collision = makeCollision(collisionDeps);
+  const renameCollision = makeCollision({ ...collisionDeps, policy: () => null });
+  // one memoized password gate per op label (elevate.makeSudoGate)
+  const sudoGate = (label: string) => makeSudoGate(ctx.ensureSudo, label);
+
+  // archive orchestration (extract/compress) lives in ./archive-ops: staging,
+  // containment sweep, conflict/undo/progress. Same deps the transfer path uses.
+  const archiveOps = makeArchiveOps({
+    ctx,
+    platform,
+    queue,
+    guardOp,
+    vetoedByPlugin,
+    preScan,
+    finishOpSummary,
+    collision,
+    sudoGate,
+  });
 
   // every destructive-but-reversible file op funnels through here so overrides
   // are asked once and undo covers the whole batch. Serialized through the
@@ -502,8 +297,11 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
     }
     // best-effort sweep of crashed-transfer orphans (<dest>.tfm-part-*) and
     // crashed-extract staging (`.tfm-extract-*`) so a SIGKILL during the last
-    // run doesn't pile up tmp dirs in the dest dir. Safe against live ops: the
-    // serial op queue means no extract/transfer is running here concurrently.
+    // run doesn't pile up tmp dirs in the dest dir. The serial op queue only
+    // serializes THIS process, so a temp tree whose pid is still alive may be a
+    // live op of another tfm instance in the same dir — sweeping it would
+    // destroy data mid-copy. Sweep only this process's own debris and dead
+    // pids' leftovers.
     try {
       const kids = await readdir(destDir).catch(() => [] as string[]);
       for (const k of kids) {
@@ -514,6 +312,8 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
         // KEPT stage (`.tfm-extract-kept-*`) does NOT match it, so the data
         // a failed landing kept survives this sweep.
         if (/\.tfm-part-\d+-[0-9a-z]{8}$/.test(k) || isCrashedExtractStage(k)) {
+          const owner = tempOwnerPid(k);
+          if (owner !== null && owner !== process.pid && pidAlive(owner)) continue;
           try {
             await rm(path.join(destDir, k), { recursive: true, force: true });
           } catch (err) {
@@ -538,16 +338,18 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
       selfDrop = 0;
     const failWhy = new Set<string>();
     const total = srcs.length;
-    // sudo gate memoized per op: one password prompt per batch, not per file.
-    // usedSudo marks the toast hint: set ONLY when a sudo success lands undo
-    // units (gate passes for cleanup-only paths must not qualify later
-    // unprivileged successes).
-    let sudoOk: boolean | null = null;
+    // one password prompt per batch, not per file; usedSudo marks the toast
+    // hint: set ONLY when a sudo success lands undo units (gate passes for
+    // cleanup-only paths must not qualify later unprivileged successes).
+    // sudoPassed mirrors "the gate authenticated at least once" — stillOurCopy
+    // only trusts a sudo stat probe behind it.
+    const gate = sudoGate(label);
+    let sudoPassed = false;
     let usedSudo = false;
     const needSudo = async (): Promise<boolean> => {
-      if (sudoOk !== null) return sudoOk;
-      sudoOk = ctx.ensureSudo ? await ctx.ensureSudo(label) : false;
-      return sudoOk;
+      const ok = await gate();
+      if (ok) sudoPassed = true;
+      return ok;
     };
     // moves across a filesystem boundary go through the copy engine too
     // (rename can't cross devices) — those need the same pre-scan + toast
@@ -574,6 +376,75 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
         ctx.paintProgress(true);
       }
     }
+    // Privilege recovery for ONE failed file: the gate already authenticated
+    // (caller), so retry the same end-state via sudo. Cross-device moves retry
+    // as sudo cp + sudo rm (rename can't cross devices), keeping the
+    // partial-removal accounting — a landed copy whose source could not be
+    // removed is the only complete data and must never be recopied or cleared.
+    const recoverPrivileged = async (
+      a: TransferAttempt,
+      record: () => void,
+    ): Promise<{ recovered: boolean; failure: unknown }> => {
+      try {
+        if (a.sourceRemovalFailed) {
+          // NEVER touch `target` here: the source is partially deleted and
+          // `target` is the only complete copy (an rm+recopy of it destroys
+          // the files the failed rm already removed).
+          if (!(await isStillOurCopy(a, true)))
+            throw new SourceRemovalFailedError(a.target, new Error("copy destination changed"));
+          try {
+            await sudoRemove(a.src);
+          } catch (rmErr) {
+            throw new SourceRemovalFailedError(a.target, rmErr);
+          }
+        } else if (op === "copy" || isCrossDevice(a.src, destDir)) {
+          const occupied = await lstat(a.target).then(
+            () => true,
+            (statErr: unknown) => {
+              if (["ENOENT", "EACCES", "EPERM"].includes(errCode(statErr) ?? "")) return false;
+              throw statErr;
+            },
+          );
+          if (occupied) throw new AlreadyExistsError(path.basename(a.target));
+          a.copyId = await sudoCopy(a.src, a.target);
+          a.copiedHere = true;
+          if (!(await isStillOurCopy(a, true))) throw new Error("copy destination changed");
+          if (op === "move") {
+            if (prog.cancelled) throw new Error("cancelled");
+            try {
+              await sudoRemove(a.src);
+            } catch (rmErr) {
+              a.copiedHere = false;
+              throw new SourceRemovalFailedError(a.target, rmErr);
+            }
+          }
+        } else await sudoMove(a.src, a.target);
+        record();
+        return { recovered: true, failure: null };
+      } catch (failure) {
+        return { recovered: false, failure };
+      }
+    };
+
+    // A copy that landed but whose op then failed is a half-visible duplicate:
+    // remove it, sudo-retrying once — but only while it is provably ours (never
+    // the replace victim, never a file a stranger wrote since).
+    const cleanupHalfCopy = async (a: TransferAttempt): Promise<void> => {
+      if (!a.copiedHere || !(await isStillOurCopy(a, sudoPassed))) return;
+      try {
+        await rm(a.target, { recursive: true });
+      } catch (cleanup) {
+        ctx.log(`half-copy cleanup failed ${a.target}: ${fsErrText(cleanup)}`);
+        if (isPrivilegeError(cleanup) && (await needSudo()) && (await isStillOurCopy(a, true))) {
+          try {
+            await sudoRemove(a.target);
+          } catch (sudoCleanup) {
+            ctx.log(`half-copy sudo cleanup failed ${a.target}: ${fsErrText(sudoCleanup)}`);
+          }
+        }
+      }
+    };
+
     let cancelled = false;
     try {
       for (const src of srcs) {
@@ -613,63 +484,36 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
           continue;
         } else if (existsSync(target)) {
           const done = ok + skipped;
-          const choice = conflict.policy() ?? (await conflict.promptConflict(target, Math.max(0, total - done - 1)));
-          if (choice === "skip") {
+          const c = await collision({
+            target,
+            dir: destDir,
+            base,
+            remaining: Math.max(0, total - done - 1),
+            units,
+            dUnits,
+            needSudo,
+          });
+          if (c.kind === "skip") {
             skipped++;
             continue;
           }
-          if (choice === "keepBoth") target = uniqueTarget(destDir, base);
-          else {
-            let stashErr: unknown = null;
-            const stashed = await stashVictim(target, units, dUnits, (err) => {
-              stashErr = err;
-              ctx.log(`replace stash failed ${target}: ${fsErrText(err)} — original kept`);
-            });
-            // a failed stash must abort the overwrite, not proceed silently
-            // without undo (the victim is then destroyed for good) — but a
-            // privileged victim gets one sudo retry first (the normal stash
-            // runs before any gate, so without this the escalated path is
-            // unreachable for replace flows)
-            if (!stashed) {
-              const sudoStashed =
-                isPrivilegeError(stashErr) && (await needSudo()) && (await sudoStashVictim(target, units, dUnits));
-              if (sudoStashed) {
-                usedSudo = true;
-                replaced++;
-              } else {
-                failWhy.add(fsErrText(stashErr));
-                failed++;
-                continue;
-              }
-            } else replaced++;
+          if (c.kind === "failed") {
+            failWhy.add(c.why);
+            failed++;
+            continue;
           }
+          target = c.target;
+          if (c.replaced) replaced++;
+          if (c.sudo) usedSudo = true;
         }
-        // per-iteration: did THIS src go through the streaming copy engine?
-        // (cross-device moves need the same half-copy cleanup real copies get)
-        let copiedHere = false;
-        let copyId: FileId | null = null;
-        const stillOurCopy = async (): Promise<boolean> => {
-          if (!copyId) return false;
-          if (fileIdMatches(copyId, target)) return true;
-          if (sudoOk !== true) return false;
-          const current = await sudoFileIdOf(target).catch(() => null);
-          return (
-            !!current &&
-            current.dev === copyId.dev &&
-            current.ino === copyId.ino &&
-            (copyId.born === undefined || current.born === copyId.born)
-          );
-        };
-
-        // cross-device move whose COPY landed but whose source removal failed:
-        // `target` is the only complete data — the sudo retry must only retry
-        // the removal, never rm/recopy the complete copy (total data loss).
-        let sourceRemovalFailed = false;
+        // per-file attempt state: the recovery helpers below mutate it, and
+        // isStillOurCopy proves an inode is OURS before any cleanup touches it
+        const a: TransferAttempt = { src, target, copyId: null, copiedHere: false, sourceRemovalFailed: false };
         const recordSuccess = (): void => {
-          const t = target,
-            s = src;
+          const t = a.target,
+            s = a.src;
           if (op === "copy") {
-            const tid = copyId;
+            const tid = a.copyId;
             units.push(() => trashIfSameFile(t, tid, ctx.log, platform));
             dUnits.push({ op: "trash", path: t, ...(tid ?? {}) });
             redos.push(async () => {
@@ -677,16 +521,16 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
               // a real failure and must throw so app/undo tallies it
               if (existsSync(t)) return;
               try {
-                await copyTreeProgressWired(src, t);
+                await copyTreeProgressWired(s, t);
               } catch (err) {
                 // a raced occupant is the same desired end-state: silent no-op
                 if (existsSync(t)) return;
                 throw err;
               }
             });
-            dRedos.push({ op: "copy-tree-if-missing", src, dest: t });
+            dRedos.push({ op: "copy-tree-if-missing", src: s, dest: t });
           } else {
-            units.push(() => safeRestoreMove(t, s).then(() => undefined));
+            units.push(restoreUnit(t, s));
             dUnits.push({ op: "restore-move", from: t, to: s });
             redos.push(async () => {
               // source gone or target occupied = intentional no-op; a real
@@ -700,102 +544,51 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
         };
         try {
           if (op === "copy") {
-            copyId = await copyTreeProgressWired(src, target);
-            copiedHere = true;
-            if (!copyId || !fileIdMatches(copyId, target)) throw new Error("copy destination changed");
-          } else if (isCrossDevice(src, destDir)) {
-            copyId = await copyTreeProgressWired(src, target);
-            copiedHere = true;
-            if (!copyId || !fileIdMatches(copyId, target)) throw new Error("copy destination changed");
+            a.copyId = await copyTreeProgressWired(a.src, a.target);
+            a.copiedHere = true;
+            if (!a.copyId || !fileIdMatches(a.copyId, a.target)) throw new Error("copy destination changed");
+          } else if (isCrossDevice(a.src, destDir)) {
+            a.copyId = await copyTreeProgressWired(a.src, a.target);
+            a.copiedHere = true;
+            if (!a.copyId || !fileIdMatches(a.copyId, a.target)) throw new Error("copy destination changed");
 
             // cancel raced the final byte: copy completed but the source must
             // survive a cancelled move — surface as cancelled, drop the copy
             if (prog.cancelled) throw new Error("cancelled");
             try {
-              await removeTree(src);
+              await removeTree(a.src);
             } catch (err) {
               // source is partially deleted; the copy in `target` is now the
               // ONLY complete data — clearing it (the half-copy cleanup below)
               // would lose everything. Keep it and report loudly. The sudo
               // retry is told to retry ONLY the removal (sourceRemovalFailed).
-              copiedHere = false;
-              sourceRemovalFailed = true;
-              throw new Error(`source partially removed: ${fsErrText(err)}`);
+              a.copiedHere = false;
+              a.sourceRemovalFailed = true;
+              throw new SourceRemovalFailedError(a.target, err);
             }
           } else {
             // re-check immediately before the rename: a create can land
             // between the conflict decision and here, and rename() silently
             // overwrites on POSIX. Fail loudly instead of clobbering it.
-            if (existsSync(target)) throw new Error(`already exists: ${path.basename(target)}`);
-            await fsMove(src, target);
+            if (existsSync(a.target)) throw new AlreadyExistsError(path.basename(a.target));
+            await fsMove(a.src, a.target);
           }
           recordSuccess();
         } catch (err) {
-          // privilege failure → one password gate per batch, then the same
-          // end-state via sudo; undo units stay identical. Moves across a
-          // filesystem boundary retry as sudo cp + sudo rm (rename can't
-          // cross devices), preserving the partial-removal accounting below.
           let failure: unknown = err;
           if (!prog.cancelled && isPrivilegeError(err) && (await needSudo())) {
             // ✕ landed while the password prompt was up: abort, don't exec
             if (prog.cancelled) failure = new Error("cancelled");
             else {
-              try {
-                if (sourceRemovalFailed) {
-                  // the copy already landed — only the source needs privilege.
-                  // NEVER touch `target` here: the source is partially deleted
-                  // and `target` is the only complete copy (an rm+recopy of it
-                  // destroys the files the failed rm already removed).
-                  if (!(await stillOurCopy())) throw new Error("source partially removed: copy destination changed");
-                  try {
-                    await sudoRemove(src);
-                  } catch (rmErr) {
-                    throw new Error(`source partially removed: ${fsErrText(rmErr)}`);
-                  }
-                } else if (op === "copy" || isCrossDevice(src, destDir)) {
-                  const occupied = await lstat(target).then(
-                    () => true,
-                    (statErr: unknown) => {
-                      if (["ENOENT", "EACCES", "EPERM"].includes(String(errCode(statErr)))) return false;
-                      throw statErr;
-                    },
-                  );
-                  if (occupied) throw new Error(`already exists: ${path.basename(target)}`);
-                  copyId = await sudoCopy(src, target);
-                  copiedHere = true;
-                  if (!(await stillOurCopy())) throw new Error("copy destination changed");
-                  if (op === "move") {
-                    if (prog.cancelled) throw new Error("cancelled");
-                    try {
-                      await sudoRemove(src);
-                    } catch (rmErr) {
-                      copiedHere = false;
-                      throw new Error(`source partially removed: ${fsErrText(rmErr)}`);
-                    }
-                  }
-                } else await sudoMove(src, target);
-                recordSuccess();
+              const r = await recoverPrivileged(a, recordSuccess);
+              if (r.recovered) {
                 usedSudo = true;
                 continue;
-              } catch (sudoErr) {
-                failure = sudoErr;
               }
+              failure = r.failure;
             }
           }
-          if (copiedHere && (await stillOurCopy())) {
-            try {
-              await rm(target, { recursive: true });
-            } catch (cleanup) {
-              ctx.log(`half-copy cleanup failed ${target}: ${fsErrText(cleanup)}`);
-              if (isPrivilegeError(cleanup) && (await needSudo()) && (await stillOurCopy())) {
-                try {
-                  await sudoRemove(target);
-                } catch (sudoCleanup) {
-                  ctx.log(`half-copy sudo cleanup failed ${target}: ${fsErrText(sudoCleanup)}`);
-                }
-              }
-            }
-          }
+          await cleanupHalfCopy(a);
           if (prog.cancelled) {
             cancelled = true;
             break;
@@ -818,7 +611,11 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
     // selection info only). The destination folds into the verb phrase
     // ("Copied 2 items to ~/Docs"), never after the undo hint.
     const landed = !cancelled && !failed && ok + replaced > 0;
-    const destTail = landed ? ` to ~/${path.relative(ctx.home, destDir) || "/"}` : "";
+    // ~ only for paths INSIDE home: a plain replace printed `~/../../tmp` for
+    // every destination outside it
+    const homeRel = path.relative(ctx.home, destDir);
+    const destLabel = isWithinOrEqual(destDir, ctx.home) && !homeRel.startsWith("..") ? `~/${homeRel || ""}` : destDir;
+    const destTail = landed ? ` to ${destLabel}` : "";
     const bits = [`${verb} ${ok} item${ok === 1 ? "" : "s"}${destTail}`];
     if (replaced) bits.push(`${replaced} replaced`);
     if (skipped) bits.push(`${skipped} skipped`);
@@ -866,50 +663,37 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
     const dRedos: UndoStep[] = [];
     // one password gate per rename (stash + main share it — two prompts for
     // one rename is the UX bug this memo avoids)
-    let renameSudoOk: boolean | null = null;
+    const needRenameSudo = sudoGate(`rename ${path.basename(p)}`);
     let renameUsedSudo = false;
-    const needRenameSudo = async (): Promise<boolean> => {
-      if (renameSudoOk !== null) return renameSudoOk;
-      renameSudoOk = ctx.ensureSudo ? await ctx.ensureSudo(`rename ${path.basename(p)}`) : false;
-      return renameSudoOk;
-    };
     // case-only rename on a case-insensitive FS: `Foo` resolves to `foo`, so
     // existsSync(finalDest) is true but the target IS the source. The
     // conflict/stash path would prompt a bogus collision, and "replace" would
     // trash the source — rename straight through instead.
     if (existsSync(finalDest) && !sameFile(p, finalDest)) {
       // single target: the bulk policy row never shows (promptConflict only
-      // offers "…all" when remaining > 0), so there is no policy to reset
-      const choice = await conflict.promptConflict(finalDest, 0);
-      if (choice === "skip") return;
-      if (choice === "keepBoth") {
-        finalDest = uniqueTarget(path.dirname(finalDest), path.basename(finalDest));
-      } else {
-        let renameStashErr: unknown = null;
-        const stashed = await stashVictim(finalDest, units, dUnits, (err) => {
-          renameStashErr = err;
-          ctx.log(`replace stash failed ${finalDest}: ${fsErrText(err)} — original kept`);
-        });
-        // a failed stash must not proceed to rename over the victim (that
-        // destroys it with no undo path) — but a privileged victim gets one
-        // sudo retry first, same as the transfer replace flow
-        if (!stashed) {
-          const sudoStashed =
-            isPrivilegeError(renameStashErr) &&
-            (await needRenameSudo()) &&
-            (await sudoStashVictim(finalDest, units, dUnits));
-          if (sudoStashed) renameUsedSudo = true;
-          else {
-            ctx.notify("Replace failed — existing file kept", "rename failed", "error");
-            ctx.renderAll();
-            return;
-          }
-        }
+      // offers "…all" when remaining > 0), so there is no policy to reset —
+      // and a lingering batch policy must not decide a rename
+      const c = await renameCollision({
+        target: finalDest,
+        dir: path.dirname(finalDest),
+        base: path.basename(finalDest),
+        remaining: 0,
+        units,
+        dUnits,
+        needSudo: needRenameSudo,
+      });
+      if (c.kind === "skip") return;
+      if (c.kind === "failed") {
+        ctx.notify("Replace failed — existing file kept", "rename failed", "error");
+        ctx.renderAll();
+        return;
       }
+      finalDest = c.target;
+      if (c.sudo) renameUsedSudo = true;
     }
     let renameFailed: string | null = null;
     const pushRenameUnits = (): void => {
-      units.push(() => safeRestoreMove(finalDest, p).then(() => undefined));
+      units.push(restoreUnit(finalDest, p));
       dUnits.push({ op: "rename", from: finalDest, to: p });
       redos.push(async () => {
         // missing source / occupied target = intentional no-op; a real rename
@@ -931,7 +715,7 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
         // sudo mv has no no-clobber flag — re-check so a raced occupant is
         // never silently overwritten
         if (existsSync(finalDest) && !sameFile(p, finalDest)) {
-          failure = new Error(`already exists: ${path.basename(finalDest)}`);
+          failure = new AlreadyExistsError(path.basename(finalDest));
         } else {
           try {
             await sudoMove(p, finalDest);
@@ -1000,11 +784,11 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
     let ok = 0;
     let failed = 0;
     const failWhy = new Set<string>();
-    let bulkSudoOk: boolean | null = null;
+    const needBulkSudo = sudoGate("bulk rename");
     let bulkUsedSudo = false;
     for (const { from, to } of pairs) {
       const recordBulk = (): void => {
-        units.push(() => safeRestoreMove(to, from).then(() => undefined));
+        units.push(restoreUnit(to, from));
         dUnits.push({ op: "rename", from: to, to: from });
         redos.push(async () => {
           // missing source / occupied target = intentional no-op; a real
@@ -1028,7 +812,7 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
         // rename on a case-insensitive FS: exists(to) is true because it IS from)
         if (existsSync(to) && !sameFile(from, to)) {
           failed++;
-          failWhy.add(`already exists: ${path.basename(to)}`);
+          failWhy.add(`already exists: ${to}`);
           continue;
         }
         await fsRename(from, to);
@@ -1036,13 +820,13 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
       } catch (err) {
         let failure: unknown = err;
         if (isPrivilegeError(err)) {
-          if (bulkSudoOk === null) bulkSudoOk = ctx.ensureSudo ? await ctx.ensureSudo("bulk rename") : false;
+          const sudoOk = await needBulkSudo();
           // sudo mv has no no-clobber flag and the gate prompts (a concurrent
           // create can land meanwhile) — re-check so a raced occupant is
           // never silently overwritten
-          if (bulkSudoOk && existsSync(to) && !sameFile(from, to)) {
-            failure = new Error(`already exists: ${path.basename(to)}`);
-          } else if (bulkSudoOk) {
+          if (sudoOk && existsSync(to) && !sameFile(from, to)) {
+            failure = new AlreadyExistsError(path.basename(to));
+          } else if (sudoOk) {
             try {
               await sudoMove(from, to);
               bulkUsedSudo = true;
@@ -1107,588 +891,31 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
     }
   };
 
-  // --- internal clipboard (cut/copy pending items) ---
-  let clipboard: { mode: "copy" | "cut"; items: ClipItem[] } | null = null;
-
-  // tfm publishes x-special/gnome-copied-files (copy|cut header + file://
-  // URIs) so Tfm->Nautilus / Tfm->Tfm paste-as-files works (bridge lives in
-  // ./clipboard, tested)
-  const setClipboard = (mode: "copy" | "cut", items: ClipItem[]): void => {
-    // identical re-stage (autorepeat re-cuts/copies the same selection):
-    // the op is idempotent, so stay silent instead of stacking a toast per
-    // press — a toast is an allocation, a status overwrite was not
-    const same =
-      clipboard !== null &&
-      clipboard.mode === mode &&
-      clipboard.items.length === items.length &&
-      clipboard.items.every((it, i) => it.path === items[i]?.path);
-    clipboard = items.length ? { mode, items } : null;
-    if (clipboard) publishPathsToSystemClipboard(mode, items, ctx.log);
-    // staging, not done — "Copied …" here made paste look already finished
-    if (clipboard && !same)
-      ctx.notify(
-        `${mode === "cut" ? "Cut" : "Copy"} ${items.length} item${items.length === 1 ? "" : "s"} · paste to complete`,
-        mode,
-        "info",
-      );
-    ctx.refreshCutVisuals();
-  };
-
-  const doPaste = async (dest: string): Promise<void> => {
-    if (!clipboard || clipboard.items.length === 0) return;
-    const mode = clipboard.mode === "copy" ? "copy" : "move";
-    const srcs = clipboard.items.map((i) => i.path);
-    const n = srcs.length;
-    // veto BEFORE consuming the clipboard: a blocked paste must leave the
-    // pending copy/cut untouched (runTransfer re-checks are skipped below)
-    if (vetoedByPlugin(mode, srcs, dest)) return;
-    clipboard = null;
-    ctx.refreshCutVisuals();
-    await runTransfer(
-      mode,
-      dest,
-      srcs,
-      mode === "copy"
-        ? `paste ${n} item${n === 1 ? "" : "s"}`
-        : `move ${n} item${n === 1 ? "" : "s"} to ${path.basename(dest) || "/"}`,
-      false,
-    );
-  };
-
-  const pasteSmart = (dest: string): void => {
-    if (isInTrashFiles(dest)) {
-      ctx.notify("Can't paste into Trash", "paste", "error");
-      return;
-    }
-    if (clipboard?.items.length) {
-      ctx.log(`paste: internal clipboard (${clipboard.items.length} items)`);
-      void doPaste(dest);
-      return;
-    }
-    void readCopiedFilesFromSystemClipboard(ctx.log).then((res) => {
-      if (res) {
-        const n = res.paths.length;
-        void runTransfer(
-          res.op === "move" ? "move" : "copy",
-          dest,
-          res.paths,
-          `paste ${n} item${n === 1 ? "" : "s"} (external)`,
-        );
-      } else {
-        // neither internal nor system clipboard holds files — say so instead
-        // of a silent no-op (bare-text clips intentionally don't qualify)
-        ctx.notify("Nothing to paste", "paste", "info");
-      }
-    });
-  };
-
-  const moveInto = async (destDir: string, items: ClipItem[]): Promise<void> => {
-    // trashing goes through trashPaths (trashinfo metadata) — a raw move
-    // into Trash/files orphans the .trashinfo OriginalPath chain
-    if (isInTrashFiles(destDir)) {
-      ctx.notify("Can't move into Trash", "move", "error");
-      return;
-    }
-    const srcs = items.filter((it) => !(it.isDir && isWithinOrEqual(destDir, it.path))).map((it) => it.path);
-    // everything filtered out = drop onto itself — say so instead of
-    // reporting a confusing "Moved 0 items" via runTransfer
-    if (!srcs.length) {
-      ctx.notify("Already here", "move", "info");
-      return;
-    }
-    ctx.log(
-      `moveInto dest=${destDir} in=${items.length} out=${srcs.length} dropped=[${items
-        .filter((it) => it.isDir && isWithinOrEqual(destDir, it.path))
-        .map((it) => it.path.split("/").pop())
-        .join(",")}]`,
-    );
-    await runTransfer(
-      "move",
-      destDir,
-      srcs,
-      `move ${srcs.length} item${srcs.length === 1 ? "" : "s"} to ${path.basename(destDir) || "/"}`,
-    );
-  };
-
-  // --- Archive ops. The engine (argv + child runner) is ./archive; here we
-  // own conflict/undo/progress. Extract stages into a hidden dir first, then
-  // moves the top-level entries into place through the SAME conflict prompt as
-  // runTransferInner — a tool that overwrites on its own would silently destroy
-  // colliding files. Undo trashes what landed (a move-back to staging would
-  // resurrect a deleted staging dir). Compress writes to a `.tfm-part-*` temp
-  // so a cancel/crash can't leave a half-written archive (and the existing
-  // orphan sweep in runTransferInner cleans a killed run). ---
-  // Spawn-lane containment: the js lane skips `..`/absolute members, but
-  // tar/unzip/7z write them relative to the staging dir — `../evil` lands in
-  // destDir (or above) unseen by the stage readdir. Snapshot destDir (+parent
-  // for `../../`) across the tool run; anything new that isn't the stage is an
-  // escape artifact — trash it (recoverable, never rm) and refuse the archive.
-  // Symlinks inside staging that resolve outside it are unlinked for the same
-  // reason (a later write through the link escapes staging).
-  const snapshotNames = async (dir: string): Promise<Set<string>> => {
-    try {
-      return new Set(await readdir(dir));
-    } catch {
-      return new Set();
-    }
-  };
-  const sanitizeStagedLinks = async (stage: string): Promise<number> => {
-    const base = path.resolve(stage);
-    let removed = 0;
-    const stack: string[] = [base];
-    while (stack.length) {
-      const cur = stack.pop() as string;
-      let kids: string[];
-      try {
-        kids = await readdir(cur);
-      } catch {
-        continue;
-      }
-      for (const k of kids) {
-        const abs = path.join(cur, k);
-        let st: { isDirectory(): boolean; isSymbolicLink(): boolean };
-        try {
-          st = await lstat(abs);
-        } catch {
-          continue;
-        }
-        if (st.isSymbolicLink()) {
-          let target: string;
-          try {
-            target = path.resolve(path.dirname(abs), await readlink(abs));
-          } catch {
-            continue;
-          }
-          if (target !== base && !target.startsWith(`${base}${path.sep}`)) {
-            try {
-              await rm(abs, { force: true });
-              removed++;
-            } catch (err) {
-              ctx.log(`staging link cleanup failed ${abs}: ${fsErrText(err)}`);
-            }
-          }
-        } else if (st.isDirectory()) stack.push(abs);
-      }
-    }
-    return removed;
-  };
-  const extractArchive = (files: string[], destDir: string): Promise<void> => {
-    if (vetoedByPlugin("extract", files, destDir)) return Promise.resolve();
-    return queue.enqueue(() => guardOp("Extract", () => extractArchiveInner(files, destDir)));
-  };
-
-  const extractArchiveInner = async (files: string[], destDir: string): Promise<void> => {
-    if (!files.length) {
-      ctx.notify("Nothing to extract", "extract", "info");
-      return;
-    }
-    if (destDir.includes("://")) {
-      ctx.notify("Can't extract here", "extract", "error");
-      return;
-    }
-    conflict.resetPolicy();
-    resetProg();
-    const units: UndoUnit[] = [];
-    const dUnits: UndoStep[] = [];
-    const failWhy = new Set<string>();
-    // The extraction stage's state — ONE tagged record per archive:
-    //   "extracting" — the tool is writing into the stage.
-    //   "landing"    — the extracted members are being moved out into destDir.
-    //   "kept"       — a member could NOT be moved: the stage still holds the
-    //                  user's data → it must NOT be deleted with it.
-    type ExtractStage = {
-      path: string;
-      phase: "extracting" | "landing" | "kept";
-      /** the members that could not be moved into destDir (still in the stage) */
-      remaining: string[];
-    };
-    const staging: ExtractStage[] = [];
-    // the stages that still hold members which could not land — their paths
-    // go into the report (the data is kept, not dropped)
-    const keptStages: { path: string; remaining: string[] }[] = [];
-    let ok = 0;
-    let skipped = 0;
-    let failed = 0;
-    let cancelled = false;
-    // one password gate per op (same memo pattern as runTransferInner)
-    let archiveSudoOk: boolean | null = null;
-    let usedSudo = false;
-    const needArchiveSudo = async (): Promise<boolean> => {
-      if (archiveSudoOk !== null) return archiveSudoOk;
-      archiveSudoOk = ctx.ensureSudo ? await ctx.ensureSudo("extract") : false;
-      return archiveSudoOk;
-    };
-    try {
-      // one total across all archives so the bar doesn't reset per file
-      let totalFiles = 0;
-      for (const f of files) {
-        const fmt = detectArchiveFormat(f);
-        if (fmt && existsSync(f)) totalFiles += await listArchive(fmt, f);
-      }
-      setProgVerb("extracting", totalFiles);
-      armProgressToast();
-      for (const file of files) {
-        if (cancelled || prog.cancelled) {
-          cancelled = true;
-          break;
-        }
-        const fmt = detectArchiveFormat(file);
-        if (!fmt || !existsSync(file)) {
-          skipped++;
-          continue;
-        }
-        // zip-slip preflight: a tool handed `../evil` writes it relative to the
-        // staging dir, i.e. OUTSIDE it — and the snapshot sweep below only
-        // covers destDir and its parent. An archive holding an absolute, `..`
-        // or escaping-symlink member is refused before any tool runs: nothing
-        // from a hostile member list is trusted. Unlistable archives pass here
-        // (the js lane and the staging sweep stay the backstop).
-        const unsafe = await firstUnsafeMember(fmt, file, runArchive, archiveWhich, platform);
-        if (unsafe) {
-          failed++;
-          failWhy.add(`${path.basename(file)}: ${unsafe}`);
-          continue;
-        }
-        const stagePath = path.join(destDir, extractStageName());
-        const stageBase = path.basename(stagePath);
-        // containment snapshots: `../` members escape the stage into destDir
-        // (or its parent for `../../`) — anything new there after the tool ran
-        // is an escape artifact, never user data created through tfm (the
-        // serial queue means no other op runs concurrently; external creates
-        // in the window are trashed recoverably, never rm'd)
-        const parentDir = path.dirname(path.resolve(destDir));
-        const beforeDest = await snapshotNames(destDir);
-        const beforeParent = parentDir === path.resolve(destDir) ? beforeDest : await snapshotNames(parentDir);
-        await mkdir(stagePath, { recursive: true });
-        const stage: ExtractStage = { path: stagePath, phase: "extracting", remaining: [] };
-        staging.push(stage);
-        const res = await runArchiveOp(
-          { op: "extract", fmt, file, destDir: stagePath },
-          {
-            onLine: () => {
-              prog.doneFiles++;
-              ctx.paintProgress();
-            },
-          },
-        );
-        // escape sweep ALWAYS runs after the tool returns: a nonzero exit or a
-        // cancel still leaves whatever `../` members the tool already wrote
-        // outside staging. Trash them (recoverable) and refuse the archive.
-        let escaped = 0;
-        const afterDest = await snapshotNames(destDir);
-        for (const name of afterDest) {
-          if (name === stageBase || beforeDest.has(name)) continue;
-          try {
-            await xdgTrashMove(path.join(destDir, name), platform);
-            escaped++;
-          } catch (err) {
-            ctx.log(`escape cleanup failed ${name}: ${fsErrText(err)}`);
-          }
-        }
-        if (parentDir !== path.resolve(destDir)) {
-          const afterParent = await snapshotNames(parentDir);
-          const destBase = path.basename(path.resolve(destDir));
-          for (const name of afterParent) {
-            if (name === destBase || beforeParent.has(name)) continue;
-            try {
-              await xdgTrashMove(path.join(parentDir, name), platform);
-              escaped++;
-            } catch (err) {
-              ctx.log(`escape cleanup failed ${name}: ${fsErrText(err)}`);
-            }
-          }
-        }
-        if (escaped) {
-          failed++;
-          failWhy.add(`archive wrote outside staging (${escaped} moved to trash)`);
-        }
-        if (prog.cancelled) {
-          cancelled = true;
-          break;
-        }
-        if (res.code !== 0 && res.code !== 1) {
-          // exit 1 is a warning for tar/unzip/7z (some members skipped) — the
-          // rest extracted fine, so don't discard the stage over it
-          if (!escaped) {
-            failed++;
-            failWhy.add(firstErrLine(res.stderr) || "extract failed");
-          }
-          continue;
-        }
-        // warning-level exits (skipped members) still land in the debug trail —
-        // the toast reports success like the spawn path, but the skip is on record
-        if (res.code === 1 && res.stderr)
-          ctx.log(`extract warnings ${path.basename(file)}: ${firstErrLine(res.stderr)}`);
-        // refuse the archive: its staged content is from the same untrusted
-        // member list, so nothing from it lands
-        if (escaped) continue;
-        const cutLinks = await sanitizeStagedLinks(stagePath);
-        if (cutLinks) ctx.log(`staging links removed ${path.basename(file)}: ${cutLinks}`);
-        let entries: string[];
-        try {
-          entries = await readdir(stagePath);
-        } catch {
-          entries = [];
-        }
-        // the members are moving out now — the stage's fate depends on
-        // whether they all make it
-        stage.phase = "landing";
-        let movedHere = 0;
-        for (const name of entries) {
-          const src = path.join(stagePath, name);
-          let target = path.join(destDir, name);
-          if (existsSync(target)) {
-            const choice = conflict.policy() ?? (await conflict.promptConflict(target, 0));
-            if (choice === "skip") {
-              skipped++;
-              continue;
-            }
-            if (choice === "keepBoth") target = uniqueTarget(destDir, name);
-            else {
-              let stashErr: unknown = null;
-              const stashed = await stashVictim(target, units, dUnits, (err) => {
-                stashErr = err;
-                ctx.log(`replace stash failed ${target}: ${fsErrText(err)} — original kept`);
-              });
-              // privileged victims get one sudo retry (same as transfer and
-              // rename replace flows) — abort only when that fails too
-              if (!stashed) {
-                const sudoStashed =
-                  isPrivilegeError(stashErr) &&
-                  (await needArchiveSudo()) &&
-                  (await sudoStashVictim(target, units, dUnits));
-                if (sudoStashed) usedSudo = true;
-                else {
-                  failWhy.add(fsErrText(stashErr));
-                  failed++;
-                  continue;
-                }
-              }
-            }
-          }
-          try {
-            // re-check right before the rename: a create can land between the
-            // conflict decision and here, and rename() would silently clobber
-            // it — bump to "name (copy)" (the no-clobber restore pattern)
-            if (existsSync(target)) target = uniqueTarget(destDir, name);
-            await fsMove(src, target);
-            const tid = fileIdOf(target);
-            units.push(() => trashIfSameFile(target, tid, ctx.log, platform));
-            dUnits.push({ op: "trash", path: target, ...(tid ?? {}) });
-            movedHere++;
-          } catch (err) {
-            failed++;
-            // the member is STILL in the stage: the stage must not be
-            // deleted with it (the extracted content is the user's data,
-            // and the report must say where it went)
-            failWhy.add(`${name}: ${fsErrText(err)}`);
-            stage.remaining.push(name);
-            stage.phase = "kept";
-          }
-        }
-        // an archive that yielded nothing is not a success and must not
-        // advertise an undo with no units. Collision-skips are already counted
-        // per entry — only an empty archive adds an archive-level skip.
-        if (movedHere) ok++;
-        else if (!entries.length) skipped++;
-      }
-    } finally {
-      clearArchiveChild();
-      prog.active = false;
-      for (const s of staging) {
-        if (s.phase === "kept") {
-          // the stage still holds members that could not land: KEEP it.
-          // Rename it out of the swept temp shape (the crash-orphan sweep
-          // deletes `.tfm-extract-<pid>-<rand8>`), so the next transfer
-          // cannot remove the user's data behind their back, and put its
-          // path into the report so the user can find it.
-          try {
-            const keptPath = await keepExtractStage(s.path);
-            keptStages.push({ path: keptPath, remaining: s.remaining });
-          } catch (err) {
-            // the rename failed — the stage still holds the data, so it
-            // stays where it is and the report names THAT path
-            ctx.log(`extract stage keep failed ${s.path}: ${fsErrText(err)}`);
-            keptStages.push({ path: s.path, remaining: s.remaining });
-          }
-          continue;
-        }
-        try {
-          await rm(s.path, { recursive: true, force: true });
-        } catch (err) {
-          // a surviving .tfm-extract-* dir is hidden debris in the user's folder
-          swallow("archive staging cleanup", err);
-        }
-      }
-    }
-    if (units.length)
-      ctx.pushUndoBatch(`extract ${ok} archive${ok === 1 ? "" : "s"}`, units, [], { units: dUnits, redos: [] });
-    ctx.renderAll();
-    const bits = [cancelled ? `Extract cancelled (${ok} done)` : `Extracted ${ok} archive${ok === 1 ? "" : "s"}`];
-    if (skipped) bits.push(`${skipped} skipped`);
-    if (failed) bits.push(failSuffix(failed, failWhy));
-    // the members that could not land are NOT lost: they are in a kept
-    // stage, and the report says which ones and where they are
-    for (const k of keptStages) {
-      const names = k.remaining.length ? k.remaining.join(", ") : "members";
-      bits.push(`kept ${names} at ${k.path}`);
-    }
-    if (units.length && !cancelled) bits.push(usedSudo ? "ctrl+z to undo (may need permission)" : "ctrl+z to undo");
-    const msg = bits.join(" · ");
-    finishOpSummary("extract", "Extract", `Extracted ${ok}`, msg, [...files], destDir, cancelled, failed);
-  };
-
-  const compressPaths = (paths: string[], format: CompressionFormat, destDir: string): Promise<void> => {
-    if (vetoedByPlugin("compress", paths, destDir)) return Promise.resolve();
-    return queue.enqueue(() => guardOp("Compress", () => compressPathsInner(paths, format, destDir)));
-  };
-
-  const compressPathsInner = async (paths: string[], format: CompressionFormat, destDir: string): Promise<void> => {
-    if (destDir.includes("://")) {
-      ctx.notify("Can't compress here", "compress", "error");
-      return;
-    }
-    const srcs = paths.filter((p) => !p.includes("://") && existsSync(p));
-    if (!srcs.length) {
-      ctx.notify("Nothing to compress", "compress", "info");
-      return;
-    }
-    conflict.resetPolicy();
-    resetProg();
-    const units: UndoUnit[] = [];
-    const dUnits: UndoStep[] = [];
-    const failWhy = new Set<string>();
-    // non-fatal caveats (fallback fidelity loss): surface as their own
-    // summary bit — failWhy only renders when failed > 0
-    const warns: string[] = [];
-    let failed = 0;
-    let cancelled = false;
-    // one password gate per op (same memo pattern as runTransferInner)
-    let archiveSudoOk: boolean | null = null;
-    let usedSudo = false;
-    const needArchiveSudo = async (): Promise<boolean> => {
-      if (archiveSudoOk !== null) return archiveSudoOk;
-      archiveSudoOk = ctx.ensureSudo ? await ctx.ensureSudo("compress") : false;
-      return archiveSudoOk;
-    };
-    const parent = commonParent(srcs);
-    // relative to the common parent: a basename-only list silently drops
-    // outside-cwd selections (two `foo`s in different dirs collapse to one)
-    const names = srcs.map((p) => path.relative(parent, p));
-    const ext = compressionExt(format);
-    const onlySrc = srcs[0];
-    const base = srcs.length === 1 && onlySrc !== undefined ? path.basename(onlySrc) : "archive";
-    let out = path.join(destDir, `${base}${ext}`);
-    if (existsSync(out)) {
-      const choice = conflict.policy() ?? (await conflict.promptConflict(out, 0));
-      if (choice === "skip") {
-        ctx.notify("Compress cancelled", "compress cancelled", "info");
-        return;
-      }
-      if (choice === "keepBoth") out = uniqueArchiveTarget(destDir, base, ext);
-      else {
-        let stashErr: unknown = null;
-        const stashed = await stashVictim(out, units, dUnits, (err) => {
-          stashErr = err;
-          failWhy.add(fsErrText(err));
-          ctx.log(`replace stash failed ${out}: ${fsErrText(err)} — original kept`);
-        });
-        // privileged victims get one sudo retry (same as transfer and rename
-        // replace flows) — abort only when that fails too
-        if (!stashed) {
-          const sudoStashed =
-            isPrivilegeError(stashErr) && (await needArchiveSudo()) && (await sudoStashVictim(out, units, dUnits));
-          if (sudoStashed) usedSudo = true;
-          else {
-            ctx.notify("Replace failed — existing archive kept", "compress failed", "error");
-            return;
-          }
-        }
-      }
-    }
-    const tmp = tmpName(out);
-    const scan = await preScan(srcs, false);
-    prog.totalBytes = 0;
-    setProgVerb("compressing", scan.files);
-    if (scan.armed) {
-      prog.active = true;
-      ctx.paintProgress(true);
-    } else armProgressToast();
-    try {
-      // tar-family fallback create drops exec bits and follows symlinks
-      // (Bun.Archive's input is content-only) — the lane reports what it saw
-      // via onLoss so the summary can warn without a second lstat walk.
-      // Warn only when affected: plain trees stay silent, and zip needs no
-      // note (the fflate lane preserves both and never fires onLoss).
-      let loss = { exec: 0, links: 0 };
-      const res = await runArchiveOp(
-        { op: "compress", fmt: format, outFile: tmp, names, parent },
-        {
-          cwd: parent,
-          onLine: () => {
-            prog.doneFiles++;
-            ctx.paintProgress();
-          },
-          onLoss: (l) => {
-            loss = l;
-          },
-        },
-      );
-      if (prog.cancelled) {
-        cancelled = true;
-      } else if (res.code !== 0 && res.code !== 1) {
-        // exit 1 is a warning (some inputs skipped/changed) — the produced
-        // archive is usable, same rule the extract path already applies; only
-        // >=2 is a real failure. Discarding a warning-level archive was the
-        // asymmetry (extract tolerated 1, compress did not).
-        failed++;
-        failWhy.add(firstErrLine(res.stderr) || "compress failed");
-      } else {
-        await fsRename(tmp, out);
-        const oid = fileIdOf(out);
-        units.push(() => trashIfSameFile(out, oid, ctx.log, platform));
-        dUnits.push({ op: "trash", path: out, ...(oid ?? {}) });
-        const n = loss.exec + loss.links;
-        if (n > 0) warns.push(`${n} stored without exec/symlink (no tar)`);
-      }
-    } catch (err) {
-      failed++;
-      failWhy.add(fsErrText(err));
-    } finally {
-      // success already renamed tmp away; force rm is a no-op then and the
-      // cancel/fail cleanup otherwise
-      try {
-        await rm(tmp, { force: true });
-      } catch (err) {
-        swallow("compress temp cleanup", err);
-      }
-      clearArchiveChild();
-      prog.active = false;
-    }
-    if (units.length) ctx.pushUndoBatch(`compress ${path.basename(out)}`, units, [], { units: dUnits, redos: [] });
-    ctx.renderAll();
-    const bits = [cancelled ? "Compress cancelled" : `Compressed ${path.basename(out)}`];
-    if (failed) bits.push(failSuffix(failed, failWhy));
-    if (!failed && !cancelled && warns.length) bits.push(...warns);
-    if (!failed && !cancelled) bits.push(usedSudo ? "ctrl+z to undo (may need permission)" : "ctrl+z to undo");
-    const msg = bits.join(" · ");
-    finishOpSummary("compress", "Compress", `${base}${ext}`, msg, srcs, out, cancelled, failed);
-  };
+  // internal clipboard (pending cut/copy + paste/moveInto) lives in
+  // ./fileops-clipboard; state stays behind the factory's live read below.
+  const clipboardOps = makeFileOpsClipboard({
+    log: ctx.log,
+    notify: ctx.notify,
+    refreshCutVisuals: ctx.refreshCutVisuals,
+    vetoedByPlugin,
+    runTransfer,
+  });
 
   return {
     runTransfer,
     performRename,
     performBulkRename,
     duplicate,
-    extractArchive,
-    compressPaths,
+    // thin delegates — archive orchestration lives in ./archive-ops
+    extractArchive: archiveOps.extractArchive,
+    compressPaths: archiveOps.compressPaths,
     // the same progress sink transfers report into — the trash wiring drives
     // deleteForever through it so deletes get the toast + cancel for free
     progressSink: transferSink,
-    setClipboard,
-    pasteSmart,
-    moveInto,
+    setClipboard: clipboardOps.setClipboard,
+    pasteSmart: clipboardOps.pasteSmart,
+    moveInto: clipboardOps.moveInto,
     // live read — index/menus need the current clipboard without owning it
-    clipboard: (): { mode: "copy" | "cut"; items: ClipItem[] } | null => clipboard,
+    clipboard: clipboardOps.getClipboard,
   };
 };

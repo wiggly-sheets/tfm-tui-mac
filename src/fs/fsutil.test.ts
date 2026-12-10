@@ -17,6 +17,7 @@ import {
   trashDir,
   trashFilesDir,
   fsErrText,
+  SourceRemovalFailedError,
   failSuffix,
   fsMove,
   canReadSync,
@@ -48,13 +49,14 @@ import {
   awaitXattrQueue,
   XATTR_QUEUE_MAX,
 } from "./fsutil";
+import { AlreadyExistsError } from "./transfer";
 import type { XattrRun } from "./darwin";
 
 // mkdtemp only creates the last segment — the parent must be a dir that
 // exists everywhere (CI runners choke on a hardcoded /tmp/opencode)
 const mktmp = (prefix: string): string => mkdtempSync(path.join(os.tmpdir(), prefix));
 
-// trashDir() re-reads XDG_DATA_HOME on every call, so redirecting the env in
+// trashDir(process.platform) re-reads XDG_DATA_HOME on every call, so redirecting the env in
 // beforeAll sandboxes all trash writes away from the real ~/.local/share.
 const SANDBOX = mktmp("tfm-fsutil-");
 let oldData: string | undefined;
@@ -222,9 +224,9 @@ describe("xdgTrashMove", () => {
     try {
       W(path.join(files, "gone.txt"), "bye");
       const loc = await xdgTrashMove(path.join(files, "gone.txt"), "linux");
-      expect(loc).toBe(path.join(trashDir(), "files", "gone.txt"));
+      expect(loc).toBe(path.join(trashDir(process.platform), "files", "gone.txt"));
       expect(existsSync(path.join(files, "gone.txt"))).toBe(false);
-      const info = readFileSync(path.join(trashDir(), "info", "gone.txt.trashinfo"), "utf8");
+      const info = readFileSync(path.join(trashDir(process.platform), "info", "gone.txt.trashinfo"), "utf8");
       expect(info).toContain("[Trash Info]");
       expect(info).toContain(`Path=${path.join(files, "gone.txt")}`);
       expect(info).toMatch(/DeletionDate=\d{4}-\d{2}-\d{2}T/);
@@ -243,11 +245,11 @@ describe("xdgTrashMove", () => {
       const l1 = await xdgTrashMove(path.join(d1, "same.txt"), "linux");
       const l2 = await xdgTrashMove(path.join(d2, "same.txt"), "linux");
       const l3 = await xdgTrashMove(path.join(d2, "other.txt"), "linux");
-      expect(l1).toBe(path.join(trashDir(), "files", "same.txt"));
-      expect(l2).toBe(path.join(trashDir(), "files", "same.txt.2"));
-      expect(l3).toBe(path.join(trashDir(), "files", "other.txt")); // distinct name: no suffix
-      expect(existsSync(path.join(trashDir(), "info", "same.txt.trashinfo"))).toBe(true);
-      expect(existsSync(path.join(trashDir(), "info", "same.txt.2.trashinfo"))).toBe(true);
+      expect(l1).toBe(path.join(trashDir(process.platform), "files", "same.txt"));
+      expect(l2).toBe(path.join(trashDir(process.platform), "files", "same.txt.2"));
+      expect(l3).toBe(path.join(trashDir(process.platform), "files", "other.txt")); // distinct name: no suffix
+      expect(existsSync(path.join(trashDir(process.platform), "info", "same.txt.trashinfo"))).toBe(true);
+      expect(existsSync(path.join(trashDir(process.platform), "info", "same.txt.2.trashinfo"))).toBe(true);
     } finally {
       rmSync(d1, { recursive: true, force: true });
       rmSync(d2, { recursive: true, force: true });
@@ -260,7 +262,7 @@ describe("xdgTrashMove", () => {
     try {
       W(path.join(files, "c.txt"));
       const loc = await xdgTrashMove(path.join(files, "c.txt"), "linux");
-      expect(loc).toBe(path.join(trashDir(), "files", "c.txt"));
+      expect(loc).toBe(path.join(trashDir(process.platform), "files", "c.txt"));
     } finally {
       rmSync(files, { recursive: true, force: true });
     }
@@ -269,8 +271,8 @@ describe("xdgTrashMove", () => {
   test("failed move leaves NO orphan .trashinfo (info is written after the move)", async () => {
     rmSync(path.join(SANDBOX, "Trash"), { recursive: true, force: true });
     await expect(xdgTrashMove("/nonexistent/tfm-orphan.txt", "linux")).rejects.toThrow();
-    expect(existsSync(path.join(trashDir(), "info", "tfm-orphan.txt.trashinfo"))).toBe(false);
-    expect(existsSync(path.join(trashDir(), "files", "tfm-orphan.txt"))).toBe(false);
+    expect(existsSync(path.join(trashDir(process.platform), "info", "tfm-orphan.txt.trashinfo"))).toBe(false);
+    expect(existsSync(path.join(trashDir(process.platform), "files", "tfm-orphan.txt"))).toBe(false);
   });
 
   test("info-write failure rolls the move back — source intact, no half-trashed state", async () => {
@@ -279,7 +281,7 @@ describe("xdgTrashMove", () => {
     if (typeof process.geteuid === "function" && process.geteuid() === 0) return;
     rmSync(path.join(SANDBOX, "Trash"), { recursive: true, force: true });
     const files = mktmp("tfm-trash-rb-");
-    const infoDir = path.join(trashDir(), "info");
+    const infoDir = path.join(trashDir(process.platform), "info");
     try {
       W(path.join(files, "rb.txt"), "still mine");
       mkdirSync(infoDir, { recursive: true });
@@ -287,7 +289,7 @@ describe("xdgTrashMove", () => {
       await expect(xdgTrashMove(path.join(files, "rb.txt"), "linux")).rejects.toThrow();
       // rolled back: file back where it was, nothing left in Trash
       expect(readFileSync(path.join(files, "rb.txt"), "utf8")).toBe("still mine");
-      expect(existsSync(path.join(trashDir(), "files", "rb.txt"))).toBe(false);
+      expect(existsSync(path.join(trashDir(process.platform), "files", "rb.txt"))).toBe(false);
     } finally {
       chmodSync(infoDir, 0o755);
       rmSync(files, { recursive: true, force: true });
@@ -316,7 +318,10 @@ describe("xdgTrashMove encoding", () => {
       const src = path.join(files, "sp ace.txt");
       W(src, "data");
       const loc = await xdgTrashMove(src, "linux");
-      const info = readFileSync(path.join(trashDir(), "info", `${path.basename(loc)}.trashinfo`), "utf8");
+      const info = readFileSync(
+        path.join(trashDir(process.platform), "info", `${path.basename(loc)}.trashinfo`),
+        "utf8",
+      );
       expect(info).toContain(`Path=${encodeTrashPath(src)}`);
       expect(info).toContain("%20");
     } finally {
@@ -447,6 +452,13 @@ describe("fsErrText", () => {
     expect(fsErrText(new Error("EACCES: permission denied, open '/x'"))).toBe("eacces");
     expect(fsErrText("plain string")).toBe("unknown error");
   });
+
+  test("typed errors keep their FULL message (filename survives)", () => {
+    expect(fsErrText(new AlreadyExistsError("report.pdf"))).toBe("already exists: report.pdf");
+    expect(fsErrText(new SourceRemovalFailedError("/dest/report.pdf", { code: "EACCES" }))).toBe(
+      "source partially removed: permission denied",
+    );
+  });
 });
 
 describe("failSuffix", () => {
@@ -503,12 +515,12 @@ describe("rmTrashInfoForPath per-mount isolation", () => {
     const homeFile = path.join(SANDBOX, "home-orig-same.txt");
     writeFileSync(homeFile, "home-data");
     await xdgTrashMove(homeFile, "linux");
-    expect(existsSync(path.join(trashDir(), "info", "home-orig-same.txt.trashinfo"))).toBe(true);
+    expect(existsSync(path.join(trashDir(process.platform), "info", "home-orig-same.txt.trashinfo"))).toBe(true);
     const mnt = path.join(SANDBOX, "mnt");
     mkdirSync(path.join(mnt, "files"), { recursive: true });
     writeFileSync(path.join(mnt, "files", "home-orig-same.txt"), "other-disk-data");
     await rmTrashInfoForPath(path.join(mnt, "files", "home-orig-same.txt"));
-    expect(existsSync(path.join(trashDir(), "info", "home-orig-same.txt.trashinfo"))).toBe(true);
+    expect(existsSync(path.join(trashDir(process.platform), "info", "home-orig-same.txt.trashinfo"))).toBe(true);
   });
 
   test("a present per-mount sidecar is removed without touching home", async () => {
@@ -531,7 +543,7 @@ describe("allTrashFilesDirs", () => {
       "dev4 /mnt/odd\\040name ext4 rw 0 0",
     ].join("\n");
     expect(await allTrashFilesDirs(mounts, "linux")).toEqual([
-      path.join(trashDir(), "files"),
+      path.join(trashDir(process.platform), "files"),
       path.join("/mnt/usb", `.Trash-${uid}`, "files"),
       path.join("/mnt/odd name", `.Trash-${uid}`, "files"),
     ]);
@@ -547,7 +559,7 @@ describe("allTrashFilesDirs", () => {
       "dev5 /mnt/disk ext4 rw 0 0",
     ].join("\n");
     expect(await allTrashFilesDirs(mounts, "linux")).toEqual([
-      path.join(trashDir(), "files"),
+      path.join(trashDir(process.platform), "files"),
       path.join("/mnt/disk", `.Trash-${uid}`, "files"),
     ]);
   });
@@ -556,10 +568,10 @@ describe("allTrashFilesDirs", () => {
     // "garbage" (one field) and blank lines skip; "dev /x ext4" is a
     // well-formed (if odd) entry and is honored
     expect(await allTrashFilesDirs("garbage\n\n  \ndev /x ext4", "linux")).toEqual([
-      path.join(trashDir(), "files"),
+      path.join(trashDir(process.platform), "files"),
       path.join("/x", `.Trash-${uid}`, "files"),
     ]);
-    expect(await allTrashFilesDirs("", "linux")).toEqual([path.join(trashDir(), "files")]);
+    expect(await allTrashFilesDirs("", "linux")).toEqual([path.join(trashDir(process.platform), "files")]);
   });
 
   test("darwin mount probe is non-blocking: a hung `mount` falls back to home only", async () => {
@@ -616,7 +628,7 @@ describe("countTrashItems", () => {
     writeFileSync(path.join(files, "u2"), "x");
     const before = (() => {
       try {
-        return readdirSync(path.join(trashDir(), "files")).length;
+        return readdirSync(path.join(trashDir(process.platform), "files")).length;
       } catch {
         return -1;
       }

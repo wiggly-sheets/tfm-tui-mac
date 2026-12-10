@@ -31,7 +31,21 @@ const readJson = (p: string): unknown => {
   }
 };
 
-export const readInstallMarker = (): unknown => readJson(installMarkerPath());
+export type InstallMarker = { version: string; installDir: string; repo: string; method: string };
+
+export const readInstallMarker = (): InstallMarker | null => {
+  const raw = readJson(installMarkerPath());
+  if (typeof raw !== "object" || raw === null) return null;
+  const m = raw as Record<string, unknown>;
+  if (
+    typeof m.version !== "string" ||
+    typeof m.installDir !== "string" ||
+    typeof m.repo !== "string" ||
+    typeof m.method !== "string"
+  )
+    return null;
+  return { version: m.version, installDir: m.installDir, repo: m.repo, method: m.method };
+};
 
 export const readUpdateCheck = (): UpdateCheckCache | null => {
   const raw = readJson(updateCheckPath());
