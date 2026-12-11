@@ -163,6 +163,10 @@ export const landCopiedFile = async (
   dest: string,
   doLink: (src: string, target: string) => Promise<void> = link,
   afterClaim?: () => void,
+  // threaded into the no-hardlink fallback below: without a sink the
+  // streamed re-copy is unpausable/uncancellable until done (and a
+  // mid-file cancel could still record success). Absent = no gating.
+  sink?: TransferSink,
 ): Promise<FileId | null> => {
   try {
     await doLink(tmp, dest);
@@ -184,6 +188,10 @@ export const landCopiedFile = async (
     try {
       afterClaim?.();
       for await (const chunk of createReadStream(tmp)) {
+        // checkpoint between chunks: waits while paused, throws
+        // Error("cancelled") when cancelled — the catch below then removes
+        // the partial dest instead of landing a success the user cancelled
+        await sink?.checkpoint();
         let offset = 0;
         while (offset < chunk.length) {
           const { bytesWritten } = await out.write(chunk, offset, chunk.length - offset);
@@ -279,7 +287,7 @@ export const copyFileProgress = async (src: string, dest: string, sink: Transfer
     try {
       await utimes(tmp, srcStat.atime, srcStat.mtime);
     } catch {}
-    const id = await landCopiedFile(tmp, dest);
+    const id = await landCopiedFile(tmp, dest, link, undefined, sink);
     // Finder metadata lives in xattrs a byte-stream copy drops (macOS only,
     // best-effort — never rejects). Enqueued on a serialized background lane
     // so per-file progress never waits on the xattr spawn; awaitXattrQueue()

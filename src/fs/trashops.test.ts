@@ -378,6 +378,83 @@ describe("deleteForever / emptyTrash", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("emptyTrash emits the empty event on a cancelled completion", async () => {
+    const root = sandbox();
+    try {
+      const homeFiles = path.join(trashDir(process.platform), "files");
+      mkdirSync(homeFiles, { recursive: true });
+      writeFileSync(path.join(homeFiles, "a"), "1");
+      writeFileSync(path.join(homeFiles, "b"), "2");
+      const events: Array<{ op: string; paths: string[] }> = [];
+      let cancelled = false;
+      let done = 0;
+      const driver: NonNullable<TrashOpsSink["deleteProgress"]> = {
+        sink: {
+          checkpoint: async () => {
+            if (cancelled) throw new Error("cancelled");
+          },
+          paused: () => false,
+          cancelled: () => cancelled,
+          addBytes: () => {},
+          fileDone: () => {
+            done++;
+            if (done >= 1) cancelled = true;
+          },
+          setStream: () => {},
+          clearStream: () => {},
+          repaint: () => {},
+        },
+        start: () => {},
+        cancelled: () => cancelled,
+        finish: () => {},
+        stop: () => {},
+      };
+      const sink = recordingSink();
+      sink.deleteProgress = driver;
+      await makeTrashOps({ ...sink, onEvent: (op, paths) => events.push({ op, paths }) }, "linux").emptyTrash();
+      expect(events).toEqual([{ op: "empty", paths: [] }]);
+      expect(sink.notes.some((n) => n.startsWith("notify:empty cancelled:info:"))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("emptyTrash emits the empty event on a failed completion", async () => {
+    const root = sandbox();
+    try {
+      const homeFiles = path.join(trashDir(process.platform), "files");
+      mkdirSync(homeFiles, { recursive: true });
+      writeFileSync(path.join(homeFiles, "a"), "1");
+      writeFileSync(path.join(homeFiles, "b"), "2");
+      const events: Array<{ op: string; paths: string[] }> = [];
+      const driver: NonNullable<TrashOpsSink["deleteProgress"]> = {
+        sink: {
+          checkpoint: async () => {
+            throw new Error("boom");
+          },
+          paused: () => false,
+          cancelled: () => false,
+          addBytes: () => {},
+          fileDone: () => {},
+          setStream: () => {},
+          clearStream: () => {},
+          repaint: () => {},
+        },
+        start: () => {},
+        cancelled: () => false,
+        finish: () => {},
+        stop: () => {},
+      };
+      const sink = recordingSink();
+      sink.deleteProgress = driver;
+      await makeTrashOps({ ...sink, onEvent: (op, paths) => events.push({ op, paths }) }, "linux").emptyTrash();
+      expect(events).toEqual([{ op: "empty", paths: [] }]);
+      expect(sink.notes.some((n) => n.startsWith("notify:empty failed:error:Emptied 0 of 2"))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("makeTrashConfirms", () => {

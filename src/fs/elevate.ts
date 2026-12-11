@@ -194,10 +194,11 @@ export const makeEnsureSudo = (deps: {
       opLabel,
     );
 };
-// bound for a sudo child: 120s let a wedged `sudo -S` hold the serial op
+// bound for a sudo child: a wedged `sudo -S` would hold the serial op
 // queue with no cancel path (quit/restart refuse while busy). 30s is generous
-// for a password validate; the cancel hook below closes the stdin pipe so the
-// toast's ✕ kills the prompt mid-flight instead of waiting the full bound.
+// for a password validate; the cancel hook below closes stdin, then
+// SIGCONT+SIGKILLs the child, so the toast's ✕ stops a hung sudo mid-flight
+// instead of waiting the full bound.
 export const SUDO_TIMEOUT_MS = 30_000;
 
 export const runSudo = async (
@@ -212,29 +213,42 @@ export const runSudo = async (
   },
 ): Promise<{ status: number | null; stdout: string; stderr: string }> => {
   let stdinWriter: { end(): void } | null = null;
+  // the cancel closure is handed out before the child exists, so the proc
+  // rides a mutable binding the closure reads once spawn has happened
+  let proc: ReturnType<typeof Bun.spawn> | null = null;
   opts?.onCancel?.(() => {
     // close stdin first: `sudo -S` reads the password from it, and EOF makes
-    // it exit with a non-zero status instead of hanging on a wedged child
+    // it exit with a non-zero status instead of hanging on a wedged child.
+    // `sudo -n` ignores stdin entirely, so the kill is the real cancel
+    // there: SIGCONT first (a stopped child never acts on SIGKILL), then
+    // SIGKILL — the archive runner's pattern
     try {
       stdinWriter?.end();
     } catch {}
+    try {
+      proc?.kill("SIGCONT");
+    } catch {}
+    try {
+      proc?.kill("SIGKILL");
+    } catch {}
   });
   try {
-    const proc = Bun.spawn(argv, {
+    const spawned = Bun.spawn(argv, {
       stdin: opts?.stdin !== undefined ? "pipe" : "ignore",
       stdout: "pipe",
       stderr: "pipe",
       timeout: opts?.timeoutMs ?? SUDO_TIMEOUT_MS,
     });
-    if (opts?.stdin !== undefined && proc.stdin && typeof proc.stdin !== "number") {
-      const w = proc.stdin as unknown as { write(s: string): void; end(): void };
+    proc = spawned;
+    if (opts?.stdin !== undefined && spawned.stdin && typeof spawned.stdin !== "number") {
+      const w = spawned.stdin as unknown as { write(s: string): void; end(): void };
       stdinWriter = w;
       w.write(opts.stdin.endsWith("\n") ? opts.stdin : `${opts.stdin}\n`);
       w.end();
     }
-    const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-    await proc.exited;
-    return { status: proc.exitCode, stdout: out, stderr: err };
+    const [out, err] = await Promise.all([new Response(spawned.stdout).text(), new Response(spawned.stderr).text()]);
+    await spawned.exited;
+    return { status: spawned.exitCode, stdout: out, stderr: err };
   } catch (err) {
     // missing sudo binary: Bun throws ENOENT synchronously (unlike node
     // spawn's async error event) — degrade to a null-status result so every

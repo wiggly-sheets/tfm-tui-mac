@@ -10,6 +10,7 @@ import {
   writeFileSync,
   chmodSync,
   linkSync,
+  symlinkSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -40,6 +41,8 @@ import {
   fileIdMatches,
   fileIdOf,
   sameFile,
+  isReallyWithinOrEqual,
+  isWithinOrEqual,
   trashIfSameFile,
   runXattr,
   XATTR_MAX_BUFFER,
@@ -742,6 +745,30 @@ describe("sameFile", () => {
     const p = path.join(SANDBOX, "samefile-case.txt");
     writeFileSync(p, "x");
     expect(sameFile(p, path.join(SANDBOX, "SAMEFILE-CASE.TXT"))).toBe(true);
+  });
+});
+
+describe("isReallyWithinOrEqual", () => {
+  test("a symlinked destination pointing into the source still counts as inside", () => {
+    const src = mktmp("tfm-within-src-");
+    const dest = mktmp("tfm-within-dest-");
+    try {
+      mkdirSync(path.join(src, "sub"));
+      symlinkSync(path.join(src, "sub"), path.join(dest, "link"));
+      const linked = path.join(dest, "link");
+      // the whole bug: resolve() sees dest/link, the filesystem sees src/sub
+      expect(isWithinOrEqual(linked, src)).toBe(false); // lexical check misses it
+      expect(isReallyWithinOrEqual(linked, src)).toBe(true);
+      // not-yet-created suffix under the link keeps the physical prefix
+      expect(isReallyWithinOrEqual(path.join(linked, "new"), src)).toBe(true);
+      expect(isReallyWithinOrEqual(linked, path.join(src, "sub"))).toBe(true);
+      // real siblings are still outside each other
+      expect(isReallyWithinOrEqual(dest, src)).toBe(false);
+      expect(isReallyWithinOrEqual(src, src)).toBe(true);
+    } finally {
+      rmSync(src, { recursive: true, force: true });
+      rmSync(dest, { recursive: true, force: true });
+    }
   });
 });
 

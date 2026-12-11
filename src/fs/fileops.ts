@@ -15,9 +15,11 @@ import {
   failSuffix,
   type FileId,
   fileIdMatches,
+  fileIdOf,
   fsErrText,
   fsMove,
   isCrashedExtractStage,
+  isReallyWithinOrEqual,
   isWithinOrEqual,
   rmTrashInfoForPath,
   safeRestoreMove,
@@ -61,6 +63,17 @@ type TransferAttempt = {
 const tempOwnerPid = (name: string): number | null => {
   const m = /\.tfm-part-(\d+)-[0-9a-z]{8}$/.exec(name) ?? /^\.tfm-extract-(\d+)-[0-9a-z]{8}$/.exec(name);
   return m ? Number(m[1]) : null;
+};
+
+// do two paths name the SAME on-disk entry? Lexical resolution cannot tell:
+// /tmp is a symlink to /private/tmp on macOS, so the same file has two
+// spellings. dev+ino is identity (lstat: a symlink is its own entry, so
+// trashing it never destroys its target).
+const sameEntry = (a: string, b: string): boolean => {
+  const ia = fileIdOf(a);
+  if (ia === null) return false;
+  const ib = fileIdOf(b);
+  return ib !== null && ia.dev === ib.dev && ia.ino === ib.ino;
 };
 
 // is the temp name's owner still running? EPERM means "alive, not ours".
@@ -466,7 +479,7 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
         // inside a destination that grows as we copy — unbounded recursion.
         // moveInto filters this upstream for drops; paste has no ancestor
         // check, so refuse here for BOTH ops.
-        if (isWithinOrEqual(destDir, src)) {
+        if (isReallyWithinOrEqual(destDir, src)) {
           selfDrop++;
           continue;
         }
@@ -474,8 +487,10 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
         let target = path.join(destDir, base);
         // compare RESOLVED paths: a non-canonical src (/a/./b) joins to the
         // same file yet fails a raw string compare, so "Replace" would trash
-        // the source itself
-        const sameSpot = path.resolve(target) === path.resolve(src);
+        // the source itself. resolve is LEXICAL, so an existing target also
+        // gets the real-identity check: a symlinked dest dir (/tmp ->
+        // /private/tmp) names the same file with a different spelling.
+        const sameSpot = path.resolve(target) === path.resolve(src) || (existsSync(target) && sameEntry(target, src));
         // nautilus semantics: paste-in-place never asks, it just makes "name (copy)"
         if (sameSpot && op === "copy") {
           target = uniqueTarget(destDir, base);

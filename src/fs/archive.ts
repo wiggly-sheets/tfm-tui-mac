@@ -467,11 +467,37 @@ const tarStep = (bytes: Uint8Array, off: number): TarStep => {
   };
 };
 
+// pax extended-header payload: "<len> <key>=<value>\n" records, len counting
+// the whole record. A malformed record ends the parse (the ustar fields stay
+// the fallback); never throws.
+const paxRecords = (bytes: Uint8Array, dataOff: number, size: number): Map<string, string> => {
+  const out = new Map<string, string>();
+  const end = Math.min(dataOff + size, bytes.length);
+  for (let p = dataOff; p < end; ) {
+    let sp = p;
+    while (sp < end && bytes[sp] !== 0x20) sp++;
+    const len = parseInt(Buffer.from(bytes.slice(p, sp)).toString("latin1"), 10);
+    if (!Number.isSafeInteger(len) || len <= 0 || p + len > end) break;
+    // drop the trailing newline, keep "=" inside values (paths may hold one)
+    const rec = Buffer.from(bytes.slice(sp + 1, p + len - 1)).toString("utf8");
+    const eq = rec.indexOf("=");
+    if (eq > 0) out.set(rec.slice(0, eq), rec.slice(eq + 1));
+    p += len;
+  }
+  return out;
+};
+
 // one header walk behind the listing and the count. `bad` marks a failed step
 // (short header/data, unparseable size); entries completed before it survive
 // in `entries` — the listing keeps them, the count discards the whole walk.
 const walkTarEntries = (bytes: Uint8Array, maxEntries?: number): { entries: ArchiveEntryInfo[]; bad: boolean } => {
   const entries: ArchiveEntryInfo[] = [];
+  // pax 'x' records override the NEXT real entry: a tar can show a harmless
+  // ustar name while the member really is "../../evil" (path=) or an escaping
+  // link (linkpath=), so the pre-extract check must see the pax values too.
+  // The raw ustar fields stay the fallback; 'g' records are still skipped.
+  let paxPath: string | undefined;
+  let paxLink: string | undefined;
   for (let off = 0; ; ) {
     // the preview's row cap: stop before parsing the tail, so an over-limit
     // container costs no more than one exactly at the limit
@@ -479,8 +505,22 @@ const walkTarEntries = (bytes: Uint8Array, maxEntries?: number): { entries: Arch
     const s = tarStep(bytes, off);
     if (s.kind === "end") return { entries, bad: false };
     if (s.kind === "bad") return { entries, bad: true };
-    // eslint-disable-next-line no-bitwise
-    if (bytes[off + 156] !== 0x78 && bytes[off + 156] !== 0x67) entries.push(s.info); // 'x' / 'g'
+    const type = bytes[off + 156];
+    if (type === 0x78) {
+      const rec = paxRecords(bytes, s.dataOff, s.info.size ?? 0);
+      if (rec.has("path")) paxPath = rec.get("path");
+      if (rec.has("linkpath")) paxLink = rec.get("linkpath");
+    } else if (type !== 0x67) {
+      if (paxPath !== undefined) {
+        const n = paxPath.replace(/^\.\//, "");
+        s.info.isDir = s.info.isDir || n.endsWith("/");
+        s.info.name = s.info.isDir ? n.replace(/\/+$/, "") : n;
+      }
+      if (paxLink !== undefined) s.info.linkTarget = paxLink;
+      entries.push(s.info);
+      paxPath = undefined;
+      paxLink = undefined;
+    }
     off = s.nextOff;
   }
 };
@@ -805,8 +845,10 @@ export const listArchiveContents = async (
 ): Promise<ArchiveEntryInfo[] | null> => {
   if (selectArchiveLane(fmt, "extract", which, platform) === "js") return listJsContents(fmt, file);
   const tool = listTool(fmt, which, platform);
-  // ditto extracts but cannot list: no folder view (honest null, same as its 0 count)
-  if (tool !== "unzip" && tool !== "tar" && tool !== "7z") return null;
+  // ditto extracts but cannot list: no folder view (honest null, same as its
+  // 0 count). Every other tool string lists: tar, unzip, or a 7-Zip alias
+  // (7z/7za/7zr/7zz) whose argv listArgs already builds.
+  if (tool === "ditto") return null;
   const out: ArchiveEntryInfo[] = [];
   const res = await run(
     { tool, args: listArgs(fmt, file, which, platform) },
@@ -906,17 +948,35 @@ const readJsEntry = async (
     const raw = await Bun.file(file).bytes();
     if (fmt === "zip") {
       const { unzipSync } = await import("fflate");
-      // filter, not a full inflate: only the requested member is decoded
-      const one = unzipSync(raw, { filter: (f) => f.name === name });
-      const data = one[name];
+      // filter, not a full inflate: only the requested member is decoded.
+      // The listing strips a leading "./" (readZipEntryInfos), so the filter
+      // compares normalized names while the lookup keeps the RAW key.
+      let key: string | null = null;
+      const one = unzipSync(raw, {
+        filter: (f) => {
+          if (f.name.replace(/^\.\//, "") !== name) return false;
+          key = f.name;
+          return true;
+        },
+      });
+      const data = key === null ? undefined : one[key];
       return data ? data.slice(0, maxBytes) : null;
     }
     const tar = fmt === "tar" ? raw : Bun.gunzipSync(raw);
+    // pax 'x' path overrides, same rule as walkTarEntries: the listing shows
+    // the pax name, so the preview must match it too
+    let paxPath: string | undefined;
     for (let off = 0; ; ) {
       const s = tarStep(tar, off);
       if (s.kind !== "entry") return null;
-      if (s.info.name === name && !s.info.isDir)
-        return tar.slice(s.dataOff, s.dataOff + Math.min(s.info.size ?? 0, maxBytes));
+      const type = tar[off + 156];
+      if (type === 0x78) {
+        paxPath = paxRecords(tar, s.dataOff, s.info.size ?? 0).get("path") ?? paxPath;
+      } else if (type !== 0x67) {
+        const n = paxPath === undefined ? s.info.name : paxPath.replace(/^\.\//, "");
+        if (n === name && !s.info.isDir) return tar.slice(s.dataOff, s.dataOff + Math.min(s.info.size ?? 0, maxBytes));
+        paxPath = undefined;
+      }
       off = s.nextOff;
     }
   } catch {

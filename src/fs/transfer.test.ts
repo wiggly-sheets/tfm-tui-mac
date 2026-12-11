@@ -250,6 +250,37 @@ describe("copyFileProgress", () => {
     expect(readdirSync(dir).filter((f) => f.includes(".tfm-part-"))).toEqual([]);
   });
 
+  test("no-hardlink fallback honours a mid-stream cancel instead of landing success", async () => {
+    // the fallback re-streams tmp to dest with no sink: a large copy on a
+    // hardlink-less filesystem (exFAT etc.) ran unpausable/uncancellable
+    // to completion and recorded success despite a mid-file cancel
+    const src = path.join(dir, "staged-cancel.bin");
+    const dest = path.join(dir, "cancelled.txt");
+    writeFileSync(src, "x".repeat(256 * 1024));
+    const unsupported = async (): Promise<void> => {
+      throw Object.assign(new Error("hardlinks unavailable"), { code: "ENOTSUP" });
+    };
+    let checkpoints = 0;
+    let cancelled = false;
+    const sink: TransferSink = {
+      checkpoint: async () => {
+        checkpoints++;
+        if (checkpoints > 1) {
+          cancelled = true;
+          throw new Error("cancelled");
+        }
+      },
+      paused: () => false,
+      cancelled: () => cancelled,
+      addBytes: () => {},
+      fileDone: () => {},
+      setStream: () => {},
+      clearStream: () => {},
+      repaint: () => {},
+    };
+    await expect(landCopiedFile(src, dest, unsupported, undefined, sink)).rejects.toThrow("cancelled");
+    expect(existsSync(dest)).toBe(false);
+  });
   test("failed copy leaves neither dest nor tmp orphan", async () => {
     const h = mkSink();
     await expect(copyFileProgress(path.join(dir, "missing-src"), path.join(dir, "nope.bin"), h.sink)).rejects.toThrow();

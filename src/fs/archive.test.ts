@@ -44,6 +44,10 @@ import {
   uniqueArchiveTarget,
   firstUnsafeMember,
 } from "./archive";
+import { makeArchiveOps } from "./archive-ops";
+import type { ResolveCollision } from "./collision";
+import type { FileOpsCtx } from "./fileops-types";
+import type { ProgressState } from "../lib/file-op-types";
 
 type FakeChild = EventEmitter & { stdout: PassThrough; stderr: PassThrough; kill: () => void; pid: number };
 
@@ -671,6 +675,55 @@ describe("readTarEntries", () => {
   });
 });
 
+describe("pax extended headers", () => {
+  // "<len> <key>=<value>\n", len counting the whole record
+  const paxRecord = (key: string, value: string): string => {
+    const body = ` ${key}=${value}\n`;
+    let len = body.length + 1;
+    while (`${len}`.length + body.length !== len) len = body.length + `${len}`.length;
+    return `${len}${body}`;
+  };
+  const header = (name: string, size: number, type: string): Uint8Array => {
+    const h = new Uint8Array(512);
+    h.set(new TextEncoder().encode(name), 0);
+    h.set(new TextEncoder().encode(size.toString(8).padStart(11, "0")), 124);
+    h.set(new TextEncoder().encode(type), 156);
+    h.set(new TextEncoder().encode("ustar"), 257);
+    return h;
+  };
+  const pad = (raw: Uint8Array): Uint8Array => {
+    const b = new Uint8Array(Math.ceil(raw.length / 512) * 512);
+    b.set(raw);
+    return b;
+  };
+
+  test("a pax path cannot hide an escaping member behind a harmless ustar name", async () => {
+    const rec = new TextEncoder().encode(paxRecord("path", "../../evil"));
+    const tar = Buffer.concat([
+      header("PaxHeaders/evil", rec.length, "x"),
+      pad(rec),
+      header("safe.txt", 2, "0"),
+      pad(new TextEncoder().encode("hi")),
+      new Uint8Array(1024),
+    ]);
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-pax-"));
+    try {
+      const f = path.join(dir, "a.tar");
+      writeFileSync(f, tar);
+      // the listing resolves the pax name over the ustar one...
+      expect(readTarEntries(tar)?.map((e) => e.name)).toEqual(["../../evil"]);
+      // ...so the pre-extract check refuses it (() => null forces the js lane)
+      expect(await firstUnsafeMember("tar", f, undefined, () => null)).toBe("unsafe member path ../../evil");
+      // an ordinary tar is unchanged
+      const plain = path.join(dir, "b.tar");
+      writeFileSync(plain, tarBytes());
+      expect(await firstUnsafeMember("tar", plain, undefined, () => null)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("readZipEntryInfos", () => {
   test("strips a leading ./ like the tar and spawn lanes", async () => {
     const { zipSync } = await import("fflate");
@@ -1129,6 +1182,53 @@ describe("js zip traversal guards", () => {
     }
   });
 
+  test("a link whose parent goes through an earlier link in the same pass is refused", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-sliplink2-"));
+    try {
+      const outside = path.join(dir, "outside");
+      mkdirSync(outside);
+      // a -> outside (a link INSIDE the stage), then a/b/c -> x: the lexical
+      // path of a/b/c is under the stage, but its nearest existing ancestor
+      // resolves to `outside`; mkdir must not create outside/b.
+      const { Zip, ZipDeflate } = await import("fflate");
+      const chunks: Uint8Array[] = [];
+      await new Promise<void>((resolve, reject) => {
+        const zip = new Zip((err, data, final) => {
+          if (err) {
+            reject(err);
+            return;
+          }
+          if (data.length) chunks.push(data);
+          if (final) resolve();
+        });
+        const linkTo = (name: string, target: string): void => {
+          const link = new ZipDeflate(name, { level: 6 });
+          link.os = 3;
+          // eslint-disable-next-line no-bitwise
+          link.attrs = (0o120777 << 16) >>> 0;
+          zip.add(link);
+          link.push(new TextEncoder().encode(target), true);
+        };
+        linkTo("a", outside);
+        linkTo("a/b/c", "x");
+        zip.end();
+      });
+      const arch = path.join(dir, "a.zip");
+      writeFileSync(arch, Buffer.concat(chunks));
+      const stage = path.join(dir, "stage");
+      mkdirSync(stage);
+      const e = await runArchiveTask({ op: "extract", fmt: "zip", file: arch, destDir: stage }, { which: none });
+      // the first link is inside the stage (its target is not resolved at
+      // creation); the second is skipped, which is the cross-lane warning
+      expect(e.code).toBe(1);
+      expect(lstatSync(path.join(stage, "a")).isSymbolicLink()).toBe(true);
+      // readdir, NOT existsSync: a link created through `a` would be DANGLING
+      expect(readdirSync(outside)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("non-UTF8 (latin1, no EFS flag) names extract with contents intact", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-slipenc-"));
     try {
@@ -1260,6 +1360,22 @@ describe("readArchiveEntry (preview reader)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("a ./-prefixed zip member is readable by its normalized listing name", async () => {
+    const { zipSync } = await import("fflate");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-entrydot-"));
+    try {
+      const bytes = zipSync({ "./a.txt": new TextEncoder().encode("hi") });
+      const arch = path.join(dir, "a.zip");
+      writeFileSync(arch, Buffer.from(bytes));
+      // the listing strips the "./" (readZipEntryInfos)...
+      expect(readZipEntryInfos(bytes)?.map((e) => e.name)).toEqual(["a.txt"]);
+      // ...so the preview reader must match the same normalized name
+      expect(await readArchiveEntry("zip", arch, "a.txt", { which: none })).toEqual(new TextEncoder().encode("hi"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("listArchiveContents / firstUnsafeMember (spawn lane)", () => {
@@ -1296,6 +1412,45 @@ describe("listArchiveContents / firstUnsafeMember (spawn lane)", () => {
     // cannot list cannot be refused honestly (the staging sweep is the backstop)
     const deadRun = async () => ({ code: 2, stdout: "", stderr: "bad" });
     expect(await firstUnsafeMember("zip", "x.zip", deadRun, whichUnzip)).toBeNull();
+  });
+});
+
+describe("listArchiveContents under 7-Zip aliases", () => {
+  // Homebrew's sevenzip installs ONLY 7zz; the listing guard used to accept the
+  // exact string "7z" and refused every alias
+  const which7zz = which("7zz");
+  const capturingRun =
+    (specs: Array<{ tool: string; args: string[] }>) =>
+    async (spec: { tool: string; args: string[] }, opts?: { onLine?: (l: string) => void }) => {
+      specs.push(spec);
+      opts?.onLine?.("2026-01-01 00:00:00 D.... 0 0 sub");
+      opts?.onLine?.("2026-01-01 00:00:00 ....A 5 3 a.txt");
+      return { code: 0, stdout: "", stderr: "" };
+    };
+
+  test("a 7z archive lists through 7zz", async () => {
+    const specs: Array<{ tool: string; args: string[] }> = [];
+    const list = await listArchiveContents("7z", "x.7z", capturingRun(specs), which7zz);
+    expect(list).toEqual([
+      { name: "sub", isDir: true, size: 0 },
+      { name: "a.txt", isDir: false, size: 5 },
+    ]);
+    expect(specs).toEqual([{ tool: "7zz", args: ["l", "-ba", "x.7z"] }]);
+  });
+
+  test("a zip with no unzip lists through 7zz instead of refusing", async () => {
+    const specs: Array<{ tool: string; args: string[] }> = [];
+    const list = await listArchiveContents("zip", "x.zip", capturingRun(specs), which7zz);
+    expect(list?.map((e) => e.name)).toEqual(["sub", "a.txt"]);
+    expect(specs).toEqual([{ tool: "7zz", args: ["l", "-ba", "x.zip"] }]);
+  });
+
+  test("ditto-only still refuses: it extracts but cannot list", async () => {
+    const specs: Array<{ tool: string; args: string[] }> = [];
+    const dittoOnly = (b: string) => (b === "ditto" ? "/usr/bin/ditto" : null);
+    const list = await listArchiveContents("zip", "x.zip", capturingRun(specs), dittoOnly, "darwin");
+    expect(list).toBeNull();
+    expect(specs).toEqual([]);
   });
 });
 
@@ -1473,5 +1628,112 @@ describe("darwin bsdtar", () => {
     });
     expect(canExtract("/x/a.zip", none, "darwin")).toBe(true); // js fallback covers zip regardless
     expect(canExtract("/x/a.zip", (b: string) => (b === "ditto" ? "/usr/bin/ditto" : null), "darwin")).toBe(true);
+  });
+});
+
+// A member that cannot land stays in its extraction stage, and the finally
+// block rm -rf's every stage whose phase is not "kept" — so a missing "kept"
+// silently deletes the extracted copy (the fsMove failure and the conflict
+// refusal must both set it).
+describe("extract stage retention", () => {
+  const makeExtractOps = (collision: ResolveCollision) => {
+    const calls: string[] = [];
+    const prog: ProgressState = {
+      active: false,
+      verb: "extracting",
+      doneFiles: 0,
+      totalFiles: 0,
+      bytes: 0,
+      totalBytes: 0,
+      paused: false,
+      cancelled: false,
+      currentRs: null,
+      toastUp: false,
+      processCancel: null,
+      processPause: null,
+    };
+    const ctx: FileOpsCtx = {
+      conflict: { resetPolicy: () => {}, policy: () => null, promptConflict: async () => "skip" },
+      prog,
+      paintProgress: () => {},
+      showProgressToast: () => {},
+      finishProgressToast: () => {},
+      pauseGate: async () => {},
+      pushUndoBatch: (label, units, redos) => calls.push(`undo:${label}:${units.length}:${redos.length}`),
+      renderAll: () => {},
+      notify: (msg, title, level) => calls.push(`notify:${title ?? ""}:${level ?? ""}:${msg}`),
+      home: os.homedir(),
+      refreshCutVisuals: () => {},
+      platform: "linux",
+      log: () => {},
+      runArchive: async (spec) => {
+        if (spec.args.includes("-C")) {
+          const stage = spec.args[spec.args.indexOf("-C") + 1];
+          if (stage) writeFileSync(path.join(stage, "foo"), "extracted");
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      listArchive: async () => 1,
+      archiveWhich: (bin) => (bin === "tar" || bin === "gzip" ? `/usr/bin/${bin}` : null),
+    };
+    const ops = makeArchiveOps({
+      ctx,
+      platform: "linux",
+      queue: { enqueue: async <T>(fn: () => Promise<T>) => fn() },
+      guardOp: (_noun, fn) => fn(),
+      vetoedByPlugin: () => false,
+      preScan: async () => ({ files: 0, bytes: 0, armed: false }),
+      finishOpSummary: (op, _noun, _successText, msg) => calls.push(`summary:${op}:${msg}`),
+      collision,
+      sudoGate: () => async () => false,
+    });
+    return { ops, calls };
+  };
+
+  const seed = (): { dir: string; destDir: string; archive: string } => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-stagekeep-"));
+    const destDir = path.join(dir, "dest");
+    mkdirSync(destDir);
+    const archive = path.join(dir, "a.tar.gz");
+    writeFileSync(archive, "not-really");
+    return { dir, destDir, archive };
+  };
+
+  test("a failed conflict keeps the stage instead of deleting the extracted copy", async () => {
+    const { dir, destDir, archive } = seed();
+    try {
+      writeFileSync(path.join(destDir, "foo"), "old");
+      const { ops, calls } = makeExtractOps(async () => ({ kind: "failed", why: "stash refused" }));
+      await ops.extractArchive([archive], destDir);
+      // the existing target is untouched...
+      expect(readFileSync(path.join(destDir, "foo"), "utf8")).toBe("old");
+      // ...and the extracted copy survives in a KEPT stage (never rm -rf'd)
+      const kept = readdirSync(destDir).filter((n) => n.startsWith(".tfm-extract-kept-"));
+      expect(kept.length).toBe(1);
+      expect(readFileSync(path.join(destDir, kept[0]!, "foo"), "utf8")).toBe("extracted");
+      expect(calls.some((c) => c.includes("kept foo at"))).toBe(true);
+      // nothing landed: no undo batch for an empty move
+      expect(calls.some((c) => c.startsWith("undo:"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the success path still lands the member and sweeps the stage", async () => {
+    const { dir, destDir, archive } = seed();
+    try {
+      writeFileSync(path.join(destDir, "foo"), "old");
+      const { ops } = makeExtractOps(async () => ({
+        kind: "proceed",
+        target: path.join(destDir, "foo (copy)"),
+        replaced: false,
+        sudo: false,
+      }));
+      await ops.extractArchive([archive], destDir);
+      expect(readdirSync(destDir).sort()).toEqual(["foo", "foo (copy)"]);
+      expect(readFileSync(path.join(destDir, "foo (copy)"), "utf8")).toBe("extracted");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

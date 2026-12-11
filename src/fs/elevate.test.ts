@@ -51,6 +51,30 @@ describe("sudo argv", () => {
     expect(r.status).toBeNull();
     expect(r.stderr).toMatch(/not found/i);
   });
+
+  test.skipIf(!Bun.which("sleep"))("cancel ends stdin, then SIGKILLs a hung child that ignores EOF", async () => {
+    // sleep stands in for the sudo -n shape (stdin ignored): ending stdin
+    // alone leaves it sleeping until Bun's 30s timeout — only the kill stops it
+    const box: { cancel: (() => void) | null } = { cancel: null };
+    const started = runSudo(["sleep", "30"], {
+      stdin: "pw",
+      timeoutMs: 30_000,
+      onCancel: (c) => {
+        box.cancel = c;
+      },
+    });
+    // registration is synchronous, spawn follows it — give spawn a tick so
+    // the mutable proc binding is populated before cancel reads it
+    await Bun.sleep(50);
+    expect(box.cancel).not.toBeNull();
+    box.cancel?.();
+    const outcome = await Promise.race([
+      started.then(() => "done" as const),
+      Bun.sleep(2000).then(() => "timeout" as const),
+    ]);
+    expect(outcome).toBe("done");
+    expect((await started).status).not.toBe(0);
+  });
 });
 
 describe("ensureSudoAuth", () => {

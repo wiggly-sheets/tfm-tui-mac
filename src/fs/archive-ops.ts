@@ -268,11 +268,16 @@ export const makeArchiveOps = (deps: ArchiveOpsDeps) => {
           continue;
         }
         // zip-slip preflight: a tool handed `../evil` writes it relative to the
-        // staging dir, i.e. OUTSIDE it — and the snapshot sweep below only
-        // covers destDir and its parent. An archive holding an absolute, `..`
-        // or escaping-symlink member is refused before any tool runs: nothing
-        // from a hostile member list is trusted. Unlistable archives pass here
-        // (the js lane and the staging sweep stay the backstop).
+        // staging dir, i.e. OUTSIDE it. Member NAMES (absolute, drive-letter,
+        // `..`) are refused before any tool runs on every listable lane. An
+        // escaping symlink is refused preflight only where the listing carries
+        // its target (the in-process tar header walk): spawn-lane listings
+        // (tar -t, unzip -Z1, 7z l) print bare names, so there
+        // sanitizeStagedLinks cuts the link AFTER the tool and the snapshot
+        // sweep (destDir and its parent only) is the containment backstop.
+        // Unlistable archives pass here. Residual risk: a tool that writes
+        // THROUGH a staged link while extracting can escape to paths the sweep
+        // never watches.
         const unsafe = await firstUnsafeMember(fmt, file, runArchive, archiveWhich, platform);
         if (unsafe) {
           failed++;
@@ -376,6 +381,11 @@ export const makeArchiveOps = (deps: ArchiveOpsDeps) => {
             if (c.kind === "failed") {
               failWhy.add(c.why);
               failed++;
+              // the member is STILL in the stage (the conflict refused the
+              // overwrite before any move): keep the stage, like the fsMove
+              // catch below, or the finally block deletes the user's data
+              stage.remaining.push(name);
+              stage.phase = "kept";
               continue;
             }
             target = c.target;

@@ -1,5 +1,5 @@
 import type { Stats } from "node:fs";
-import { chmodSync, mkdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { lstat, readdir, readlink } from "node:fs/promises";
 import path from "node:path";
 import { errMessage } from "../lib/uiutil";
@@ -311,6 +311,20 @@ const jsZipExtract = async (file: string, destDir: string, opts: ArchiveRunOpts)
     // member): counted, not silent, because the spawn lane exits >=1 on them.
     // A write that FAILS (ENOSPC/EACCES) is not a skip — it escapes to the
     // outer catch as code 2, so a partial extraction never reads as success.
+
+    // real path of the nearest EXISTING ancestor of p (p itself when it
+    // exists), or null when even the root cannot be resolved
+    const nearestRealAncestor = (p: string): string | null => {
+      for (let probe = p; ; probe = path.dirname(probe)) {
+        try {
+          return realpathSync(probe);
+        } catch {
+          if (probe === path.dirname(probe)) return null;
+        }
+      }
+    };
+    const realUnder = (realBase: string, p: string): boolean =>
+      p === realBase || p.startsWith(`${realBase}${path.sep}`);
     let skipped = 0;
     const writeOne = (e: (typeof entries)[number]): boolean => {
       // empty names and escapes never touch disk: skip, don't fail (spawn
@@ -352,8 +366,28 @@ const jsZipExtract = async (file: string, destDir: string, opts: ArchiveRunOpts)
       // unsafe target or undecodable member: refused before touching disk
       if (!dest || (dest !== base && !dest.startsWith(`${base}${path.sep}`)) || !data) skipped++;
       else {
-        mkdirSync(path.dirname(dest), { recursive: true });
-        symlinkSync(Buffer.from(data).toString("utf8"), dest);
+        const parent = path.dirname(dest);
+        // an earlier link in this pass (a -> /outside) would be followed by
+        // mkdir: refuse when the nearest EXISTING ancestor resolves outside,
+        // before anything is created
+        let realBase: string | null = null;
+        let ancestor: string | null = null;
+        try {
+          realBase = realpathSync(base);
+          ancestor = nearestRealAncestor(parent);
+        } catch {}
+        if (realBase === null || ancestor === null || !realUnder(realBase, ancestor)) skipped++;
+        else {
+          mkdirSync(parent, { recursive: true });
+          // defense in depth: the parent we just made must still resolve inside
+          let realParent: string | null = null;
+          try {
+            realParent = realpathSync(parent);
+          } catch {}
+          if (realParent !== null && realUnder(realBase, realParent))
+            symlinkSync(Buffer.from(data).toString("utf8"), dest);
+          else skipped++;
+        }
       }
       opts.onLine?.(e.name);
     }

@@ -490,11 +490,13 @@ export const makeTrashOps = (sink: TrashOpsSink, platform: string = process.plat
         const summary = `Empty cancelled · ${n} of ${total} removed`;
         sink.notify(summary, "empty cancelled", "info");
         dp?.finish("✗ Delete cancelled");
+        emit("empty", []);
         return;
       }
       if (failed > 0) {
         dp?.finish("✗ Delete failed");
         sink.notify(`Emptied ${n} of ${total} · ${failSuffix(failed, failWhy)}`, "empty failed", "error");
+        emit("empty", []);
         return;
       }
       dp?.finish(`✓ Emptied ${n}`);

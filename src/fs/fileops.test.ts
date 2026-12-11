@@ -665,6 +665,28 @@ describe("runTransfer: self-drop and orphan-sweep guards", () => {
     expect(readFileSync(src, "utf8")).toBe("A");
   });
 
+  test("a symlinked destination dir is the same spot, not a replace that trashes the source", async () => {
+    // path.resolve is LEXICAL: /tmp vs /private/tmp (everyday on macOS) spell
+    // one file two ways, so the target looked like a conflict and "Replace"
+    // trashed the SOURCE before the copy failed ENOENT. Real identity makes it
+    // the paste-in-place copy branch.
+    const h = makeHarness({
+      conflict: { resetPolicy: () => {}, policy: () => null, promptConflict: async () => "replace" as const },
+    });
+    const real = path.join(ROOT, "alias-real");
+    const alias = path.join(ROOT, "alias-link");
+    mkdirSync(real, { recursive: true });
+    symlinkSync(real, alias);
+    const src = path.join(real, "self.txt");
+    W(src, "A");
+
+    await h.ops.runTransfer("copy", alias, [src], "paste");
+
+    expect(h.calls).not.toContain("conflict:prompt");
+    expect(readFileSync(src, "utf8")).toBe("A");
+    expect(readFileSync(path.join(real, "self (copy).txt"), "utf8")).toBe("A");
+  });
+
   // pid-free sweep: the sweep only deletes debris whose owner is gone (a live
   // pid may be another tfm instance copying into the same dir)
   const deadPid = (): number => {

@@ -3,9 +3,9 @@
 // (the system-clipboard bridge): this owns the in-process pending state and
 // delegates the actual transfer to the caller's runTransfer. ---
 import path from "node:path";
-import { isInTrashFiles, isWithinOrEqual } from "./fsutil";
+import { isInTrashFiles, isReallyWithinOrEqual } from "./fsutil";
 import { publishPathsToSystemClipboard, readCopiedFilesFromSystemClipboard } from "./clipboard";
-import type { ClipItem } from "../input/grid-input";
+import type { ClipItem } from "../lib/file-op-types";
 
 export type FileOpsClipboardState = { mode: "copy" | "cut"; items: ClipItem[] } | null;
 
@@ -100,7 +100,7 @@ export const makeFileOpsClipboard = (deps: FileOpsClipboardDeps) => {
       deps.notify("Can't move into Trash", "move", "error");
       return;
     }
-    const srcs = items.filter((it) => !(it.isDir && isWithinOrEqual(destDir, it.path))).map((it) => it.path);
+    const srcs = items.filter((it) => !(it.isDir && isReallyWithinOrEqual(destDir, it.path))).map((it) => it.path);
     // everything filtered out = drop onto itself — say so instead of
     // reporting a confusing "Moved 0 items" via runTransfer
     if (!srcs.length) {
@@ -109,7 +109,7 @@ export const makeFileOpsClipboard = (deps: FileOpsClipboardDeps) => {
     }
     deps.log(
       `moveInto dest=${destDir} in=${items.length} out=${srcs.length} dropped=[${items
-        .filter((it) => it.isDir && isWithinOrEqual(destDir, it.path))
+        .filter((it) => it.isDir && isReallyWithinOrEqual(destDir, it.path))
         .map((it) => it.path.split("/").pop())
         .join(",")}]`,
     );

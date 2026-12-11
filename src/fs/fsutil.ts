@@ -1,5 +1,5 @@
 import { chmod, cp, mkdir, rename as fsRename, rm, writeFile, open } from "node:fs/promises";
-import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToUri } from "./uri";
@@ -163,13 +163,44 @@ export const isInTrashFiles = (p: string, platform: string = process.platform): 
   }
 };
 
-// is `inner` the same path as `outer` or anywhere inside it? Ancestor
-// relationship for self-drop guards (copying a folder into itself/its own
-// subtree recurses unboundedly) — shared by runTransfer and moveInto.
+// Physical location of a path: the real path of its nearest EXISTING ancestor
+// plus the not-yet-created suffix resolved lexically. A plain resolve() would
+// miss a symlinked ancestor (a destination link pointing into the source).
+const realLocation = (p: string): string => {
+  const abs = path.resolve(p);
+  const rest: string[] = [];
+  for (let probe = abs; ; probe = path.dirname(probe)) {
+    try {
+      return path.join(realpathSync(probe), ...rest.reverse());
+    } catch {
+      if (probe === path.dirname(probe)) return abs; // root unresolvable: lexical
+      rest.push(path.basename(probe));
+    }
+  }
+};
+
+// is `inner` the same path as `outer` or anywhere inside it? LEXICAL
+// ancestor check on resolved strings, for classification where a cheap answer
+// matters (network-mount roots, `~` labels). Self-drop guards must use
+// isReallyWithinOrEqual instead: a symlinked destination escapes this one.
 export const isWithinOrEqual = (inner: string, outer: string): boolean => {
   try {
     const i = path.resolve(inner);
     const o = path.resolve(outer);
+    return i === o || i.startsWith(o + path.sep);
+  } catch {
+    return false;
+  }
+};
+
+// Self-drop guard variant: compares REAL locations, not resolved strings, so
+// a symlinked destination that points into the source still counts as inside
+// it (copying a folder into itself recurses unboundedly). Statting is fine
+// here (explicit paste/move), unlike the per-watcher-sync lexical checks.
+export const isReallyWithinOrEqual = (inner: string, outer: string): boolean => {
+  try {
+    const i = realLocation(inner);
+    const o = realLocation(outer);
     return i === o || i.startsWith(o + path.sep);
   } catch {
     return false;
