@@ -38,6 +38,11 @@ describe("configPath", () => {
     expect(configPath()).toBe(path.join(dir, "xdg", "tfm", "config.toml"));
   });
 
+  test("empty $XDG_CONFIG_HOME means unset", () => {
+    process.env.XDG_CONFIG_HOME = "";
+    expect(configPath()).toBe(path.join(os.homedir(), ".config", "tfm", "config.toml"));
+  });
+
   test("falls back to ~/.config/tfm/config.toml", () => {
     expect(configPath()).toBe(path.join(os.homedir(), ".config", "tfm", "config.toml"));
   });

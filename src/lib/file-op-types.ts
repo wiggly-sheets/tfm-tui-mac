@@ -8,6 +8,10 @@ import type { ReadStream } from "node:fs";
 
 export type ConflictChoice = "replace" | "keepBoth" | "skip";
 
+// one clipboard/drag payload member: a path plus whether it is a directory.
+// Lives here (a leaf) so fs and dnd never import it through ui (grid-input).
+export type ClipItem = { path: string; isDir: boolean };
+
 export type ProgressState = {
   active: boolean;
   verb: string;

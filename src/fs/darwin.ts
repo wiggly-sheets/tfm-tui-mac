@@ -501,9 +501,11 @@ export const parseDarwinPosixList = (out: string): string[] => {
     if (p.startsWith("/") && !found.includes(p)) found.push(p);
   }
   // HFS paths: "file Macintosh HD:path:to:file" → convert to POSIX
-  for (const m of out.matchAll(/file\s+([^,\n]+)/g)) {
+  for (const m of out.matchAll(/(?:^|["{])\s*file\s+([^"\n,]+)/gm)) {
     const hfs = (m[1] ?? "").trim();
-    if (!hfs) continue;
+    // anchored above + colon/no-slash here: the "file " inside a POSIX path
+    // (/Users/me/file notes.txt) is neither, and a bare token has no ":"
+    if (!hfs?.includes(":") || hfs.includes("/")) continue;
     // HFS to POSIX: replace : with /, prepend /Volumes or handle boot volume
     const posix = hfsToPosix(hfs);
     if (posix && !found.includes(posix)) found.push(posix);
@@ -513,15 +515,15 @@ export const parseDarwinPosixList = (out: string): string[] => {
 
 // HFS path (Macintosh HD:Users:name:file) → POSIX. The boot volume name is
 // not knowable here, so a name guess that turned a volume called "HD2" into
-// /Users/... (a wrong file copied) is gone. A single bare volume name is the
-// root (best-effort); a named volume always lands under /Volumes/<name> and
+// /Users/... (a wrong file copied) is gone. A single bare token yields ""
+// (never a synthesized root); a named volume with a remainder always lands
+// under /Volumes/<name> and
 // fails the existence check when it is actually the boot volume, instead of
 // resolving to the wrong file.
 const hfsToPosix = (hfs: string): string => {
   const parts = hfs.split(":").filter(Boolean);
-  if (!parts.length) return "";
-  // a bare volume name is the boot volume's root
-  if (parts.length === 1) return "/";
+  // a bare single token is not a path — never synthesize "/" from it
+  if (parts.length < 2) return "";
   const vol = parts[0];
   if (!vol) return "";
   const rest = parts.slice(1).join("/");

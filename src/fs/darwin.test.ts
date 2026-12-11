@@ -23,6 +23,7 @@ import {
   mdlsTagsArgs,
   mergeTagChange,
   openerBin,
+  parseDarwinPosixList,
   parseDiskutilListPlist,
   parseMdlsTags,
   parseMountTable,
@@ -275,6 +276,16 @@ describe("clipboard", () => {
     expect(hasFinderFileRefs("string, 12")).toBe(false);
     expect(posixPathOfClipboardArgs()).toEqual(["-e", "POSIX path of (the clipboard)"]);
     expect(pbpasteFileUrlArgs()).toEqual(["-Prefer", "public.file-url"]);
+  });
+  test("POSIX path containing 'file ' yields only itself (no synthesized '/')", () => {
+    expect(parseDarwinPosixList("/Users/me/file notes.txt")).toEqual(["/Users/me/file notes.txt"]);
+    expect(parseDarwinPosixList('"/Users/me/file notes.txt"')).toEqual(["/Users/me/file notes.txt"]);
+  });
+  test("real HFS lane converts; a bare volume token synthesizes nothing", () => {
+    expect(parseDarwinPosixList("file Macintosh HD:Users:name:file.txt")).toEqual([
+      "/Volumes/Macintosh HD/Users/name/file.txt",
+    ]);
+    expect(parseDarwinPosixList("file Macintosh HD")).toEqual([]);
   });
 });
 

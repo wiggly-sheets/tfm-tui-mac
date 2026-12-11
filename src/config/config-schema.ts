@@ -1965,9 +1965,10 @@ export function parseConfigDoc(doc: unknown): Config {
     if (raw["sidebar-title"] === true) cfg.ui.sidebarTitle = "tfm";
     else if (raw["sidebar-title"] === false) cfg.ui.sidebarTitle = "none";
     // the first enum spelling (opaque/transparent) never shipped a release but
-    // may sit in a hand-edited config — alias it instead of dropping to default
-    else if (raw["transparent-bg"] === "opaque") cfg.ui.transparentBg = "off";
-    else if (raw["transparent-bg"] === "transparent") cfg.ui.transparentBg = "on";
+    // may sit in a hand-edited config — alias it instead of dropping to default.
+    // Independent of the sidebar-title branches above: one config can carry both.
+    if (raw["transparent-bg"] === "opaque") cfg.ui.transparentBg = "off";
+    if (raw["transparent-bg"] === "transparent") cfg.ui.transparentBg = "on";
   }
   return cfg;
 }

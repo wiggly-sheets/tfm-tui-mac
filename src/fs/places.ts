@@ -6,6 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { fileUriToPath, pathToUri } from "./uri";
 import { trashFilesDir } from "./fsutil";
+import { envOr } from "../lib/env";
 import { parseServerInput, warmNetworkMountCache } from "./network";
 import { darwinMountEntries, diskutilBin, isDarwin, parseDiskutilListPlist, parseMountTable } from "./darwin";
 import { listNetworkMounts, normUri, type NetworkMount } from "./netmount";
@@ -73,13 +74,14 @@ export const loadSystemPlaces = async (): Promise<SystemPlaces> => {
   // one wedged diskutil/lsblk does not empty the Devices section
   sysMounts = mounts ?? sysMounts;
   sysNetwork = network;
-  // sliced copies: a caller mutating its snapshot must never corrupt the
-  // module globals the no-arg readers (loadedSystemPlaces/isBookmarked) use
+  // copied one level deep: fresh arrays AND fresh elements (every entry is a
+  // flat plain object), so a caller mutating its snapshot must never corrupt
+  // the module globals the no-arg readers (loadedSystemPlaces/isBookmarked) use
   const snapshot: SystemPlaces = {
-    userDirs: [...sysUserDirs],
-    bookmarks: [...sysBookmarks],
-    mounts: [...sysMounts],
-    network: [...sysNetwork],
+    userDirs: sysUserDirs.map((d) => ({ ...d })),
+    bookmarks: sysBookmarks.map((b) => ({ ...b })),
+    mounts: sysMounts.map((m) => ({ ...m })),
+    network: sysNetwork.map((n) => ({ ...n })),
   };
   // The Trash row shows as soon as [ui] sidebar-show-trash is on, even before
   // the first item is trashed — make sure its FILES dir exists so the view is
@@ -91,7 +93,7 @@ export const loadSystemPlaces = async (): Promise<SystemPlaces> => {
   return snapshot;
 };
 
-const xdgUserDirsFile = () => path.join(process.env.XDG_CONFIG_HOME ?? path.join(home, ".config"), "user-dirs.dirs");
+const xdgUserDirsFile = () => path.join(envOr("XDG_CONFIG_HOME", path.join(home, ".config")), "user-dirs.dirs");
 
 const XDG_LABELS: Record<string, string> = {
   XDG_DESKTOP_DIR: "Desktop",
@@ -196,7 +198,7 @@ async function readBookmarks(): Promise<BookmarkEntry[]> {
 
 // --- GTK bookmark toggle (properties dialog; folders only, nautilus-compatible) ---
 const gtkBookmarksFile = (): string =>
-  path.join(process.env.XDG_CONFIG_HOME ?? path.join(home, ".config"), "gtk-3.0", "bookmarks");
+  path.join(envOr("XDG_CONFIG_HOME", path.join(home, ".config")), "gtk-3.0", "bookmarks");
 
 // Without an explicit snapshot this reads the module-level last-loaded
 // bookmarks (sysBookmarks, updated by loadSystemPlaces) — the properties
@@ -349,11 +351,13 @@ export type SystemPlaces = {
   network: NetworkMount[];
 };
 
+// same one-level copy contract as the loadSystemPlaces() snapshot: callers
+// own what they get, elements included
 export const loadedSystemPlaces = (): SystemPlaces => ({
-  userDirs: [...sysUserDirs],
-  bookmarks: [...sysBookmarks],
-  mounts: [...sysMounts],
-  network: [...sysNetwork],
+  userDirs: sysUserDirs.map((d) => ({ ...d })),
+  bookmarks: sysBookmarks.map((b) => ({ ...b })),
+  mounts: sysMounts.map((m) => ({ ...m })),
+  network: sysNetwork.map((n) => ({ ...n })),
 });
 
 export function buildSections(vis: SidebarVisibility = {}, sys: SystemPlaces = loadedSystemPlaces()): SidebarSection[] {

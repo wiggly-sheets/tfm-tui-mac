@@ -103,6 +103,14 @@ describe("parseConfigDoc", () => {
     expect(parseConfigDoc({ ui: { "transparent-bg": "transparent" } }).ui.transparentBg).toBe("on");
   });
 
+  test("first enum spelling aliases even when sidebar-title is also set", () => {
+    // the aliases used to hang off the sidebar-title else-if chain, so a bool
+    // sidebar-title silently swallowed them
+    const cfg = parseConfigDoc({ ui: { "transparent-bg": "transparent", "sidebar-title": true } });
+    expect(cfg.ui.transparentBg).toBe("on");
+    expect(cfg.ui.sidebarTitle).toBe("tfm");
+  });
+
   test("icons defaults to opaque, parses the mode enum", () => {
     expect(parseConfigDoc(undefined).ui.icons).toBe("opaque");
     expect(parseConfigDoc({ ui: { icons: "transparent" } }).ui.icons).toBe("transparent");

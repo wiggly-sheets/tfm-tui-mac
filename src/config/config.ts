@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { parse } from "smol-toml";
 import { atomicWriteFile } from "../lib/atomic-write";
+import { envOr } from "../lib/env";
 import { parseConfigDoc, serializeConfig, type Config } from "./config-schema";
 
 export { defaultConfig } from "./config-schema";
@@ -14,7 +15,7 @@ export type { Config, Theme, UiConfig, IconMode, IconStyle } from "./config-sche
 
 export function configPath(): string {
   if (process.env.TFM_CONFIG) return process.env.TFM_CONFIG;
-  const base = process.env.XDG_CONFIG_HOME ?? path.join(os.homedir(), ".config");
+  const base = envOr("XDG_CONFIG_HOME", path.join(os.homedir(), ".config"));
   return path.join(base, "tfm", "config.toml");
 }
 

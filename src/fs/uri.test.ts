@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import os from "node:os";
 import path from "node:path";
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import {
   RECENT_URI,
   STARRED_URI,
@@ -38,6 +38,22 @@ describe("xdg homes", () => {
       process.env.XDG_STATE_HOME = "/tmp/opencode/xdg-state";
       expect(xdgDataHome()).toBe("/tmp/opencode/xdg-data");
       expect(xdgStateHome()).toBe("/tmp/opencode/xdg-state");
+    } finally {
+      if (oldData === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = oldData;
+      if (oldState === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = oldState;
+    }
+  });
+
+  test("treat empty env as unset (XDG spec)", () => {
+    const oldData = process.env.XDG_DATA_HOME;
+    const oldState = process.env.XDG_STATE_HOME;
+    try {
+      process.env.XDG_DATA_HOME = "";
+      process.env.XDG_STATE_HOME = "";
+      expect(xdgDataHome()).toBe(path.join(os.homedir(), ".local/share"));
+      expect(xdgStateHome()).toBe(path.join(os.homedir(), ".local/state"));
     } finally {
       if (oldData === undefined) delete process.env.XDG_DATA_HOME;
       else process.env.XDG_DATA_HOME = oldData;
@@ -138,6 +154,34 @@ describe("fileUriToPath", () => {
 
   test("swallows malformed percent escapes (returns the raw slice)", () => {
     expect(fileUriToPath("file:///tmp/%zz.txt")).toBe("/tmp/%zz.txt");
+  });
+
+  test("accepts an in-root name starting with .. (..notes is not traversal)", () => {
+    expect(fileUriToPath("file:///tmp/..notes", "/tmp")).toBe("/tmp/..notes");
+    expect(fileUriToPath("file:///tmp/..notes/file.txt", "/tmp")).toBe("/tmp/..notes/file.txt");
+  });
+
+  test("bounds a symlinked root by its realpath, whatever spelling the URI uses", () => {
+    const realDir = mkdtempSync(path.join(home, "tfm-uri-real-"));
+    const alias = path.join(home, `tfm-uri-alias-${Date.now()}`);
+    const outside = path.join(home, `tfm-uri-out-${Date.now() + 1}`);
+    try {
+      const inside = path.join(realDir, "inner.txt");
+      writeFileSync(inside, "x");
+      writeFileSync(outside, "x");
+      symlinkSync(realDir, alias);
+      // existing in-root file via the alias spelling and via the real spelling
+      expect(fileUriToPath(`file://${path.join(alias, "inner.txt")}`, alias)).toBe(path.join(alias, "inner.txt"));
+      expect(fileUriToPath(`file://${inside}`, alias)).toBe(inside);
+      // a symlink inside the root pointing OUT is still rejected under the alias root
+      const escapeLink = path.join(realDir, "escape");
+      symlinkSync(outside, escapeLink);
+      expect(fileUriToPath(`file://${escapeLink}`, alias)).toBeNull();
+    } finally {
+      rmSync(alias, { force: true });
+      rmSync(outside, { force: true });
+      rmSync(realDir, { recursive: true, force: true });
+    }
   });
 
   test("an explicit root bounds the result", () => {

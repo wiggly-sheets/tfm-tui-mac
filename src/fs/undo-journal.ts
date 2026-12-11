@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { MAX_UNDO_BATCHES, type UndoBatchData, type UndoStep } from "../app/undo";
 import { swallow } from "../app/log";
+import { envOr } from "../lib/env";
 
 // --- Undo journal persistence: the journalable tail of the undo stack as
 // JSON, next to session.json. Writes are synchronous + atomic (tmp+rename)
@@ -14,7 +15,7 @@ import { swallow } from "../app/log";
 export const UNDO_JOURNAL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export const undoJournalFile = (): string =>
-  path.join(process.env.XDG_STATE_HOME ?? path.join(os.homedir(), ".local/state"), "tfm", "undo-journal.json");
+  path.join(envOr("XDG_STATE_HOME", path.join(os.homedir(), ".local/state")), "tfm", "undo-journal.json");
 
 const isStep = (v: unknown): v is UndoStep => {
   if (typeof v !== "object" || v === null) return false;

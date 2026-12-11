@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -85,6 +85,26 @@ describe("loadSystemPlaces + buildSections", () => {
     }
   });
 
+  test("empty $XDG_CONFIG_HOME means unset, never the cwd-relative file", async () => {
+    // only the old `?? ""` behavior would read ./user-dirs.dirs from the cwd
+    const root = mkdtempSync(path.join(os.tmpdir(), "tfm-places-empty-"));
+    const docs = path.join(root, "docs");
+    mkdirSync(docs, { recursive: true });
+    writeFileSync(path.join(root, "user-dirs.dirs"), `XDG_DOCUMENTS_DIR="${docs}"\n`);
+    const oldCwd = process.cwd();
+    process.env.XDG_CONFIG_HOME = "";
+    process.env.XDG_DATA_HOME = path.join(root, "data");
+    try {
+      process.chdir(root);
+      await loadSystemPlaces();
+      const flat = buildSections().flatMap((s) => s.places);
+      expect(flat.some((p) => p.path === docs)).toBe(false);
+    } finally {
+      process.chdir(oldCwd);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("missing config dir yields empty groups without throwing", async () => {
     process.env.XDG_CONFIG_HOME = path.join(os.tmpdir(), `tfm-places-nonexistent-${process.pid}`);
     await loadSystemPlaces();
@@ -113,6 +133,28 @@ describe("snapshot isolation", () => {
       // and mutating a loadedSystemPlaces() copy is equally inert
       loaded.mounts.push({ label: "Bogus", target: "/bogus", removable: false, device: "/dev/bogus" });
       expect(loadedSystemPlaces().mounts.some((m) => m.target === "/bogus")).toBe(false);
+    } finally {
+      rmSync(tmp.root, { recursive: true, force: true });
+    }
+  });
+
+  test("mutating a snapshot element cannot corrupt the module globals", async () => {
+    const tmp = mkdtempAndDirs();
+    try {
+      process.env.XDG_CONFIG_HOME = tmp.configHome;
+      const snap = await loadSystemPlaces();
+      const dirPath = snap.userDirs[0]!.p;
+      const markPath = snap.bookmarks[0]!.p;
+      snap.userDirs[0]!.p = "/bogus";
+      snap.bookmarks[0]!.p = "/bogus";
+      const loaded = loadedSystemPlaces();
+      expect(loaded.userDirs[0]!.p).toBe(dirPath);
+      expect(loaded.bookmarks[0]!.p).toBe(markPath);
+      // the isBookmarked no-arg fallback still reads the untouched globals
+      expect(isBookmarked(markPath)).toBe(true);
+      // loadedSystemPlaces() copies elements too, not just the arrays
+      loaded.userDirs[0]!.p = "/bogus-again";
+      expect(loadedSystemPlaces().userDirs[0]!.p).toBe(dirPath);
     } finally {
       rmSync(tmp.root, { recursive: true, force: true });
     }

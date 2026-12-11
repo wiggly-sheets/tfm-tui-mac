@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } 
 import { mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { envOr } from "../lib/env";
 import { RECENT_URI, STARRED_URI, isVirtualUri } from "./uri";
 import { atomicWriteFile } from "./fsutil";
 import type { Tab } from "../app/tabs";
@@ -26,7 +27,7 @@ import { paneIdOf, type PaneId } from "../app/layout";
 // value is a user-controlled write target — trusted by design, not a
 // privilege boundary. The same applies to TFM_DEBUG_LOG / TFM_CWD_FILE below.
 export const sessionFile = (): string =>
-  path.join(process.env.XDG_STATE_HOME ?? path.join(os.homedir(), ".local/state"), "tfm", "session.json");
+  path.join(envOr("XDG_STATE_HOME", path.join(os.homedir(), ".local/state")), "tfm", "session.json");
 
 export type PaneTabs = { tabs: Tab[]; activeTab: number };
 // One pane in the document. `id` names its layout leaf; a caller still holding

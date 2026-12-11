@@ -32,6 +32,11 @@ const batch = (over: Partial<UndoBatchData> = {}): UndoBatchData => ({
 });
 
 describe("undo journal file", () => {
+  test("empty $XDG_STATE_HOME means unset, never cwd-relative", () => {
+    process.env.XDG_STATE_HOME = "";
+    expect(undoJournalFile()).toBe(path.join(os.homedir(), ".local/state", "tfm", "undo-journal.json"));
+  });
+
   test("round-trips batches through XDG_STATE_HOME", async () => {
     const root = sandbox();
     try {

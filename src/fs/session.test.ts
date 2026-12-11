@@ -28,6 +28,11 @@ describe("sessionFile", () => {
     delete process.env.XDG_STATE_HOME;
     expect(sessionFile()).toBe(path.join(os.homedir(), ".local/state/tfm", "session.json"));
   });
+
+  test("empty $XDG_STATE_HOME means unset, never cwd-relative", () => {
+    process.env.XDG_STATE_HOME = "";
+    expect(sessionFile()).toBe(path.join(os.homedir(), ".local/state/tfm", "session.json"));
+  });
 });
 
 describe("saveSession", () => {

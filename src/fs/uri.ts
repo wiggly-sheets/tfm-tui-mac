@@ -1,6 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { realpathSync } from "node:fs";
+import { envOr } from "../lib/env";
 
 // --- Pure path/URI/XDG primitives shared by the sidebar places, recent/starred
 // registries and the clipboard bridge. No state, no UI. ---
@@ -16,9 +17,9 @@ export const isArchiveUri = (p: string): boolean => p.startsWith(ARCHIVE_URI);
 
 export const isVirtualUri = (p: string): boolean => p === RECENT_URI || p === STARRED_URI || isArchiveUri(p);
 
-export const xdgDataHome = (): string => process.env.XDG_DATA_HOME ?? path.join(os.homedir(), ".local/share");
+export const xdgDataHome = (): string => envOr("XDG_DATA_HOME", path.join(os.homedir(), ".local/share"));
 
-export const xdgStateHome = (): string => process.env.XDG_STATE_HOME ?? path.join(os.homedir(), ".local/state");
+export const xdgStateHome = (): string => envOr("XDG_STATE_HOME", path.join(os.homedir(), ".local/state"));
 
 // XBEL timestamps are ISO-8601; Date.parse handles them
 export const parseIso = (s: string): number => {
@@ -31,11 +32,16 @@ export const parseIso = (s: string): number => {
 // slash and swallows malformed percent escapes instead of dropping the line.
 //
 // A remote drop can carry file:///../../../etc/shadow: decode alone yields
-// /../../../etc/shadow and the caller copies it into cwd. So the result is
-// resolved against `root` (default $HOME) and must stay inside it — a path
-// that escapes via ../ or a symlink that points outside root is rejected.
-// `root` is normalized so a trailing-slash or symlinked root still bounds the
-// check; callers that already know their own root pass it explicitly.
+// /../../../etc/shadow and the caller copies it into cwd. So any `..` segment
+// is rejected before resolving. `root` is OPTIONAL: only a caller that passes
+// it gets the extra containment check (lexically AND against symlinks that
+// point outside it) — no production caller does, because a dropped path may
+// legitimately live anywhere. `root` is normalized so a trailing-slash or
+// symlinked root still bounds the check.
+// segment-aware escape check: only a whole ".." segment (or an absolute
+// relative result) leaves the root — "..notes" is a plain in-root name
+const escapesRoot = (rel: string): boolean => rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+
 export const fileUriToPath = (uri: string, root?: string): string | null => {
   let u = uri.slice(7);
   // file://host/path → /path (keep the slash: a host-strip that drops it turns
@@ -64,8 +70,16 @@ export const fileUriToPath = (uri: string, root?: string): string | null => {
     } catch {
       return null;
     }
-    const rel = path.relative(base, resolved);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+    // canonical root: a symlinked root (/tmp -> /private/tmp on macOS) must
+    // bound the REALPATH check below, or every existing in-root file fails
+    // it — resolved is lexically under the alias, its realpath is not. The
+    // lexical gate accepts either spelling of the root (alias or real).
+    let realBase = base;
+    try {
+      realBase = realpathSync(base);
+    } catch {}
+    const inside = (b: string, target: string): boolean => !escapesRoot(path.relative(b, target));
+    if (!inside(base, resolved) && !inside(realBase, resolved)) return null;
     let real: string;
     try {
       real = realpathSync(resolved);
@@ -73,8 +87,7 @@ export const fileUriToPath = (uri: string, root?: string): string | null => {
       // absent: nothing to escape through; the lexical check above bounds it
       return resolved;
     }
-    const realRel = path.relative(base, real);
-    if (realRel.startsWith("..") || path.isAbsolute(realRel)) return null;
+    if (!inside(realBase, real)) return null;
   }
   return resolved;
 };
