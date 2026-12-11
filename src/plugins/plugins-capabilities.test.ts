@@ -4,7 +4,7 @@
 // the plugin unregisters both.
 
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { makePluginOperations } from "../lib/plugin-operations";
@@ -22,7 +22,7 @@ afterAll(() => {
 });
 
 // plugin files run in-process, so their run() writes into a global sink
-const calls = { op: [] as string[][] };
+const calls = { op: [] as string[][], hits: [] as string[] };
 (globalThis as { __capCalls?: typeof calls }).__capCalls = calls;
 
 const CAP_PLUGIN = `export default {
@@ -39,6 +39,32 @@ const CAP_PLUGIN = `export default {
   },
 };
 `;
+
+// a capability plugin whose view + op closures stamp a version marker into
+// the sink — an edit + rescan must swap BOTH registrations to the new code
+const CAP_V1 = `export default {
+  name: "cap",
+  apiVersion: 4,
+  activate(api) {
+    api.views.register({
+      id: "cap:tree",
+      label: "Tree v1",
+      render: () => {
+        globalThis.__capCalls.hits.push("v1-view");
+        return null;
+      },
+    });
+    api.operations.register({
+      id: "cap:zip",
+      title: "Cap v1",
+      run: (paths) => globalThis.__capCalls.hits.push("v1-op:" + paths.join(",")),
+    });
+    return { fileMenu: () => [{ label: "own entry", run: () => {} }] };
+  },
+};
+`;
+
+const CAP_V2 = CAP_V1.replaceAll("v1", "v2");
 
 // the same ids from a second plugin: both registrations must be dropped, the
 // first plugin winning, each with a log line
@@ -202,6 +228,92 @@ describe("capability registrations through the loader", () => {
       expect(registry.plugins.map((p) => p.name)).toEqual(["cap"]);
       expect(views.list().map((v) => v.enabled)).toEqual([false]);
       expect(operations.list().map((o) => o.enabled)).toEqual([false]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // the cap.ts fixture migrated into the folder layout on the first scan;
+  // rewriting it (plus a forced mtime so the fingerprint cannot compare
+  // equal on coarse filesystems) is the edit a user makes before a rescan
+  const editCap = (dir: string, body: string): void => {
+    const main = path.join(dir, "cap", "cap.ts");
+    writeFileSync(main, body);
+    const t = new Date(Date.now() + 5000);
+    utimesSync(main, t, t);
+  };
+
+  test("an edited plugin's new view and operation go live on rescan; old closures never run", async () => {
+    const dir = mkDir();
+    try {
+      writePlugin(dir, "cap.ts", CAP_V1);
+      const notes: string[] = [];
+      const { registry, views, operations } = await load(dir, notes);
+      const before = registry.plugins.find((x) => x.name === "cap");
+      expect(views.list().map((v) => v.label)).toEqual(["Tree v1"]);
+      expect(operations.list().map((o) => o.title)).toEqual(["Cap v1"]);
+
+      editCap(dir, CAP_V2);
+      const diff = await registry.scan();
+      expect(diff.changed).toEqual(["cap"]);
+      expect(notes.join("\n")).not.toContain("already registered");
+
+      // cycle + palette read the live registries: exactly the new entries
+      expect(views.list().map((v) => `${v.id}:${v.label}`)).toEqual(["cap:tree:Tree v2"]);
+      expect(operations.list().map((o) => `${o.id}:${o.title}`)).toEqual(["cap:zip:Cap v2"]);
+
+      calls.hits.length = 0;
+      views.list()[0]?.render({} as never);
+      expect(calls.hits).toEqual(["v2-view"]);
+
+      calls.hits.length = 0;
+      operations.list()[0]?.run(["/a"]);
+      expect(calls.hits).toEqual(["v2-op:/a"]);
+
+      // the file menu of the LIVE plugin instance runs the new op closure
+      const live = registry.plugins.find((x) => x.name === "cap");
+      expect(live).not.toBe(before);
+      const entries = live?.fileMenu?.({ paths: ["/a"] }) ?? [];
+      expect(entries.map((e) => e.label)).toEqual(["Cap v2", "own entry"]);
+      calls.hits.length = 0;
+      entries[0]?.run(["/a"]);
+      expect(calls.hits).toEqual(["v2-op:/a"]);
+
+      // even a menu entry built from the pre-reload instance resolves live
+      const staleEntries = before?.fileMenu?.({ paths: ["/a"] }) ?? [];
+      calls.hits.length = 0;
+      staleEntries[0]?.run(["/a"]);
+      expect(calls.hits).toEqual(["v2-op:/a"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a reload that registers then throws keeps the old view and operation fully live", async () => {
+    const dir = mkDir();
+    try {
+      writePlugin(dir, "cap.ts", CAP_V1);
+      const notes: string[] = [];
+      const { registry, views, operations } = await load(dir, notes);
+      const before = registry.plugins[0];
+
+      const throwing = CAP_V2.replace("return { fileMenu:", 'throw new Error("v2-boom");\n    return { fileMenu:');
+      editCap(dir, throwing);
+      const diff = await registry.scan();
+      expect(diff.changed).toEqual([]);
+      expect(diff.errors.length).toBe(1);
+      expect(diff.errors[0]).toContain("failed to reload");
+
+      // old instance still listed (identity) with its v1 capabilities live
+      expect(registry.plugins[0]).toBe(before);
+      expect(views.list().map((v) => v.label)).toEqual(["Tree v1"]);
+      expect(operations.list().map((o) => o.title)).toEqual(["Cap v1"]);
+      calls.hits.length = 0;
+      views.list()[0]?.render({} as never);
+      operations.list()[0]?.run(["/a"]);
+      const entries = before?.fileMenu?.({ paths: ["/a"] }) ?? [];
+      entries[0]?.run(["/a"]);
+      expect(calls.hits).toEqual(["v1-view", "v1-op:/a", "v1-op:/a"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

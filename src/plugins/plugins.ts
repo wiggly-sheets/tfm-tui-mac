@@ -44,8 +44,10 @@ import {
   type PluginCommand,
   type PluginFileMenuEntry,
   type PluginModule,
+  type PluginOperation,
   type PluginPreview,
   type PluginStore,
+  type PluginView,
 } from "./plugin-api";
 import { isValidSettingRow, type SettingRow } from "../config/config-schema";
 
@@ -99,42 +101,42 @@ const isStateEntry = (name: string): boolean => name === "state.json" || name.st
 const skipCodeEntry = (e: PluginWalkEntry): boolean => isStateEntry(e.name) || e.st.isSymbolicLink();
 
 // content hash of a plugin folder (all files, sorted, content + name).
-// Bounded: at most 1000 files / 10MB hashed. Beyond-cap files can't be
+// Bounded: at most 1000 files / 10MB hashed. The walk's lstat size gates the
+// read, so an oversized file (bundled asset, node_modules blob, stray binary)
+// is never allocated just to be discarded. Beyond-cap files can't be
 // content-hashed (that defeats the cap), so their PATHS fold into the hash —
 // an add/remove/rename past the cap still changes it (a content-only edit
-// there still misses; the cap is the tradeoff).
-export const hashPluginFolder = (folder: string): string => {
-  const files: string[] = [];
+// there still misses; the cap is the tradeoff). `read` is injectable so tests
+// can prove the cap path never opens a file.
+export const hashPluginFolder = (folder: string, read: (file: string) => Buffer = readFileSync): string => {
+  const files: Array<{ full: string; rel: string; size: number }> = [];
   const tailNames: string[] = [];
   walkPluginTree(folder, (e) => {
     if (skipCodeEntry(e)) return;
-    if (e.st.isFile()) {
-      if (files.length >= 1000) tailNames.push(path.relative(folder, e.full));
-      else files.push(e.full);
-    }
+    if (!e.st.isFile()) return;
+    const rel = path.relative(folder, e.full);
+    if (files.length >= 1000) tailNames.push(rel);
+    else files.push({ full: e.full, rel, size: e.st.size });
   });
   const h = createHash("sha256");
   let bytes = 0;
-  let cutByteCap = false;
   for (const f of files) {
-    const rel = path.relative(folder, f);
-    h.update(rel);
+    h.update(f.rel);
     h.update("\0");
+    // the walked size decides BEFORE reading: an over-budget file folds its
+    // path into the tail instead of being read and thrown away
+    if (bytes + f.size > 10 * 1024 * 1024) {
+      tailNames.push(f.rel);
+      continue;
+    }
     try {
-      const data = readFileSync(f);
-      if (bytes + data.length > 10 * 1024 * 1024) {
-        cutByteCap = true;
-        tailNames.push(rel);
-        continue;
-      }
+      const data = read(f.full);
       bytes += data.length;
       h.update(data);
     } catch {}
     h.update("\0");
   }
-  if (cutByteCap || tailNames.length) {
-    h.update(`truncated:${tailNames.sort().join("\0")}`);
-  }
+  if (tailNames.length) h.update(`truncated:${tailNames.sort().join("\0")}`);
   return h.digest("hex").slice(0, 16);
 };
 
@@ -453,10 +455,27 @@ export const makePluginRegistry = (deps: {
         return true;
       }
     };
-    // capability registrations (views / operations). The registries own shape +
-    // duplicate validation and log every rejection; the returned unregister is
-    // collected so unload/reload/destroy never leaves a dead plugin's view in
-    // the cycle or its operation in the menus.
+    // capability registrations (views / operations) are STAGED until this
+    // load is fully validated. A reload activates the new instance while
+    // the old one's entries are still live: registering straight into the
+    // live registries collides first-wins (new closures dropped, then the
+    // old dispose removes the old entries — palette/cycle go empty).
+    // Staging makes the swap atomic: pending registrations die with a
+    // failed load (old instance stays fully live) and publish only at
+    // commitCapabilities, where same-plugin ids replace the old entries.
+    // Registrations after commit (event handlers holding this api) go
+    // live immediately. The registries still own shape + duplicate
+    // validation and log every rejection; every unregister is collected
+    // so unload/reload/destroy never leaves a dead plugin's entries.
+    const capLog = (message: string): void => {
+      try {
+        api.log(message);
+      } catch {}
+    };
+    type Pending<T> = { raw: T; liveOff: (() => void) | null; dead: boolean };
+    const pendingViews: Array<Pending<PluginView>> = [];
+    const pendingOps: Array<Pending<PluginOperation>> = [];
+    let committed = false;
     const disposers: Array<() => void> = [];
     const disposeCapabilities = (): void => {
       for (const off of disposers.splice(0)) {
@@ -465,10 +484,28 @@ export const makePluginRegistry = (deps: {
         } catch {}
       }
     };
-    const capLog = (message: string): void => {
-      try {
-        api.log(message);
-      } catch {}
+    const stage = <T>(pending: Array<Pending<T>>, raw: T, register: (raw: T) => () => void): (() => void) => {
+      const rec: Pending<T> = { raw, liveOff: null, dead: false };
+      const off = (): void => {
+        if (rec.dead) return;
+        rec.dead = true;
+        const i = pending.indexOf(rec);
+        if (i >= 0) pending.splice(i, 1);
+        rec.liveOff?.();
+      };
+      disposers.push(off);
+      if (committed) rec.liveOff = register(raw);
+      else pending.push(rec);
+      return off;
+    };
+    const commitCapabilities = (): void => {
+      committed = true;
+      for (const rec of pendingViews.splice(0)) {
+        if (!rec.dead) rec.liveOff = views.register(m.name, rec.raw, { enabled: pluginOn, log: capLog });
+      }
+      for (const rec of pendingOps.splice(0)) {
+        if (!rec.dead) rec.liveOff = operations.register(m.name, rec.raw, { enabled: pluginOn, log: capLog });
+      }
     };
     const scopedApi: PluginApi = {
       ...api,
@@ -493,18 +530,12 @@ export const makePluginRegistry = (deps: {
         beforeFileOp: (fn) => api.hooks.beforeFileOp((payload) => (pluginOn() ? fn(payload) : undefined)),
       },
       views: {
-        register: (view) => {
-          const off = views.register(m.name, view, { enabled: pluginOn, log: capLog });
-          disposers.push(off);
-          return off;
-        },
+        register: (view) =>
+          stage(pendingViews, view, (raw) => views.register(m.name, raw, { enabled: pluginOn, log: capLog })),
       },
       operations: {
-        register: (op) => {
-          const off = operations.register(m.name, op, { enabled: pluginOn, log: capLog });
-          disposers.push(off);
-          return off;
-        },
+        register: (op) =>
+          stage(pendingOps, op, (raw) => operations.register(m.name, raw, { enabled: pluginOn, log: capLog })),
       },
     };
     // teardown is resolved BEFORE the post-activate validation below: any throw
@@ -599,13 +630,29 @@ export const makePluginRegistry = (deps: {
       // plugin's own fileMenu builder seam (no core menu code involved): the
       // entries get the same selection-aware paths and a throw is contained by
       // the menu builder exactly like the plugin's own entries.
-      const ops = operations.list().filter((o) => o.plugin === m.name);
       const ownFileMenu = fileMenu as ((sel: { paths: string[] }) => PluginFileMenuEntry[]) | null;
+      // the ops section reads the LIVE registry when the menu is built and
+      // each entry re-resolves by id when run: a snapshot taken here would
+      // freeze whichever instance's closures were registered during
+      // activate — on a reload that is the OLD code (split-brain vs the
+      // palette, which reads the live registry)
       const fileMenuWithOps =
-        ops.length === 0
-          ? ownFileMenu
+        ownFileMenu === null && pendingOps.length === 0
+          ? null
           : (sel: { paths: string[] }): PluginFileMenuEntry[] => [
-              ...ops.map((o): PluginFileMenuEntry => ({ label: o.title, run: (paths) => o.run(paths) })),
+              ...operations
+                .list()
+                .filter((o) => o.plugin === m.name)
+                .map(
+                  (o): PluginFileMenuEntry => ({
+                    label: o.title,
+                    run: (paths) =>
+                      operations
+                        .list()
+                        .find((live) => live.plugin === m.name && live.id === o.id)
+                        ?.run(paths),
+                  }),
+                ),
               ...(ownFileMenu ? ownFileMenu(sel) : []),
             ];
       const meta = (v: unknown): string => (typeof v === "string" ? v.slice(0, 200) : "");
@@ -653,6 +700,10 @@ export const makePluginRegistry = (deps: {
         } catch {}
         return false;
       });
+      // every validation passed: publish the staged capability
+      // registrations (same-plugin ids replace the previous instance's
+      // entries; its dispose then no-ops on the replaced identities)
+      commitCapabilities();
       return {
         name: mod.name,
         version: meta(m.version),
@@ -834,7 +885,10 @@ export const makePluginRegistry = (deps: {
       // (deactivate-first would leave a dead-but-listed corpse). The overlap
       // window is benign — commands/rows only appear at splice, stores are
       // the shared memoized instance, and only events emitted mid-activate
-      // could double-fire.
+      // could double-fire. Capability registrations made during activate
+      // are staged inside loadOne and committed only after validation, so
+      // they neither collide first-wins with the old entries nor displace
+      // them when the reload throws.
       try {
         const staged = copyStagedPlugin(srcFolder, folderName, hash, mainBase);
         // name change across reload: keep first-wins semantics (pre-empts

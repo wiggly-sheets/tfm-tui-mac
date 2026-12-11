@@ -6,9 +6,12 @@
 // use makePluginViews for isolation).
 //
 // Validation is per-registration and never throws into the plugin: a bad shape
-// or a duplicate id is logged and dropped, first registration wins. `enabled`
-// is read live at list() time, so the Plugins-view on/off toggle gates views
-// without re-registering them.
+// or an id owned by ANOTHER plugin is logged and dropped (first plugin
+// wins). The SAME plugin re-registering its own id replaces its entry —
+// a hot reload activates the new instance while the old entries are still
+// live, and replace-in-place is what lets the new closures take over.
+// `enabled` is read live at list() time, so the Plugins-view on/off toggle
+// gates views without re-registering them.
 
 import type { PluginView } from "../plugins/plugin-api";
 import { singleton } from "./singleton";
@@ -43,7 +46,9 @@ export const makePluginViews = (): PluginViews => {
         log?.(`plugin ${plugin}: view needs { id, label, render(ctx) } — dropped`);
         return () => {};
       }
-      if (entries.some((e) => e.view.id === r.id)) {
+      const existingIdx = entries.findIndex((e) => e.view.id === r.id);
+      const existing = existingIdx >= 0 ? entries[existingIdx] : undefined;
+      if (existing && existing.plugin !== plugin) {
         log?.(`plugin ${plugin}: view id ${JSON.stringify(r.id)} already registered — dropped (first wins)`);
         return () => {};
       }
@@ -52,7 +57,11 @@ export const makePluginViews = (): PluginViews => {
         plugin,
         enabled: opts?.enabled ?? (() => true),
       };
-      entries.push(entry);
+      // same plugin, same id (hot reload): replace in place so load order
+      // holds; the replaced entry's unregister matches no identity and
+      // cannot remove this entry when the old instance is disposed
+      if (existing) entries.splice(existingIdx, 1, entry);
+      else entries.push(entry);
       return () => {
         const i = entries.indexOf(entry);
         if (i >= 0) entries.splice(i, 1);

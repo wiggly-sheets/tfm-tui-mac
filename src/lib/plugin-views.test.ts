@@ -30,6 +30,17 @@ describe("plugin view registry", () => {
     expect(views.list().map((v) => v.id)).toEqual(["shared:view"]);
   });
 
+  test("the same plugin re-registering its own id replaces its entry (hot reload)", () => {
+    const views = makePluginViews();
+    const offOld = views.register("aaa", view("aaa:tree"));
+    const offNew = views.register("aaa", { ...view("aaa:tree"), label: "reloaded" });
+    expect(views.list().map((v) => `${v.plugin}/${v.id}:${v.label}`)).toEqual(["aaa/aaa:tree:reloaded"]);
+    // disposing the REPLACED instance must not remove the new entry
+    offOld();
+    expect(views.list().map((v) => v.label)).toEqual(["reloaded"]);
+    offNew();
+    expect(views.list()).toEqual([]);
+  });
   test("rejects invalid shapes and logs each rejection", () => {
     const views = makePluginViews();
     const logs: string[] = [];

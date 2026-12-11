@@ -971,6 +971,26 @@ describe("staged builds (hot-reload machinery)", () => {
     }
   });
 
+  test("an over-cap file is never read: only its path folds into the hash", () => {
+    // the byte cap must gate the READ, not just the hash update: one huge file
+    // in a plugin folder would otherwise be fully allocated at startup
+    const src = mkdtempSync(path.join(os.tmpdir(), "tfm-hash-read-"));
+    try {
+      const folder = path.join(src, "big");
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(path.join(folder, "big.ts"), "x");
+      writeFileSync(path.join(folder, "blob.bin"), Buffer.alloc(11 * 1024 * 1024));
+      const reads: string[] = [];
+      hashPluginFolder(folder, (file) => {
+        reads.push(path.basename(file));
+        return readFileSync(file);
+      });
+      expect(reads).toEqual(["big.ts"]);
+    } finally {
+      rmSync(src, { recursive: true, force: true });
+    }
+  });
+
   test("a rename past the byte cap changes the hash (tail paths fold in)", () => {
     // content beyond the 10MB cap can't be hashed (that defeats the cap), so
     // the unhashed tail's PATHS fold into the hash — an add/remove/rename there

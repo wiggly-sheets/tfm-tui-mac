@@ -35,6 +35,25 @@ describe("plugin operation registry", () => {
     expect(ops.list().map((o) => o.id)).toEqual(["shared:op"]);
   });
 
+  test("the same plugin re-registering its own id replaces its entry (hot reload)", () => {
+    const ops = makePluginOperations();
+    const seen: string[] = [];
+    const offOld = ops.register(
+      "aaa",
+      op("aaa:zip", () => seen.push("old")),
+    );
+    const offNew = ops.register(
+      "aaa",
+      op("aaa:zip", () => seen.push("new")),
+    );
+    expect(ops.list().map((o) => `${o.plugin}/${o.id}`)).toEqual(["aaa/aaa:zip"]);
+    // disposing the REPLACED instance must not remove the new entry
+    offOld();
+    ops.list()[0]?.run([]);
+    expect(seen).toEqual(["new"]);
+    offNew();
+    expect(ops.list()).toEqual([]);
+  });
   test("rejects invalid shapes and logs each rejection", () => {
     const ops = makePluginOperations();
     const logs: string[] = [];
