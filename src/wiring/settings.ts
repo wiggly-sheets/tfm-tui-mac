@@ -383,26 +383,37 @@ export const wireRetheme = (deps: {
   // width by id, so an auto-hidden panel must be resynced after applyConfig
   getHover: () => { refresh(): void };
   // pane manager (wired before settings): repaints the layout tree's dividers
-  // after a theme flip. Optional so tests stay light.
-  getPanes?: () => { retheme(): void };
+  // after a theme flip.
+  getPanes: () => { retheme(): void };
   // late clusters owning persistent floats — deferred arrows (TDZ): keymap
   // wires last, grid/grid-foundation own props/bulk-rename. Only read at
   // repaint time, long after the wiring settled.
   getKeymap: () => {
     pick: { isOpen(): boolean; repaint(): void };
-    // repaint optional for back-compat: ui-goto and ui-quicklook both export it now (see floatRepaints)
-    goToFolder: { isOpen(): boolean; repaint?: () => void };
-    quicklook: { isOpen(): boolean; repaint?: () => void };
+    goToFolder: { isOpen(): boolean; repaint(): void };
+    quicklook: { isOpen(): boolean; repaint(): void };
   };
   // [ui] vim: the binds merge live onto config.keys, so flipping the toggle
   // must re-merge AND persist. keymap wires last (TDZ) — it hands the merge
   // fn here as a getter, and the hook below runs it on every applyConfig (so
-  // the existing GUI row + a live-reload both land). Absent = no vim.
-  getVimApply?: () => () => void;
+  // the existing GUI row + a live-reload both land).
+  getVimApply: () => () => void;
   getGrid: () => { props: { isOpen(): boolean; repaint(): void } };
   getGridFoundation: () => { bulkRename: { isOpen(): boolean; repaint(): void } };
 }) => {
-  const { core, nav, chrome, fileops, settings, getHover, getKeymap, getGrid, getGridFoundation, getVimApply } = deps;
+  const {
+    core,
+    nav,
+    chrome,
+    fileops,
+    settings,
+    getHover,
+    getKeymap,
+    getGrid,
+    getGridFoundation,
+    getPanes,
+    getVimApply,
+  } = deps;
   // --- Config application & persistence: lives in ./ui-retheme (rethemeChrome,
   // applyConfig, scheduleSaveConfig, live reload). Geometry rewrites go
   // through the core cell's setters — never bake them into consts. ---
@@ -413,9 +424,8 @@ export const wireRetheme = (deps: {
   // the settings model above.
   const floatRepaints: Array<{ isOpen(): boolean; repaint(): void }> = [
     { isOpen: () => getKeymap().pick.isOpen(), repaint: () => getKeymap().pick.repaint() },
-    // optional-call kept for back-compat: both widgets export repaint (ui-goto/ui-quicklook)
-    { isOpen: () => getKeymap().goToFolder.isOpen(), repaint: () => getKeymap().goToFolder.repaint?.() },
-    { isOpen: () => getKeymap().quicklook.isOpen(), repaint: () => getKeymap().quicklook.repaint?.() },
+    { isOpen: () => getKeymap().goToFolder.isOpen(), repaint: () => getKeymap().goToFolder.repaint() },
+    { isOpen: () => getKeymap().quicklook.isOpen(), repaint: () => getKeymap().quicklook.repaint() },
     { isOpen: () => fileops.conflict.isOpen(), repaint: () => fileops.conflict.repaint() },
     { isOpen: () => fileops.yesNo.isOpen(), repaint: () => fileops.yesNo.repaint() },
     { isOpen: () => getGridFoundation().bulkRename.isOpen(), repaint: () => getGridFoundation().bulkRename.repaint() },
@@ -508,7 +518,7 @@ export const wireRetheme = (deps: {
       // [ui] vim: the binds merge live onto config.keys, so a commit (GUI row,
       // live-reload, keymap switch) must re-merge after the keys are written
       try {
-        getVimApply?.()?.();
+        getVimApply()();
       } catch {}
     },
     normalizePanes: () => {
@@ -535,7 +545,7 @@ export const wireRetheme = (deps: {
     },
     rethemeDividers: () => {
       try {
-        deps.getPanes?.().retheme();
+        getPanes().retheme();
       } catch {}
     },
     // the grid reads per-pane AppState.sortBy, not config: converge both panes

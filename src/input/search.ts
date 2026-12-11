@@ -75,10 +75,17 @@ export const makeSearch = (ctx: SearchCtx) => {
 
   // wire the Input's typed characters into the query; enter/escape semantics
   // live in the global key handler (enter commits into the first match,
-  // escape cancels) — no listeners for those here by design
+  // escape cancels) — no listeners for those here by design.
+  // Idempotent: renderAll re-runs this for every pane after a tree change
+  // (a split-created pane's Input mounts later than boot), and a second
+  // listener would double the debounced render. A missing node is NOT marked
+  // wired, so a later call retries once the toolbar has mounted it.
+  let wired = false;
   const wireSearchInput = (): void => {
+    if (wired) return;
     const inputEl = ctx.byId(ctx.inputId);
     if (!inputEl?.on) return;
+    wired = true;
     const renderSearchResults = debounced(150, () => void ctx.renderGrid(), sched);
     inputEl.on("input", () => {
       try {

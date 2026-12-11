@@ -8,8 +8,11 @@ import type { MaybeNode } from "../lib/node-like";
 import type { PointerStyle } from "../lib/pointer";
 import type { ListEntry } from "../ui/ui-menu";
 import { isAppBundle, isDarwin } from "../fs/darwin";
+import type { ClipItem } from "../lib/file-op-types";
 
-export type ClipItem = { path: string; isDir: boolean };
+// re-exported for the existing importers (ui-chrome and friends); the type
+// itself lives in the lib leaf so fs/dnd never pull it through ui
+export type { ClipItem } from "../lib/file-op-types";
 
 // What makeEntryMouseHandlers hands the grid to spread onto a tile: the tile
 // mouse pipeline, typed so a misspelled handler name is a compile error.

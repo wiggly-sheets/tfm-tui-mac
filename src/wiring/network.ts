@@ -156,7 +156,9 @@ export const wireNetwork = (deps: {
     clearTimeout(timer);
     await Promise.all([stdoutDone, stderrDone]);
     if (cancelled) return { code: 130, stdout: "", stderr: "cancelled" };
-    return { code, stdout: "", stderr: timedOut ? stderr || "timed out" : stderr };
+    // buf is what is left after prompt consumption: the output callers can
+    // quote when stderr is empty (netmount's lastLine fallback)
+    return { code, stdout: buf, stderr: timedOut ? stderr || "timed out" : stderr };
   };
 
   // darwin `open <uri>`: fire-and-wait exit (Finder owns auth UI from here)

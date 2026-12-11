@@ -344,11 +344,19 @@ describe("keymap wiring: vim bind ownership", () => {
     const merged = presetKeys("tfm");
     merged.moveUp = [...(merged.moveUp ?? []), "k"];
     merged.moveDown = [...(merged.moveDown ?? []), "j"];
-    // boot runs applyVimBinds() with vim off — it must strip the persisted
-    // merge through the same applyConfig path
+    // boot runs applyVimBinds() with vim off: strip the merge in memory
+    // through applyConfig, but never persist from boot
     const h = harness({ vim: false, keys: merged });
     expect(h.calls).toContain("applyConfig");
+    expect(h.calls).not.toContain("save");
     expect(h.config.keys.moveUp).toEqual(["up"]);
     expect(h.config.keys.moveDown).toEqual(["down"]);
+  });
+
+  test("boot with vim on applies the yazi merge in memory, never saves", () => {
+    const h = harness({ vim: true, keys: presetKeys("tfm") });
+    expect(h.calls).toContain("applyConfig");
+    expect(h.calls).not.toContain("save");
+    expect(h.config.keys.moveUp).toEqual(presetKeys("yazi").moveUp);
   });
 });

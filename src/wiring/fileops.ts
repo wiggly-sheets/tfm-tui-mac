@@ -111,7 +111,7 @@ export const wireFileops = (deps: {
   const ensureSudo = chrome.ensureSudo;
   // sudo exec with a cancel hook: a hung `sudo -S` (password prompt wedged,
   // or a tool that ignores EOF) used to hold the serial op queue for the full
-  // 120s bound with no cancel path — quit/restart refuse while busy and the
+  // 30s bound with no cancel path — quit/restart refuse while busy and the
   // toast's ✕ did nothing. The hook arms prog.processCancel (the toast's ✕)
   // for the duration of the sudo call and clears it after, so a later archive
   // child can still register its own cancel without a stale hook firing.

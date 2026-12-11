@@ -1773,4 +1773,23 @@ describe("consumed keys are marked handled", () => {
     h.router.handleKey({ name: "b", preventDefault: () => prevented++ });
     expect(prevented).toBe(0);
   });
+
+  test("an open go-to-folder popup keeps printable keys for its Input", () => {
+    // its Input owns typing (ui-goto overrides handleKeyPress and relies on
+    // receiving printable keys through prevHandler); preventDefault here
+    // starved the popup
+    const h = makeHarness({ goToFolder: { isOpen: () => true } });
+    let prevented = 0;
+    h.router.handleKey({ name: "a", preventDefault: () => prevented++ });
+    expect(h.calls).toContain("gotofolder:a");
+    expect(prevented).toBe(0);
+  });
+
+  test("the same printable key is marked handled once the popup is closed", () => {
+    const h = makeHarness();
+    let prevented = 0;
+    h.router.handleKey({ name: "a", preventDefault: () => prevented++ });
+    expect(h.calls).toEqual(["search:begin:a"]);
+    expect(prevented).toBe(1);
+  });
 });

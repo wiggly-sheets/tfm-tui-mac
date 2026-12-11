@@ -68,7 +68,7 @@ export const wireChrome = async (deps: {
   // drag-resize: sidebar rows span the panel width, so a press on the resize
   // band must arm the gesture instead of navigating. Wired after chrome
   // (renderer TDZ) — read at press time.
-  resizePress?(x: number): boolean;
+  resizePress(x: number): boolean;
   // the bottom-bar icon-size slider commits through the ONE config path
   // (applyConfig + scheduleSaveConfig). retheme wires after chrome — the
   // callbacks above are only invoked at interaction time (settled TDZ).
@@ -196,7 +196,7 @@ export const wireChrome = async (deps: {
     connectServer: network.connectServer,
     hoverRow: (key, hovered) => hoverRowImpl(key, hovered),
     setPointer,
-    resizePress: (x) => deps.resizePress?.(x) ?? false,
+    resizePress: deps.resizePress,
   });
 
   // --- Sidebar hover animator (impl for the deferred wrapper above): row refs

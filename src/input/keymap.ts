@@ -1,9 +1,9 @@
 // --- Keyboard router: ONE keypress entry point with a strict precedence
 // chain — capture > terminal > quit/restart > overlay-modals
-// (prompt/bulk-rename/conflict/yes-no/rename/props, which keep their keys even
-// above an open pick) > pick > esc-menu > path-edit > file menu > search >
-// specifics (histBack/showProps/…) > sidebar > extend > grid > parentDir >
-// type-to-search > actions.
+// (prompt/go-to-folder/bulk-rename/conflict/yes-no/rename/props, which keep
+// their keys even above an open pick) > pick > esc-menu > path-edit >
+// file menu > search > quicklook > specifics (histBack/showProps/…) >
+// sidebar > extend > grid > parentDir > type-to-search > actions.
 // ALL dispatchable keys are remappable via config [keys] (see config-schema.ts):
 // the move*/openSelected/extend*/page*/first/last binds drive the grid AND
 // every menu/sidebar/search context (one row moves everywhere). Still
@@ -363,9 +363,9 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
 
   // --- Precedence stages below: each returns true when it consumes the event.
   // Order is load-bearing (capture > terminal > quit/restart > prompt >
-  // bulk-rename > conflict > yes/no > rename > props > esc-menu > path-edit >
-  // file menu > search > sidebar > grid > actions) — do not reorder; mirrors
-  // the module header. ---
+  // go-to-folder > bulk-rename > conflict > yes/no > rename > props > esc-menu >
+  // path-edit > file menu > search > quicklook > sidebar > grid > actions) —
+  // do not reorder; mirrors the module header. ---
 
   // Modal layers swallow everything while open (mostly mouse-driven dialogs).
   // true modals that keep their keys even above the pick overlay: floats
@@ -1040,6 +1040,7 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
   // very surface it was decided on (esc clears the search box).
   const focusedEditorOwnsKeys = (): boolean =>
     ctx.prompt.isOpen() ||
+    ctx.goToFolder.isOpen() ||
     ctx.bulkRename.isOpen() ||
     ctx.pick.isOpen() ||
     ctx.rename.isActive() ||

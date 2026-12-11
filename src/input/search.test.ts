@@ -172,4 +172,41 @@ describe("makeSearch", () => {
     });
     expect(() => search.wireSearchInput()).not.toThrow();
   });
+
+  test("wireSearchInput is idempotent: renderAll re-wires every pane", () => {
+    // after a split every renderAll calls wireSearchInput for all panes; a
+    // second listener would run a second debounced render per keystroke
+    const h = makeHarness();
+    h.search.wireSearchInput();
+    h.search.wireSearchInput();
+    h.el.value = "report";
+    h.el.fire("input");
+    h.clock.advance(200);
+    expect(h.renders()).toBe(1);
+  });
+
+  test("wireSearchInput retries after a missing node (no latch)", () => {
+    // a split-created pane's Input mounts after the search instance exists:
+    // the first call must not mark it wired, or it stays deaf forever
+    const el = stubInput();
+    const clock = makeClock();
+    let node: MaybeNode = null;
+    let renders = 0;
+    const search = makeSearch({
+      byId: () => node,
+      inputId: "tfm-search",
+      renderGrid: () => {
+        renders++;
+      },
+      termHasFocus: () => false,
+      sched: clock,
+    });
+    search.wireSearchInput(); // node not mounted yet
+    node = el as unknown as MaybeNode;
+    search.wireSearchInput(); // mounts -> wires
+    el.value = "q";
+    el.fire("input");
+    clock.advance(200);
+    expect(renders).toBe(1);
+  });
 });

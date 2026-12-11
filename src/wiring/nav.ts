@@ -99,6 +99,10 @@ export const wireNav = (deps: {
           .catch((err) => appendLog(`render grid (async): ${err instanceof Error ? (err.stack ?? err) : err}`));
       },
       paneFocus: () => core.refreshPaneFocus(),
+      // a split-created pane's search Input mounts after boot: wire it here
+      // (idempotent per instance) so type-to-search filters by the full query,
+      // not only the seeded first character
+      searchInput: () => wireSearchInput(),
       pluginSlots: () => getPlugins?.().refreshSlots?.(),
       stripSelectable: () => core.lookup.stripSelectable(),
       // bottom-bar icon-size slider: re-evaluate visibility (active pane view
@@ -328,7 +332,6 @@ export const wireNav = (deps: {
     activePane: () => core.panes.activeId,
     setActivePane: (id) => core.setActiveId(id),
     config: core.config,
-    isVirtualCwd: core.isVirtualCwd,
   });
 
   // --- Type-to-search: ONE query + input per pane (each pane's toolbar has

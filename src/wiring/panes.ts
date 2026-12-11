@@ -52,7 +52,6 @@ export const wirePanes = (deps: {
       clearTileSelection: gridFoundation.selection.clearTileSelection,
       openContextMenu: chrome.menu.openContextMenu,
       emptyAreaEntries: grid.menuEntries.emptyAreaEntries,
-      isTtyMode: core.isTtyMode,
     });
     (host as unknown as NodeLike).add(scroller);
     columns.set(id, col);

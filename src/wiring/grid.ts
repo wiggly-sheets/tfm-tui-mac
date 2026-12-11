@@ -552,6 +552,8 @@ export const wireGrid = (deps: {
     // over the plugin's node
     if (plugins.pluginViewFor(id)) return;
     // columns has no windowed slide (it rebuilds its own viewport per render)
+    const mode = viewModeFor(core.panes.stateOf(id), core.config.ui.viewMode, core.isTtyMode);
+    if (mode === "columns") return;
     get(renderers, id).syncWindow();
   };
   // render pane 0 always; pane 1 only while dual pane is on (its scroller is

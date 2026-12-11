@@ -279,8 +279,9 @@ export const wireKeymap = (deps: {
   // written to config: the yazi preset flips the knob off, "/" re-arms it for
   // THIS run and opens the search box)
   let sessionTypeToSearch = false;
-  const applyVimBinds = (): void => {
-    if (applyingVim) return; // applyConfig -> onVimApply re-enters here; no-op
+  // persist = false at boot: apply the merge in memory, never rewrite config
+  const applyVimBinds = (persist = true): void => {
+    if (applyingVim) return; // applyConfig -> onConfigApplied -> applyVimBinds re-enters; no-op
     applyingVim = true;
     try {
       const vim = core.config.ui.vim;
@@ -301,20 +302,21 @@ export const wireKeymap = (deps: {
       }
       const any = Object.keys(changed).length > 0;
       if (!any) return;
-      // route through the single applyConfig -> scheduleSaveConfig path so the
-      // merge persists (the old direct mutation vanished on the next save or
-      // survived a crash, and a GUI keybind commit would serialize the merged
-      // binds permanently — no longer round-tripping through the toggle)
+      // route through the single applyConfig path so the merge is live (and,
+      // when the user acted, persisted: the old direct mutation vanished on the
+      // next save or survived a crash, and a GUI keybind commit would serialize
+      // the merged binds permanently). Boot passes persist = false: starting
+      // the app must not rewrite config.toml.
       getRetheme().applyConfig({ ...core.config, keys: { ...keys, ...changed } });
-      getRetheme().scheduleSaveConfig();
+      if (persist) getRetheme().scheduleSaveConfig();
     } finally {
       applyingVim = false;
     }
   };
 
   // boot: [ui] vim on means the vim binds are already live before the first
-  // keypress (no applyConfig — config is loaded, not committed)
-  applyVimBinds();
+  // keypress; applied in memory only (no save), the toggle or a remap persists
+  applyVimBinds(false);
 
   // --- Layout preset items (toolbar): replace the whole pane tree. A pane that
   // would be DROPPED while holding more than one tab would lose those tabs, so

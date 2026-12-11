@@ -308,16 +308,23 @@ export const wireResize = (deps: {
     // Re-sync to the node's current cell size (no-op while closed).
     if (fileops.terminal.isOpen()) fileops.terminal.sync();
   };
-  const onResize = debounced(150, () => {
+  // ONE deferral timer shared by every busy fire: when it fires and the
+  // gesture is still active it reschedules (busy is re-checked each time),
+  // instead of repaving under the cursor; repeated debounce fires coalesce
+  // into it rather than stacking independent timers that all run later.
+  let deferred: ReturnType<typeof setTimeout> | null = null;
+  const runOrDefer = (): void => {
+    if (deferred !== null) {
+      clearTimeout(deferred);
+      deferred = null;
+    }
     if (deps.busy?.()) {
-      // reschedule the same work rather than repaving under the gesture;
-      // the debounce window resets on each resize event, so a drag that
-      // keeps the terminal in flux keeps deferring until it settles
-      setTimeout(run, 250);
+      deferred = setTimeout(runOrDefer, 250);
       return;
     }
     run();
-  });
+  };
+  const onResize = debounced(150, runOrDefer);
   chrome.renderer.on(CliRenderEvents.RESIZE, onResize);
 };
 

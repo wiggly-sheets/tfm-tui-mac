@@ -8,7 +8,7 @@ import { lstat, readdir } from "node:fs/promises";
 import { applySurface, tileSurface, type UiStyle } from "../ui/style";
 import { fmtBytes, inodeKey } from "../fs/propsinfo";
 import type { Theme } from "../config/config";
-import type { ClipItem } from "./grid-input";
+import type { ClipItem } from "../lib/file-op-types";
 import { TileVisual, type TileVisualMode } from "./grid-input";
 import { IconStateIdx, type IconSpec } from "../ui/ui-slots";
 import type { MaybeNode, ScrollerLike } from "../lib/node-like";
