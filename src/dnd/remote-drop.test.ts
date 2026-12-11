@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -64,6 +64,39 @@ describe("remote-drop helpers", () => {
       await expect(st.stage(Buffer.from("/etc/shadow"), 1, path.join(st.dir, "l"))).rejects.toThrow(
         /bad symlink target/,
       );
+    } finally {
+      st.dispose();
+    }
+  });
+
+  test("nested symlink target resolves against the link's dir, not the staging root", async () => {
+    const st = createRemoteStaging({ fetchChild: async () => {}, releaseDir: () => {} });
+    try {
+      const sub = path.join(st.dir, "sub");
+      mkdirSync(sub);
+      // ../shared/file from staging/sub/link lands at staging/shared/file —
+      // inside staging, even though it escapes sub/ itself
+      await st.stage(Buffer.from("../shared/file"), 1, path.join(sub, "link"));
+      expect(readlinkSync(path.join(sub, "link"))).toBe("../shared/file");
+      // ../../escape from sub/link leaves staging entirely — rejected, no link created
+      await expect(st.stage(Buffer.from("../../escape"), 1, path.join(sub, "bad"))).rejects.toThrow(
+        /bad symlink target/,
+      );
+      expect(existsSync(path.join(sub, "bad"))).toBe(false);
+    } finally {
+      st.dispose();
+    }
+  });
+
+  test("in-root ..notes target is accepted; ../ from the root still escapes", async () => {
+    const st = createRemoteStaging({ fetchChild: async () => {}, releaseDir: () => {} });
+    try {
+      await st.stage(Buffer.from("..notes"), 1, path.join(st.dir, "link"));
+      expect(readlinkSync(path.join(st.dir, "link"))).toBe("..notes");
+      await expect(st.stage(Buffer.from("../escape"), 1, path.join(st.dir, "bad"))).rejects.toThrow(
+        /bad symlink target/,
+      );
+      expect(existsSync(path.join(st.dir, "bad"))).toBe(false);
     } finally {
       st.dispose();
     }

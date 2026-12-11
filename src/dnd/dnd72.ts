@@ -8,7 +8,7 @@
 // arrives via ctx. ---
 
 import path from "node:path";
-import { readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
+import { closeSync, openSync, readdirSync, readlinkSync, readSync, statSync } from "node:fs";
 import {
   agreeDragFrame,
   agreeDropFrame,
@@ -32,7 +32,8 @@ import {
   uriListPayload,
 } from "./osc72";
 import { createRemoteFetch, shortReason } from "./remote-fetch";
-import { gridDrag, TileVisual, type ClipItem, type GridTileRef, type TileVisualMode } from "../input/grid-input";
+import { gridDrag, TileVisual, type GridTileRef, type TileVisualMode } from "../input/grid-input";
+import type { ClipItem } from "../lib/file-op-types";
 import { trashFilesDir } from "../fs/fsutil";
 import type { NotifyLevel } from "../lib/notify-level";
 
@@ -299,6 +300,42 @@ export const makeDnd72 = (ctx: Dnd72Ctx) => {
     }
   };
 
+  // one file streamed as serveDataFrames' exact wire shape: 4096-char b64
+  // chunks (m=1, last m=0) then the empty m=0 EOF frame. 3072 raw bytes encode
+  // to exactly one 4096-char chunk with no padding, so block boundaries never
+  // split a 3-byte group and the tail is the only padded chunk. Reading one
+  // block at a time keeps peak memory at the block, not several times the file.
+  const serveFile = (fsPath: string, meta: string, label: string): void => {
+    const fd = openSync(fsPath, "r");
+    try {
+      const block = 3072;
+      const buf = Buffer.alloc(block);
+      const emit = (chunk: string, last: boolean): void =>
+        write(`\x1b]72;${meta}:m=${last ? 0 : 1};${chunk}\x1b\\`, `${label} file`);
+      let pending: string | null = null;
+      let filled = 0;
+      for (;;) {
+        const n = readSync(fd, buf, filled, block - filled, null);
+        if (n === 0) break;
+        filled += n;
+        // a short read would misalign base64 (chunk must be a multiple of 3
+        // bytes), so top the block up before encoding it
+        if (filled < block) continue;
+        if (pending !== null) emit(pending, false);
+        pending = buf.toString("base64");
+        filled = 0;
+      }
+      if (filled > 0) {
+        if (pending !== null) emit(pending, false);
+        pending = buf.subarray(0, filled).toString("base64").replace(/=+$/, "");
+      }
+      if (pending !== null) emit(pending, true);
+      write(`\x1b]72;${meta}:m=0\x1b\\`, `${label} file`);
+    } finally {
+      closeSync(fd);
+    }
+  };
+
   const serveDragPath = (fsPath: string, meta: string, label: string): void => {
     const kind = kindOf(fsPath);
     try {
@@ -313,8 +350,7 @@ export const makeDnd72 = (ctx: Dnd72Ctx) => {
         return;
       }
       if (kind === "file") {
-        const b64 = readFileSync(fsPath).toString("base64").replace(/=+$/, "");
-        for (const f of serveDataFrames(meta, b64)) write(f, `${label} file`);
+        serveFile(fsPath, meta, label);
         return;
       }
     } catch (err) {

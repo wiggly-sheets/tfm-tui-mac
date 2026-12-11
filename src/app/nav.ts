@@ -164,13 +164,12 @@ type SessionSyncCtx = {
   activePane: () => PaneId;
   setActivePane: (id: PaneId) => void;
   config: Config;
-  isVirtualCwd: () => boolean;
 };
 
 export const makeSessionSync = (ctx: SessionSyncCtx) => {
   const scheduleSaveSession = debounced(400, () => {
     ctx.syncTabsFromState();
-    if (ctx.isVirtualCwd()) return;
+    // no isVirtualCwd() guard: fs/session's reader sanitizes virtual tabs, matching quit
     void saveSession(ctx.paneTabs(), ctx.activePane()).catch(() => {});
   });
 

@@ -111,17 +111,28 @@ export const nextPaneId = (tree: LayoutNode): PaneId => {
 export const mergeAdjacentSplits = (node: LayoutNode): LayoutNode => {
   if (node.kind === "leaf") return node;
   const mergedChildren: LayoutNode[] = [];
-  for (const child of node.children) {
+  // sizing.index names a child boundary; flattening a same-orientation child
+  // turns one boundary into several, so the index must move to the SAME
+  // boundary's new position or the ratio lands on an unrelated divider
+  const sizing = node.sizing;
+  let remapped = sizing?.index ?? 0;
+  let expandedBefore = 0; // merged entries before the current child
+  node.children.forEach((child, i) => {
     const normalizedChild = mergeAdjacentSplits(child);
-    if (normalizedChild.kind === "split" && normalizedChild.orientation === node.orientation) {
-      mergedChildren.push(...normalizedChild.children);
-    } else {
-      mergedChildren.push(normalizedChild);
-    }
-  }
+    const expanded =
+      normalizedChild.kind === "split" && normalizedChild.orientation === node.orientation
+        ? normalizedChild.children
+        : [normalizedChild];
+    // compare against the ORIGINAL index: the remapped one may collide with a
+    // later child's position and shift again
+    if (sizing && i === sizing.index) remapped = expandedBefore;
+    mergedChildren.push(...expanded);
+    expandedBefore += expanded.length;
+  });
   return {
     ...node,
     children: mergedChildren,
+    ...(sizing ? { sizing: { ...sizing, index: remapped } } : {}),
   };
 };
 
@@ -206,10 +217,15 @@ export const closePane = (tree: LayoutTree, targetId: PaneId): LayoutTree => {
     }
 
     const remainingChildren: LayoutNode[] = [];
-    for (const child of node.children) {
+    let removedIndex = -1;
+    node.children.forEach((child, i) => {
       const res = removeLeaf(child);
-      if (res !== null) remainingChildren.push(res);
-    }
+      if (res !== null) {
+        remainingChildren.push(res);
+      } else {
+        removedIndex = i;
+      }
+    });
 
     if (remainingChildren.length === 0) return null;
     if (remainingChildren.length === 1) {
@@ -217,9 +233,25 @@ export const closePane = (tree: LayoutTree, targetId: PaneId): LayoutTree => {
       return only ?? null;
     }
 
+    // sizing.index names the boundary after child index-1: keep it aimed at
+    // the same boundary after a sibling is removed. Removing a child before
+    // the boundary shifts it left (dropping it when no child remains before
+    // it — splitChildGrows would clamp index 0 back onto a different
+    // divider), removing the child at the boundary drops it, and removing
+    // one after it leaves the dragged pct untouched
+    let sizing = node.sizing;
+    if (sizing && removedIndex >= 0) {
+      if (removedIndex < sizing.index) {
+        sizing = sizing.index > 1 ? { ...sizing, index: sizing.index - 1 } : undefined;
+      } else if (removedIndex === sizing.index) {
+        sizing = undefined;
+      }
+    }
+
     return {
       ...node,
       children: remainingChildren,
+      sizing,
     };
   };
 
@@ -264,6 +296,41 @@ export const moveActiveTo = (tree: LayoutTree, activeId: PaneId, orientation: Sp
 };
 
 /**
+ * Pixel extents for one split's children over `total` cells.
+ *
+ * With a session sizing, the extents follow splitChildGrows — the SAME ratio
+ * the rendered tree applies through flexGrow (src/wiring/panes.ts,
+ * mouse-resize.ts), so after a divider drag the grid's column math matches the
+ * pane on screen instead of the old even division. Remainder cells go to the
+ * last child.
+ *
+ * Without a sizing (or with an unusable one), the historical even split
+ * applies: every child keeps `floor`, the surplus divides evenly and the
+ * remainder goes to the last child. When the area is too small for every
+ * child to keep the floor, the first (count-1) children still keep it and the
+ * LAST absorbs the shortfall (its rect may extend past the area edge — the
+ * renderer clips).
+ */
+export const splitExtents = (split: SplitNode, total: number, floor: number): number[] => {
+  const count = split.children.length;
+  if (count === 0) return [];
+  const grows = splitChildGrows(split);
+  if (split.sizing && grows.every((g) => Number.isFinite(g) && g > 0)) {
+    const sum = grows.reduce((a, b) => a + b, 0);
+    // clamp: a tiny area would otherwise hand a child a zero/unpaintable size
+    const out = grows.map((g) => Math.max(1, Math.floor((total * g) / sum)));
+    let used = 0;
+    for (let i = 0; i < count - 1; i++) used += out[i] ?? 0;
+    out[count - 1] = Math.max(1, total - used);
+    return out;
+  }
+  const surplus = total - floor * count;
+  const base = surplus >= 0 ? Math.floor(surplus / count) : 0;
+  const rem = surplus >= 0 ? surplus - base * count : surplus;
+  return Array.from({ length: count }, (_, i) => Math.max(1, floor + base + (i === count - 1 ? rem : 0)));
+};
+
+/**
  * Computes geometry rects for all nodes in the tree:
  * a v-split divides height, an h-split divides width.
  * Remainder pixels are distributed to the last child.
@@ -272,66 +339,20 @@ export const layoutGeometry = (tree: LayoutNode, rect: Rect): void => {
   tree.rect = { ...rect };
   if (tree.kind === "leaf") return;
 
-  const count = tree.children.length;
-  if (count === 0) return;
+  const vertical = tree.orientation === "v";
+  // vertical splits divide height (each leaf keeps >= 3 rows), horizontal
+  // ones divide width (>= 8 columns)
+  const sizes = splitExtents(tree, vertical ? rect.h : rect.w, vertical ? 3 : 8);
+  let cur = vertical ? rect.y : rect.x;
 
-  if (tree.orientation === "v") {
-    // vertical split divides height; each leaf keeps at least 3 rows.
-    // Surplus (total - floor*count) divides evenly with the remainder to the
-    // last child. When the terminal is too short for every leaf to keep the
-    // floor, the first (count-1) leaves still keep it and the LAST absorbs the
-    // shortfall (its rect may extend past the area edge — the renderer clips).
-    const floor = 3;
-    const total = rect.h;
-    const surplus = total - floor * count;
-    const base = surplus >= 0 ? Math.floor(surplus / count) : 0;
-    const rem = surplus >= 0 ? surplus - base * count : surplus;
-    let curY = rect.y;
-
-    for (let i = 0; i < count; i++) {
-      const child = tree.children[i];
-      if (!child) continue;
-      // clamp: a terminal too short for floor*count would otherwise hand the
-      // last child a negative height (unpaintable rect)
-      const childH = Math.max(1, floor + base + (i === count - 1 ? rem : 0));
-      const childRect: Rect = {
-        x: rect.x,
-        y: curY,
-        w: rect.w,
-        h: childH,
-      };
-      layoutGeometry(child, childRect);
-      curY += childH;
-    }
-  } else {
-    // horizontal split divides width; each leaf keeps at least 8 columns.
-    // Surplus (total - floor*count) divides evenly with the remainder to the
-    // last child. When the terminal is too narrow for every leaf to keep the
-    // floor, the first (count-1) leaves still keep it and the LAST absorbs the
-    // shortfall (its rect may extend past the area edge — the renderer clips).
-    const floor = 8;
-    const total = rect.w;
-    const surplus = total - floor * count;
-    const base = surplus >= 0 ? Math.floor(surplus / count) : 0;
-    const rem = surplus >= 0 ? surplus - base * count : surplus;
-    let curX = rect.x;
-
-    for (let i = 0; i < count; i++) {
-      const child = tree.children[i];
-      if (!child) continue;
-      // clamp: a terminal too narrow for floor*count would otherwise hand the
-      // last child a negative width (unpaintable rect)
-      const childW = Math.max(1, floor + base + (i === count - 1 ? rem : 0));
-      const childRect: Rect = {
-        x: curX,
-        y: rect.y,
-        w: childW,
-        h: rect.h,
-      };
-      layoutGeometry(child, childRect);
-      curX += childW;
-    }
-  }
+  tree.children.forEach((child, i) => {
+    const size = sizes[i] ?? 1;
+    const childRect: Rect = vertical
+      ? { x: rect.x, y: cur, w: rect.w, h: size }
+      : { x: cur, y: rect.y, w: size, h: rect.h };
+    layoutGeometry(child, childRect);
+    cur += size;
+  });
 };
 
 /**

@@ -284,6 +284,78 @@ describe("layout→geometry min-size clamp", () => {
   });
 });
 
+describe("layout→geometry follows the dragged split ratio", () => {
+  const hPair = (): SplitNode => ({
+    kind: "split",
+    orientation: "h",
+    children: [
+      { kind: "leaf", id: "p0" },
+      { kind: "leaf", id: "p1" },
+    ],
+  });
+
+  test("sizing [20,80] yields proportional widths, not an even division", () => {
+    const tree = hPair();
+    tree.sizing = { index: 1, pct: 20 };
+    layoutGeometry(tree, { x: 0, y: 0, w: 100, h: 10 });
+    expect(findLeaf(tree, "p0")?.rect).toEqual({ x: 0, y: 0, w: 20, h: 10 });
+    expect(findLeaf(tree, "p1")?.rect).toEqual({ x: 20, y: 0, w: 80, h: 10 });
+  });
+
+  test("absent sizing stays even (the historical division)", () => {
+    const tree = hPair();
+    layoutGeometry(tree, { x: 0, y: 0, w: 100, h: 10 });
+    expect(findLeaf(tree, "p0")?.rect).toEqual({ x: 0, y: 0, w: 50, h: 10 });
+    expect(findLeaf(tree, "p1")?.rect).toEqual({ x: 50, y: 0, w: 50, h: 10 });
+  });
+
+  test("an unusable sizing falls back to the even division", () => {
+    const tree = hPair();
+    tree.sizing = { index: 1, pct: Number.NaN };
+    layoutGeometry(tree, { x: 0, y: 0, w: 100, h: 10 });
+    expect(findLeaf(tree, "p0")?.rect?.w).toBe(50);
+    expect(findLeaf(tree, "p1")?.rect?.w).toBe(50);
+  });
+
+  test("v-split sizes height by the same ratio", () => {
+    const tree: SplitNode = {
+      kind: "split",
+      orientation: "v",
+      children: [
+        { kind: "leaf", id: "p0" },
+        { kind: "leaf", id: "p1" },
+      ],
+    };
+    tree.sizing = { index: 1, pct: 25 };
+    layoutGeometry(tree, { x: 0, y: 0, w: 100, h: 40 });
+    expect(findLeaf(tree, "p0")?.rect?.h).toBe(10);
+    expect(findLeaf(tree, "p1")?.rect?.h).toBe(30);
+  });
+
+  test("layout widths match the flexGrow shares for the same tree/size", () => {
+    const tree: SplitNode = {
+      kind: "split",
+      orientation: "h",
+      children: [
+        { kind: "leaf", id: "p0" },
+        { kind: "leaf", id: "p1" },
+        { kind: "leaf", id: "p2" },
+      ],
+    };
+    tree.sizing = { index: 2, pct: 60 };
+    const total = 201;
+    layoutGeometry(tree, { x: 0, y: 0, w: total, h: 10 });
+    // the rendered panes divide by flexGrow (splitChildGrows); the layout's
+    // pixel rects must follow the same shares (remainder to the last child)
+    const grows = splitChildGrows(tree);
+    const sum = grows.reduce((a, b) => a + b, 0);
+    const expected = grows.map((g) => Math.floor((total * g) / sum));
+    expected[expected.length - 1] = total - expected.slice(0, -1).reduce((a, b) => a + b, 0);
+    const widths = ["p0", "p1", "p2"].map((id) => findLeaf(tree, id)?.rect?.w);
+    expect(widths).toEqual(expected);
+  });
+});
+
 describe("directional pane focus (geometry, not document order)", () => {
   const rectsOf = (tree: LayoutNode) => leafRectsOf(tree, { x: 0, y: 0, w: 100, h: 40 });
 
@@ -380,5 +452,119 @@ describe("session split sizing", () => {
     const kept2 = closePane(two2, "p2");
     expect(leafIds(kept2)).toEqual(["p0", "p1"]);
     if (kept2.kind === "split") expect(kept2.sizing).toEqual({ index: 1, pct: 30 });
+  });
+
+  test("drag then split keeps the ratio on the same boundary after a merge", () => {
+    const two: SplitNode = {
+      kind: "split",
+      orientation: "h",
+      children: [
+        { kind: "leaf", id: "p0" },
+        { kind: "leaf", id: "p1" },
+      ],
+    };
+    two.sizing = { index: 1, pct: 70 };
+    // splitting p0 flattens h[h[p0,p2],p1] back to h[p0,p2,p1]
+    const { tree } = splitPane(two, "p0", "h", "p2");
+    if (tree.kind !== "split") throw new Error("expected split");
+    // the dragged p0|p1 boundary is the LAST divider now, not the first
+    expect(tree.sizing).toEqual({ index: 2, pct: 70 });
+    expect(splitChildGrows(tree)).toEqual([35, 35, 30]);
+  });
+
+  test("a merge BEFORE the dragged boundary shifts its index by the flattened count", () => {
+    const nested: SplitNode = {
+      kind: "split",
+      orientation: "h",
+      children: [
+        { kind: "leaf", id: "p0" },
+        {
+          kind: "split",
+          orientation: "h",
+          children: [
+            { kind: "leaf", id: "p1" },
+            { kind: "leaf", id: "p2" },
+          ],
+        },
+        { kind: "leaf", id: "p3" },
+      ],
+    };
+    nested.sizing = { index: 2, pct: 60 };
+    // h[p0, h[p1,p4,p2], p3] merges to h[p0,p1,p4,p2,p3]
+    const { tree } = splitPane(nested, "p1", "h", "p4");
+    if (tree.kind !== "split") throw new Error("expected split");
+    expect(tree.sizing).toEqual({ index: 4, pct: 60 });
+  });
+
+  test("the remap is computed once, not re-applied to a later child", () => {
+    const split: SplitNode = {
+      kind: "split",
+      orientation: "h",
+      children: [
+        {
+          kind: "split",
+          orientation: "h",
+          children: [
+            { kind: "leaf", id: "p0" },
+            { kind: "leaf", id: "p1" },
+            { kind: "leaf", id: "p2" },
+          ],
+        },
+        { kind: "leaf", id: "p3" },
+        { kind: "leaf", id: "p4" },
+        { kind: "leaf", id: "p5" },
+      ],
+    };
+    split.sizing = { index: 1, pct: 70 };
+    const merged = normalizeTree(split);
+    if (merged.kind !== "split") throw new Error("expected split");
+    // index 1 -> 3 after the 3-child flatten; child 3 must not shift it again
+    expect(merged.sizing).toEqual({ index: 3, pct: 70 });
+    expect(leafIds(merged)).toEqual(["p0", "p1", "p2", "p3", "p4", "p5"]);
+  });
+
+  const flat3 = (sizing: { index: number; pct: number }): SplitNode => ({
+    kind: "split",
+    orientation: "h",
+    children: [
+      { kind: "leaf", id: "p0" },
+      { kind: "leaf", id: "p1" },
+      { kind: "leaf", id: "p2" },
+    ],
+    sizing,
+  });
+
+  test("closing a pane before the dragged boundary shifts the boundary left", () => {
+    const closed = closePane(flat3({ index: 2, pct: 60 }), "p0");
+    expect(leafIds(closed)).toEqual(["p1", "p2"]);
+    if (closed.kind !== "split") throw new Error("expected split");
+    expect(closed.sizing).toEqual({ index: 1, pct: 60 });
+    expect(splitChildGrows(closed)).toEqual([60, 40]);
+  });
+
+  test("closing the pane at the dragged boundary drops the sizing", () => {
+    const closed = closePane(flat3({ index: 1, pct: 20 }), "p1");
+    expect(leafIds(closed)).toEqual(["p0", "p2"]);
+    if (closed.kind !== "split") throw new Error("expected split");
+    expect(closed.sizing).toBeUndefined();
+    expect(splitChildGrows(closed)).toEqual([50, 50]);
+  });
+
+  test("closing a pane after the dragged boundary keeps the sizing", () => {
+    const closed = closePane(flat3({ index: 1, pct: 20 }), "p2");
+    expect(leafIds(closed)).toEqual(["p0", "p1"]);
+    if (closed.kind !== "split") throw new Error("expected split");
+    expect(closed.sizing).toEqual({ index: 1, pct: 20 });
+    expect(splitChildGrows(closed)).toEqual([20, 80]);
+  });
+
+  test("closing the only pane before the boundary drops the sizing instead of re-aiming it", () => {
+    // stale index 1 on the remaining pair read as a 20/80 split, though the
+    // two survivors were the 40/40 remainder — dropping gives the even split
+    const closed = closePane(flat3({ index: 1, pct: 20 }), "p0");
+    expect(leafIds(closed)).toEqual(["p1", "p2"]);
+    if (closed.kind !== "split") throw new Error("expected split");
+    expect(closed.sizing).toBeUndefined();
+    expect(splitChildGrows(closed)).toEqual([50, 50]);
   });
 });

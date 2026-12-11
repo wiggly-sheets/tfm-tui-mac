@@ -19,7 +19,7 @@
 // that reports SGR pixels or kitty graphics upgrades to the full drag.
 
 import type { TerminalCapabilities } from "@opentui/core";
-import type { ClipItem } from "../input/grid-input";
+import type { ClipItem } from "../lib/file-op-types";
 
 export type DragPath = "osc72" | "sgr" | "fallback";
 

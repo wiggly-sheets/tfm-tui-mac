@@ -242,12 +242,7 @@ describe("makeSessionSync", () => {
     makeTabs(b, { onChanged() {}, status() {}, quit() {} }),
   ];
 
-  const mkCtx = (
-    models: ReturnType<typeof mkModels>,
-    paneRef: { v: PaneId },
-    config: any,
-    isVirtualCwd = () => false,
-  ) => {
+  const mkCtx = (models: ReturnType<typeof mkModels>, paneRef: { v: PaneId }, config: any) => {
     const ensured: PaneId[] = [];
     return {
       ensured,
@@ -268,7 +263,6 @@ describe("makeSessionSync", () => {
           paneRef.v = id;
         },
         config,
-        isVirtualCwd,
       }),
     };
   };
@@ -390,21 +384,22 @@ describe("makeSessionSync", () => {
     }
   });
 
-  test("scheduleSaveSession skips virtual cwds", async () => {
+  test("scheduleSaveSession saves virtual cwds too (the reader sanitizes them)", async () => {
     const stateDir = mkdtempSync(path.join(os.tmpdir(), "tfm-sess-virt-"));
     process.env.XDG_STATE_HOME = stateDir;
     try {
-      const models = mkModels(mkState("recent://"), mkState("recent://"));
-      const { scheduleSaveSession } = mkCtx(models, { v: "p0" }, { ui: { restoreSession: false } }, () => true);
+      const models = mkModels(mkState(RECENT_URI), mkState("/b"));
+      const { scheduleSaveSession } = mkCtx(models, { v: "p0" }, { ui: { restoreSession: false } });
       scheduleSaveSession();
-      await new Promise((r) => setTimeout(r, 550));
-      let threw = false;
-      try {
-        require("node:fs").statSync(path.join(stateDir, "tfm", "session.json"));
-      } catch {
-        threw = true;
-      }
-      expect(threw).toBe(true);
+      const file = path.join(stateDir, "tfm", "session.json");
+      await settleUntil(() => {
+        try {
+          const doc = JSON.parse(require("node:fs").readFileSync(file, "utf8"));
+          return doc.panes[0].tabs[0].history[0] === RECENT_URI && doc.panes[1].tabs[0].history[0] === "/b";
+        } catch {
+          return false;
+        }
+      });
     } finally {
       delete process.env.XDG_STATE_HOME;
     }

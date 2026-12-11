@@ -76,12 +76,16 @@ export const dedupeStagedName = (dir: string, base: string): string => {
 // a symlink's target is attacker-controlled bytes — an absolute target or a
 // ../ escapes the staging dir and lands in cwd via runTransfer. Reject
 // anything that isn't a relative path inside stagingDir.
-const safeSymlinkTarget = (target: string, stagingDir: string): boolean => {
+const safeSymlinkTarget = (target: string, stagingDir: string, dest: string): boolean => {
   if (!target || target.includes("\0")) return false;
   if (path.isAbsolute(target)) return false;
-  const resolved = path.resolve(stagingDir, target);
+  // the target resolves against the LINK's own directory, not the staging
+  // root — ../shared/file from staging/sub/link lands inside staging, while
+  // the same target from the root escapes it. Segment check is exact:
+  // only a whole ".." segment escapes, "..notes" is a plain in-root name.
+  const resolved = path.resolve(path.dirname(dest), target);
   const rel = path.relative(stagingDir, resolved);
-  return !rel.startsWith("..") && !path.isAbsolute(rel);
+  return !(rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel));
 };
 
 export const createRemoteStaging = (deps: RemoteStagingDeps): RemoteStaging => {
@@ -95,7 +99,7 @@ export const createRemoteStaging = (deps: RemoteStagingDeps): RemoteStaging => {
     stagedBytes += data.length;
     if (X === 1) {
       const target = data.toString("utf8");
-      if (!safeSymlinkTarget(target, dir)) throw new Error(`bad symlink target ${JSON.stringify(target)}`);
+      if (!safeSymlinkTarget(target, dir, dest)) throw new Error(`bad symlink target ${JSON.stringify(target)}`);
       symlinkSync(target, dest);
       return;
     }

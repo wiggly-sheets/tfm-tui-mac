@@ -15,7 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { makeDnd72, splitOsc72Seq, type Dnd72Ctx } from "./dnd72";
 import { gridDrag } from "../input/grid-input";
-import { startDropFrame, uriListPayload } from "./osc72";
+import { serveDataFrames, startDropFrame, uriListPayload } from "./osc72";
 import { trashFilesDir } from "../fs/fsutil";
 
 // trash-place routing compares against trashDir() (XDG-aware), so sandbox
@@ -959,6 +959,32 @@ describe("remote serve (t=k)", () => {
       const bytes = Buffer.concat(frames.slice(0, -1).map((f) => Buffer.from(payloadOf(f), "base64")));
       expect(bytes.equals(Buffer.alloc(4000, 7))).toBe(true);
       expect(payloadOf(frames[frames.length - 1]!)).toBe(""); // EOF
+      gridDrag.keys = null;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("streamed file frames are byte-identical to the buffered serveDataFrames output", () => {
+    const dir = serveDir();
+    try {
+      const files: Array<[string, Buffer]> = [
+        ["empty.bin", Buffer.alloc(0)],
+        ["small.bin", Buffer.from("serve-bytes")],
+        ["block.bin", Buffer.alloc(3072, 1)], // exactly one full block
+        ["multi.bin", Buffer.alloc(3072 * 2 + 1000, 9)], // full blocks + padded tail
+      ];
+      for (const [name, content] of files) writeFileSync(path.join(dir, name), content);
+      const { ctx, feed, tx } = baseCtx();
+      makeDnd72(ctx);
+      gridDrag.keys = files.map(([name]) => ({ path: path.join(dir, name), isDir: false }));
+      feed("t=o:x=64:y=10");
+      files.forEach(([, content], i) => {
+        tx.length = 0;
+        feed(`t=k:x=${i + 1}`);
+        const encoded = content.toString("base64").replace(/=+$/, "");
+        expect(tx).toEqual(serveDataFrames(`t=k:x=${i + 1}`, encoded));
+      });
       gridDrag.keys = null;
     } finally {
       rmSync(dir, { recursive: true, force: true });
