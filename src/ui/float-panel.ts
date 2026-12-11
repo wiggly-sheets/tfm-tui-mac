@@ -21,8 +21,8 @@ export type FloatPanelDeps = {
   byId(id: string): MaybeNode;
   uiStyle(): UiStyle;
   colors(): Theme;
-  /** pointer shape sink (OSC 22); absent = no pointer changes */
-  setPointer?(style: PointerStyle): void;
+  /** pointer shape sink (OSC 22) */
+  setPointer(style: PointerStyle): void;
 };
 
 export type FloatPanelOpts<P, T> = {
@@ -78,7 +78,7 @@ export const makeFloatPanel = <P = void, T = unknown>(
     const scrim = deps.byId(opts.id);
     scrim?.parent?.remove(scrim);
     // hovered rows/buttons have no mouse-out (their nodes are gone) — restore
-    deps.setPointer?.("default");
+    deps.setPointer("default");
     opts.onClose?.();
   };
 
@@ -94,7 +94,7 @@ export const makeFloatPanel = <P = void, T = unknown>(
     }
     deps.floats.open(opts.kind, rawClose);
     opened = true;
-    if (opts.pointer) deps.setPointer?.(opts.pointer);
+    if (opts.pointer) deps.setPointer(opts.pointer);
     mounted = opts.mount(payload);
     const focusId = opts.focusId?.() ?? null;
     if (focusId) {

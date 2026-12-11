@@ -80,6 +80,7 @@ describe("help panel tips section", () => {
       keybinds: () => [],
       renderer: () => t.renderer as any,
       termH: () => 24,
+      platform: () => "linux",
     });
     await t.renderOnce();
     return panel;

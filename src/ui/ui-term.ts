@@ -76,11 +76,10 @@ type TermCtx = {
   // through this seam instead of forking a real shell.
   spawnPty?(o: TermSpawnOpts): TermChild;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
   // transparent-bg force: the VT's default-bg cells compose as the terminal
-  // default instead of the theme bg. Absent = opaque (old fakes keep working).
-  transparentForce?(): boolean;
+  // default instead of the theme bg.
+  transparentForce(): boolean;
 };
 
 // Theme's 16 ANSI slots as const keys — the OSC 4 palette maps over them
@@ -161,7 +160,7 @@ export const makeTerminal = (ctx: TermCtx) => {
         header,
         hot
           ? { backgroundColor: colors.hoverBg }
-          : ctx.uiStyle() === "solid" && !ctx.transparentForce?.()
+          : ctx.uiStyle() === "solid" && !ctx.transparentForce()
             ? { backgroundColor: colors.sidebarBg }
             : {},
       );
@@ -230,7 +229,7 @@ export const makeTerminal = (ctx: TermCtx) => {
   // force switch: applyConfig calls this on every theme/transparent flip
   // (both ride themeSig), so the open pane flips without close/reopen.
   const syncTerminalTheme = (): void => {
-    const force = ctx.transparentForce?.() ?? false;
+    const force = ctx.transparentForce();
     if (term) {
       try {
         term.transparentBackground = force;
@@ -297,7 +296,7 @@ export const makeTerminal = (ctx: TermCtx) => {
     } catch {}
     // the host's out never fires (its nodes are destroyed below) — restore
     // here or a keyboard-close while hovering sticks the pointer
-    ctx.setPointer?.("default");
+    ctx.setPointer("default");
     try {
       termChild?.kill();
     } catch {}
@@ -387,12 +386,12 @@ export const makeTerminal = (ctx: TermCtx) => {
     const hostHover = hoverEvents((on) => {
       if (!on) {
         paintHeaderCue(false);
-        ctx.setPointer?.(gridDrag.active ? "grabbing" : "default");
+        ctx.setPointer(gridDrag.active ? "grabbing" : "default");
         return;
       }
       // a drag owns the pointer — same rule as the sidebar rows
       if (gridDrag.active) paintHeaderCue(true);
-      else ctx.setPointer?.("pointer");
+      else ctx.setPointer("pointer");
     });
     host.onMouseMove = hostHover.onMouseMove;
     host.onMouseOut = hostHover.onMouseOut;
@@ -410,7 +409,7 @@ export const makeTerminal = (ctx: TermCtx) => {
         paddingLeft: 1,
         // same condition as rethemeChrome's tfm-term-header repaint: solid
         // without transparent-bg force keeps the fill, otherwise bare
-        ...(ctx.uiStyle() === "solid" && !ctx.transparentForce?.() ? { backgroundColor: colors.sidebarBg } : {}),
+        ...(ctx.uiStyle() === "solid" && !ctx.transparentForce() ? { backgroundColor: colors.sidebarBg } : {}),
       },
       Text({ content: ` terminal · ${cwd}`, fg: colors.sidebarFgMuted }),
       Box({ flexGrow: 1 }),
@@ -426,7 +425,7 @@ export const makeTerminal = (ctx: TermCtx) => {
       // the pane opts into the terminal showing through only under
       // transparent-bg force (`on` keeps panels painted, so the VT stays
       // opaque there) — default-bg cells compose as terminal-default.
-      transparentBackground: ctx.transparentForce?.() ?? false,
+      transparentBackground: ctx.transparentForce(),
       onData: (data: Uint8Array) => {
         // the only PTY write without a guard — a keystroke landing between
         // shell death and the exited callback nulling termChild threw
@@ -470,11 +469,15 @@ export const makeTerminal = (ctx: TermCtx) => {
       closeTerminalPane();
       return;
     }
-    termChild.exited
-      .then(() => {
-        if (termChild) closeTerminalPane();
-      })
-      .catch(() => {});
+    const child = termChild;
+    if (child) {
+      child.exited
+        .then(() => {
+          // a reopened pane owns a NEW child: a stale exit must not close it
+          if (termChild === child) closeTerminalPane();
+        })
+        .catch(() => {});
+    }
     syncTerminalTheme();
     void ctx.drainIconQueue();
     ctx.renderAll();

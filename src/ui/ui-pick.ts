@@ -39,8 +39,8 @@ type PickCtx = {
   // live item source — read fresh on every open so remaps and plugin
   // contributions apply without rebuilds
   commands(): PickItem[];
-  // runtime isolation for plugin-contributed items (optional; silent when absent)
-  onError?: (err: unknown) => void;
+  // runtime isolation for plugin-contributed items
+  onError(err: unknown): void;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
   setPointer(style: PointerStyle): void;
 };
@@ -219,7 +219,7 @@ export const makePick = (ctx: PickCtx) => {
     // would leave rejections unhandled and unreported.
     invokeIsolated(
       () => item.run(),
-      (err) => ctx.onError?.(err),
+      (err) => ctx.onError(err),
     );
   };
 

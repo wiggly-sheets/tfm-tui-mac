@@ -64,11 +64,11 @@ type SettingsPanelHooks = {
   // live description-footer repaint (by id, never a rebuild)
   paintDesc(text: string): void;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes. Repeat-safe: the setter dedupes.
-  setPointer?(style: PointerStyle): void;
+  // Repeat-safe: the setter dedupes.
+  setPointer(style: PointerStyle): void;
   // debug sink for a throwing plugin row reached from a panel handler (the
-  // shell wires dlog); optional so panel tests stay sink-free
-  log?(message: string): void;
+  // shell wires dlog)
+  log(message: string): void;
 };
 
 // settings panel is wider than the root menu (categories + value columns +
@@ -303,7 +303,7 @@ export const renderSettingsPanel = (
             // position truth (pointer) before change truth (highlight): the
             // keyboard cursor may already sit here, in which case no repaint
             // runs but the shape must still set
-            h.setPointer?.("pointer");
+            h.setPointer("pointer");
             if (st.capturing !== null || st.hoverCat === gi) return;
             const prev = st.hoverCat;
             st.hoverCat = gi;
@@ -318,7 +318,7 @@ export const renderSettingsPanel = (
           onMouseOut: () => {
             if (st.hoverCat !== gi) return;
             st.hoverCat = -1;
-            h.setPointer?.("default");
+            h.setPointer("default");
             h.paintCatAt(gi, false);
             h.setIconState(slot.spec, active ? IconStateIdx.Active : IconStateIdx.Rest);
           },
@@ -393,12 +393,12 @@ const renderRowPane = (
     onMouseMove: () => {
       // position truth (pointer) before change truth (highlight) — the shell
       // owns the prev/next repaint sequence (selectRow)
-      h.setPointer?.("pointer");
+      h.setPointer("pointer");
       if (st.capturing !== null) return;
       h.selectRow(index);
     },
     onMouseOut: () => {
-      h.setPointer?.("default");
+      h.setPointer("default");
     },
   });
 
@@ -469,20 +469,20 @@ const renderRowPane = (
             h.selectRow(index);
             h.afterAdjust(index, rowSpec);
           } catch (err) {
-            h.log?.(`settings chevron: row threw: ${errMessage(err)}`);
+            h.log(`settings chevron: row threw: ${errMessage(err)}`);
           }
         },
         // move, not over (same synthetic-over trap as rows — a rebuild under
         // a stationary cursor re-fires "over" and the stale `active` capture
         // would paint the wrong state)
         onMouseMove: () => {
-          h.setPointer?.("pointer");
+          h.setPointer("pointer");
           h.setOnId(tId, (n) => {
             n.fg = c.white;
           });
         },
         onMouseOut: () => {
-          h.setPointer?.("default");
+          h.setPointer("default");
           h.setOnId(tId, (n) => {
             n.fg = chevOn() ? c.white : c.sidebarFgMuted;
           });

@@ -36,6 +36,9 @@ export const warmEmbeddedIcons = (): void => {
 
 export const svgAssetPath = (name: string): string => `${import.meta.dir}/../../../assets/icons/${name}.svg`;
 
+export const loadSvgText = async (name: string): Promise<string> =>
+  (await embeddedIconTexts()).get(name) ?? readFileSync(svgAssetPath(name), "utf8");
+
 // --- outline icon table -----------------------------------------------------
 
 export const OUTLINE_ICONS: ReadonlySet<string> = new Set([
@@ -99,7 +102,7 @@ export const svgSourceMtime = (name: string): number => {
 export const svgAspect = async (name: string): Promise<number | null> => {
   let svg: string;
   try {
-    svg = (await embeddedIconTexts()).get(name) ?? readFileSync(svgAssetPath(name), "utf8");
+    svg = await loadSvgText(name);
   } catch {
     return null;
   }

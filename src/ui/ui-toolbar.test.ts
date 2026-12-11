@@ -344,6 +344,33 @@ describe("renderCrumbs directory-change animation", () => {
     }
   });
 
+  test("a signature change while editing keeps the typed value and the same input", async () => {
+    // the sweep used to run before the lookup, so "existing" was always null:
+    // every signature change (cwd/theme flip mid-edit) destroyed the editor
+    // and rebuilt it from cwd, losing the typed text and cursor
+    const t = await createTestRenderer({ width: 200, height: 6 });
+    try {
+      let cwd = "/x/alpha";
+      const tb = mkToolbar(t, "tfm-p0-", cwd, { cwdOf: () => cwd });
+      t.renderer.root.add(tb.makeToolbarShell());
+      await t.renderOnce();
+      tb.renderCrumbs();
+      tb.enterPathEdit();
+      const input = t.renderer.root.findDescendantById("tfm-p0-path-input") as any;
+      expect(input).toBeTruthy();
+      input.value = "/typed/but/not/committed";
+      input.cursorOffset = 6;
+      cwd = "/x/alpha/beta";
+      tb.renderCrumbs();
+      const after = t.renderer.root.findDescendantById("tfm-p0-path-input") as any;
+      expect(after).toBe(input);
+      expect(after.value).toBe("/typed/but/not/committed");
+      expect(after.cursorOffset).toBe(6);
+    } finally {
+      t.renderer.destroy();
+    }
+  });
+
   test("path-edit rebuilds never animate", async () => {
     const t = await createTestRenderer({ width: 200, height: 6 });
     try {

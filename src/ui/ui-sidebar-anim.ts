@@ -141,7 +141,7 @@ const makeIntroAnim = <O extends IntroOpts>(
   const cancelGate = (): void => {
     if (frameCb) {
       try {
-        ctx.renderer?.removeFrameCallback?.(frameCb);
+        ctx.renderer.removeFrameCallback(frameCb);
       } catch {}
       frameCb = null;
     }
@@ -280,6 +280,9 @@ const makeIntroAnim = <O extends IntroOpts>(
     }
   };
 
+  // A renderer without a frame loop (unit-test fakes) must never reach
+  // engine.attach: attach overwrites the singleton's renderer BEFORE calling
+  // setFrameCallback, so a fake wedges the shared engine.
   try {
     if (typeof ctx.renderer?.setFrameCallback === "function") engine.attach(ctx.renderer);
   } catch {}

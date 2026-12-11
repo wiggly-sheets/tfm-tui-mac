@@ -39,8 +39,7 @@ export type RenameCtx = {
   focusKeys(): string[];
   selectTileAt(idx: number): boolean;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
 };
 
 // nautilus naming for an unused "Untitled …" base: "Untitled 2.txt", "Untitled 3.txt" …
@@ -81,7 +80,7 @@ export const makeRename = (ctx: RenameCtx) => {
     // the editor is gone — the cursor sits over its tile, but the tile's
     // over won't re-fire under a stationary mouse, so default (stale-
     // until-move, same rule as the highlight paint)
-    ctx.setPointer?.("default");
+    ctx.setPointer("default");
     const input = ctx.byId(edit.inputId);
     const value = String(input?.value ?? "").trim();
     if (input) {
@@ -226,7 +225,7 @@ export const makeRename = (ctx: RenameCtx) => {
     } catch {}
     renameEdit = { key, inputId, ...(createKind ? { createKind } : {}) };
     // the editor owns the keyboard now — text pointer until it lands
-    ctx.setPointer?.("text");
+    ctx.setPointer("text");
     input.on?.("enter", () => finishInlineRename(true));
     const prevHandler = input.handleKeyPress?.bind(input);
     input.handleKeyPress = (k: KeyEvent) => {

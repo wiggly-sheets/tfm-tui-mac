@@ -31,7 +31,7 @@ describe("plugin slots host", () => {
     const status = Box({ id: "tfm-status", width: "100%", height: 1, flexDirection: "row" });
     t.renderer.root.add(status);
     await t.renderOnce();
-    const slots = makePluginSlots({ renderer: t.renderer, context });
+    const slots = makePluginSlots({ renderer: t.renderer, context, log: () => {} });
     const unreg = slots.register({
       id: "clock",
       slots: { statusbar: () => new TextRenderable(t.renderer, { content: "CLOCK" }) },
@@ -54,7 +54,7 @@ describe("plugin slots host", () => {
     const sidebar = Box({ id: "tfm-sidebar-root", width: "100%", flexDirection: "column" });
     t.renderer.root.add(sidebar);
     await t.renderOnce();
-    const slots = makePluginSlots({ renderer: t.renderer, context });
+    const slots = makePluginSlots({ renderer: t.renderer, context, log: () => {} });
     slots.register({
       id: "foot",
       slots: { "sidebar-footer": () => new TextRenderable(t.renderer, { content: "FOOTERX" }) },
@@ -71,7 +71,7 @@ describe("hot-reload overlap (regression)", () => {
     const status = Box({ id: "tfm-status-ovl", width: "100%", height: 1, flexDirection: "row" });
     t.renderer.root.add(status);
     await t.renderOnce();
-    const slots = makePluginSlots({ renderer: t.renderer, context });
+    const slots = makePluginSlots({ renderer: t.renderer, context, log: () => {} });
     // the loader loads the NEW generation first, then disposes the old — the
     // registry rejects duplicate ids, so the host must assign unique ones
     const unreg1 = slots.register({

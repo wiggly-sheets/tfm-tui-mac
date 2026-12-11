@@ -8,7 +8,8 @@ import { isAppBundle, isDarwin } from "../fs/darwin";
 import { RECENT_URI, STARRED_URI, isVirtualUri } from "../fs/uri";
 import type { CompressionFormat } from "../fs/archive";
 import type { ListEntry } from "./ui-menu";
-import type { ClipItem, GridTileRef } from "../input/grid-input";
+import type { ClipItem } from "../lib/file-op-types";
+import type { GridTileRef } from "../input/grid-input";
 import type { LoadedPlugin, PluginFileMenuEntry } from "../plugins/plugin-api";
 import { invokeIsolated } from "../lib/uiutil";
 import type { SortMode } from "../lib/sort";
@@ -44,8 +45,8 @@ export type MenuEntriesCtx = {
   selPaths(): ClipItem[];
   openFileDefault(p: string): void;
   // reveal in the OS file manager: Finder select on macOS, parent folder on
-  // Linux. Optional so old fakes keep working; wiring always supplies it.
-  reveal?(p: string): void;
+  // Linux.
+  reveal(p: string): void;
   // executable launches (the Run prompt's actions, shared with double-click)
   isExecutable(path: string): boolean;
   runExecutable(path: string): void;
@@ -69,12 +70,12 @@ export type MenuEntriesCtx = {
   compressTo(paths: string[]): void;
   // state is a stable object ref — mutated in place by pick()
   sortState: { sortBy: SortMode; sortAsc: boolean };
-  // installed plugins (loader aggregates them; absent = no plugin section).
+  // installed plugins (loader aggregates them; an empty list = no plugin section).
   // fileMenu builders run with the selection-aware paths at menu-build time.
-  plugins?: () => LoadedPlugin[];
+  plugins(): LoadedPlugin[];
   // runtime isolation: a throwing plugin run() must never break the menu's
   // close path — reported once per invocation, menu stays intact.
-  onPluginError?: (pluginName: string, err: unknown) => void;
+  onPluginError(pluginName: string, err: unknown): void;
 };
 
 // "Paste" / "Paste 3 items" — shared by sidebar, file menu and empty-area menu
@@ -115,7 +116,7 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
             // try/catch alone would leave rejections unhandled and unreported.
             invokeIsolated(
               () => run(paths),
-              (err) => ctx.onPluginError?.(pluginName, err),
+              (err) => ctx.onPluginError(pluginName, err),
             );
           }),
       });
@@ -129,7 +130,7 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
     paths: string[],
   ): ListEntry[] => {
     const extra: ListEntry[] = [];
-    for (const p of ctx.plugins?.() ?? []) {
+    for (const p of ctx.plugins()) {
       try {
         extra.push(...toListEntries(p.name, build(p), paths));
       } catch {}
@@ -362,13 +363,11 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
         ],
       });
     }
-    if (ctx.reveal) {
-      entries.push({
-        icon: "eye",
-        label: isDarwin() ? "Reveal in Finder" : "Show in file manager",
-        action: () => act(() => ctx.reveal?.(targetPath)),
-      });
-    }
+    entries.push({
+      icon: "eye",
+      label: isDarwin() ? "Reveal in Finder" : "Show in file manager",
+      action: () => act(() => ctx.reveal(targetPath)),
+    });
     // actions apply to the whole live selection when the right-clicked tile is
     // part of it (Nautilus behavior), otherwise just this tile
     const inSel = !!ctx.tileRefs.get(targetPath)?.selected;

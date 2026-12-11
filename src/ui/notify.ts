@@ -191,7 +191,7 @@ export const makeNotify = (
     let y = 1;
     for (const t of toasts) {
       tops.push(y);
-      y += (t.height ?? 3) + 1;
+      y += t.height + 1;
     }
     return { tops, end: y };
   };

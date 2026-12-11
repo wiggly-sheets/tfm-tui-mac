@@ -80,22 +80,4 @@ describe("info visibility guard", () => {
     expect(pane.addCount()).toBe(1); // debounced: one paint, not five
     expect(pane.childCount()).toBe(1); // one "no selection" Text
   });
-
-  test("an absent infoVisible gate is treated as visible", () => {
-    const clock = mkClock();
-    const pane = mkPane();
-    const info = makeInfoSidebar({
-      byId: () => pane.node as any,
-      colors: () => COLORS,
-      infoEnabled: () => true,
-      infoWidth: () => 40,
-      home: "/home",
-      focusKey: () => null,
-      tileRefs: new Map(),
-      sched: clock.sched,
-    });
-    info.renderInfo();
-    clock.flush();
-    expect(pane.addCount()).toBe(1);
-  });
 });

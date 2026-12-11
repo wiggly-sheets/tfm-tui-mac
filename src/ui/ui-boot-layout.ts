@@ -171,6 +171,10 @@ export const buildAppContainer = (o: AppContainerOpts): SlotElement =>
 // their byte-identical legacy ids (paneColId/paneHostId); new leaves share the
 // same shape. `host` is returned so wiring/panes can mount the scroller in it. ---
 
+// the tab-chip vocabulary (ui-chrome renderTabbar) only paints the legacy
+// p0/p1 strips. A p2+ leaf would get an empty strip, so it never shows one.
+const rendersTabChips = (id: PaneId): boolean => id === "p0" || id === "p1";
+
 // [ui] pathbar-position: where the breadcrumb toolbar sits in the column.
 // wiring/panes supplies it per call (() => core.config.ui.pathbarPosition);
 // there is no module-level fallback, so a missing value is a wiring bug.
@@ -190,7 +194,7 @@ export const buildPaneColumn = (o: {
     // tab chips shrink to fit, and past the minimum the tail clips here
     // instead of bleeding over the grid
     overflow: "hidden",
-    visible: o.tabBarVisible,
+    visible: o.tabBarVisible && rendersTabChips(o.id),
   });
   const pos = o.pathbarPosition();
   const kids: SlotElement[] =
@@ -254,10 +258,6 @@ type PaneScrollerCtx = {
   clearTileSelection: () => void;
   openContextMenu: (x: number, y: number, title: string, entries: ListEntry[]) => void;
   emptyAreaEntries: (x: number, y: number) => ListEntry[];
-  // console mode: the drag ghost + rubber band paint the selection-bar idiom
-  // (black bar + white label) instead of the accent chip (white on grey is
-  // invisible). Optional so tests stay light.
-  isTtyMode?(): boolean;
 };
 
 // grid scroller thumb/track in theme colors instead of the upstream gray
@@ -329,7 +329,7 @@ export const buildPaneScroller = (ctx: PaneScrollerCtx): ScrollBoxRenderable => 
 // --- Boot overlays: the rubber-band selection rect and the drag ghost. Built
 // ONCE, post-mount, and live for the whole app lifetime. Ids must stay
 // byte-identical (BAND_ID, DRAG_GHOST_ID + its `-label`). ---
-export const buildBootOverlays = (ctx: { renderer: CliRenderer; colors: Theme; isTtyMode?(): boolean }): void => {
+export const buildBootOverlays = (ctx: { renderer: CliRenderer; colors: Theme; isTtyMode(): boolean }): void => {
   try {
     ctx.renderer.root.add(
       Box({
@@ -339,7 +339,7 @@ export const buildBootOverlays = (ctx: { renderer: CliRenderer; colors: Theme; i
         zIndex: 2500,
         border: true,
         borderStyle: "rounded",
-        borderColor: ctx.isTtyMode?.() ? ctx.colors.hoverBg : ctx.colors.accent,
+        borderColor: ctx.isTtyMode() ? ctx.colors.hoverBg : ctx.colors.accent,
       }),
     );
   } catch (err) {
@@ -358,14 +358,14 @@ export const buildBootOverlays = (ctx: { renderer: CliRenderer; colors: Theme; i
           width: 12,
           height: 1,
           zIndex: 4000,
-          backgroundColor: ctx.isTtyMode?.() ? ctx.colors.accentBg : ctx.colors.accent,
+          backgroundColor: ctx.isTtyMode() ? ctx.colors.accentBg : ctx.colors.accent,
           flexDirection: "row",
           paddingLeft: 1,
         },
         Text({
           id: `${DRAG_GHOST_ID}-label`,
           content: "moving 0 items",
-          fg: ctx.isTtyMode?.() ? ctx.colors.white : ctx.colors.bg,
+          fg: ctx.isTtyMode() ? ctx.colors.white : ctx.colors.bg,
         }),
       ),
     );

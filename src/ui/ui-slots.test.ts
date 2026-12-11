@@ -405,6 +405,9 @@ describe("isFloatRootId", () => {
       "tfm-yesno",
       "tfm-pick",
       "tfm-bulkrename",
+      "tfm-goto",
+      "tfm-quicklook",
+      "tfm-toolbar-palette",
     ]) {
       expect(isFloatRootId(id)).toBe(true);
     }

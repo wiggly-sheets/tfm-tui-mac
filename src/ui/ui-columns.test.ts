@@ -150,6 +150,7 @@ const makeRenderer = (binds: Record<string, string[]> | null, over: Partial<Colu
     previewEnabled: () => false,
     previewWidth: () => 0,
     viewMode: () => "columns",
+    transparentForce: () => false,
     wrapMode: () => "none",
     reservedRight: () => 0,
     cellMetrics: () => ({ cellW: 10, cellH: 20, aspect: 0.5 }),
@@ -166,7 +167,8 @@ const makeRenderer = (binds: Record<string, string[]> | null, over: Partial<Colu
     isCutKey: () => false,
     fileAnim: () => null,
     fileAnimVisibleOnly: () => false,
-    ...(binds ? { keybinds: (a: KeyAction) => binds[a] ?? [] } : {}),
+    keybinds: (a: KeyAction) => binds?.[a] ?? [],
+    onSelect: () => {},
     ...over,
   };
   return makeColumnsRenderer(ctx);
@@ -197,7 +199,7 @@ describe("columns key claims (modifiers/remaps fall through)", () => {
     expect(r.handleKey({ name: "b", ctrl: true })).toBe(true);
   });
 
-  test("without a keybind seam only unmodified defaults match (old fakes)", () => {
+  test("an action with no bound spec matches only its unmodified default key", () => {
     const r = makeRenderer(null);
     expect(r.handleKey({ name: "left" })).toBe(true);
     expect(r.handleKey({ name: "left", meta: true })).toBe(false);

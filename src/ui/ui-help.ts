@@ -12,9 +12,8 @@ export type HelpDeps = {
   keybinds(a: KeyAction): string[];
   renderer(): CliRenderer;
   termH(): number;
-  // optional so existing test fakes keep the full tip pool; wiring passes the
   // live platform so macOS does not advertise a Linux-console tool (gpm)
-  platform?(): string;
+  platform(): string;
 };
 
 // wide poster width, clamped to the terminal by the shell. The 48-column
@@ -277,7 +276,7 @@ export const renderHelpPanel = (c: Theme, panel: NodeLike, deps: HelpDeps): void
     scrollY: true,
     viewportCulling: true,
   });
-  scroller.add(shell(hero(c), cards, mouseStrip(c), tipsStrip(c, tipsFor(deps.platform?.() ?? "linux"))));
+  scroller.add(shell(hero(c), cards, mouseStrip(c), tipsStrip(c, tipsFor(deps.platform()))));
   panel.add(scroller);
   // pinned below the scroller: always visible, never scrolls away
   panel.add(footerNote(c));

@@ -219,6 +219,8 @@ describe("syncTerminalHeight", () => {
       home: "/tmp",
       finishDrag: () => {},
       dlog: () => {},
+      setPointer: () => {},
+      transparentForce: () => false,
     } as any);
 
   beforeAll(async () => {
@@ -268,6 +270,8 @@ describe("syncTerminalHeight", () => {
       home: "/tmp",
       finishDrag: () => {},
       dlog: () => {},
+      setPointer: () => {},
+      transparentForce: () => false,
     } as any);
     expect(() => fac.syncTerminalHeight()).not.toThrow();
   });
@@ -302,6 +306,8 @@ describe("sync (PTY resize from the resize path)", () => {
       home: "/tmp",
       finishDrag: () => {},
       dlog: () => {},
+      setPointer: () => {},
+      transparentForce: () => false,
       spawnPty: (o: TermSpawnOpts) => {
         resizeCalls.push([o.cols, o.rows]);
         return child;
@@ -390,6 +396,8 @@ describe("openTerminalHere", () => {
       home: "/tmp",
       finishDrag: () => {},
       dlog: () => {},
+      setPointer: () => {},
+      transparentForce: () => false,
       spawnPty: (o: TermSpawnOpts) => {
         spawnCalls.push(o);
         return child;
@@ -433,6 +441,26 @@ describe("openTerminalHere", () => {
     fac.openTerminalHere("/tmp");
     expect(fac.isOpen()).toBe(false);
     expect(spawnCalls).toHaveLength(0);
+  });
+
+  test("a stale PTY exit does not close a freshly reopened pane", async () => {
+    let resolveFirst: () => void = () => {};
+    child = {
+      ...mkChild(),
+      exited: new Promise<void>((resolve) => {
+        resolveFirst = resolve;
+      }),
+    };
+    const fac = mkTerm();
+    fac.openTerminalHere("/tmp");
+    fac.closeTerminalPane();
+    child = mkChild();
+    fac.openTerminalHere("/tmp");
+    expect(fac.isOpen()).toBe(true);
+    resolveFirst();
+    await Promise.resolve();
+    expect(fac.isOpen()).toBe(true);
+    fac.closeTerminalPane();
   });
 
   test("re-invoking focus re-focuses the open pane instead of spawning again", () => {
@@ -481,14 +509,12 @@ describe("openTerminalHere", () => {
   });
 
   test("without force the VT keeps an opaque default background", async () => {
-    // absent seam (old fakes) and explicit false both mean today's behavior
-    for (const fac of [mkTerm(), mkTerm({ transparentForce: () => false })]) {
-      fac.openTerminalHere("/tmp");
-      await t.renderOnce();
-      const vt = t.renderer.root.findDescendantById("tfm-term") as any;
-      expect(vt.transparentBackground).toBe(false);
-      fac.closeTerminalPane();
-    }
+    const fac = mkTerm({ transparentForce: () => false });
+    fac.openTerminalHere("/tmp");
+    await t.renderOnce();
+    const vt = t.renderer.root.findDescendantById("tfm-term") as any;
+    expect(vt.transparentBackground).toBe(false);
+    fac.closeTerminalPane();
   });
 
   test("transparent force clears the header fill so the terminal shows through", async () => {

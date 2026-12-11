@@ -14,7 +14,7 @@ import type { SettingGroup, SettingRow } from "./settings";
 // the fresh object's sections into the live config via Object.assign — rows
 // read through ctx.config on every call, so a fake that ignored the merge
 // would lie about coverage (AGENTS.md fake-guard rule).
-const mk = (plugins?: () => LoadedPlugin[], over: Partial<SettingsModelCtx> = {}) => {
+const mk = (plugins: () => LoadedPlugin[] = () => [], over: Partial<SettingsModelCtx> = {}) => {
   const config = structuredClone(defaultConfig);
   const state = { showHidden: false };
   const applied: Config[] = [];
@@ -35,7 +35,20 @@ const mk = (plugins?: () => LoadedPlugin[], over: Partial<SettingsModelCtx> = {}
     warn: (message, title) => {
       warns.push({ message, title });
     },
-    ...(plugins ? { plugins } : {}),
+    plugins,
+    onPluginEnabledChanged: () => {},
+    resolveSystemTheme: () => {},
+    depsInstall: { install: () => {}, showCommand: async () => "" },
+    isTtyMode: () => false,
+    themePresets: THEME_PRESETS,
+    activeViewMode: () => config.ui.viewMode,
+    pluginInstall: {
+      addFromUrl: () => {},
+      openFolder: () => {},
+      update: () => {},
+      remove: () => {},
+      reload: () => {},
+    },
     ...over,
   };
   const model = makeSettingModel(ctx);
@@ -1083,11 +1096,15 @@ describe("plugin installer rows", () => {
     }
   });
 
-  test("installer rows render and no-op without an injected installer (never throw)", () => {
+  test("installer rows never throw when the installer throws (warn instead)", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-model-plugins-"));
     try {
-      const h = mk(() => [mkPlugin({ name: "demo", store: makePluginStore(dir, "demo") })]);
-      expect(h.ctx.pluginInstall).toBeUndefined();
+      const boom = (): never => {
+        throw new Error("boom");
+      };
+      const h = mk(() => [mkPlugin({ name: "demo", store: makePluginStore(dir, "demo") })], {
+        pluginInstall: { addFromUrl: boom, openFolder: boom, update: boom, remove: boom, reload: boom },
+      });
       const all = h.model.pluginGroups().flatMap((g) => g.rows);
       for (const label of [
         "add from git URL…",
@@ -1099,6 +1116,7 @@ describe("plugin installer rows", () => {
         const row = all.find((r) => r.label === label)!;
         expect(() => asAction(row).run()).not.toThrow();
       }
+      expect(h.warns.length).toBe(5);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

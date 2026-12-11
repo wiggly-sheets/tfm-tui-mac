@@ -603,18 +603,24 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
     }
   };
 
-  const logRenderFailure = (err: unknown): void => {
-    // best-effort native allocator stats (renderer.lib is private — this is
-    // diagnostics only); tells a tfm-side leak apart from system OOM
+  // best-effort native allocator stats (renderer.lib is private — this is
+  // diagnostics only); lets a tfm-side leak be told apart from system OOM
+  // by comparing the numbers across a session's traces
+  const nativeMemLine = (): string | null => {
     try {
       const s = (ctx.renderer() as unknown as NativeStatsReach).lib?.getAllocatorStats?.();
-      if (s) {
-        ctx.log(
-          `esc-menu render failed: ${err} | native mem=${(s.totalRequestedBytes / 1048576).toFixed(1)}MB active=${s.activeAllocations}`,
-        );
-        return;
-      }
-    } catch {}
+      return s ? `native mem=${(s.totalRequestedBytes / 1048576).toFixed(1)}MB active=${s.activeAllocations}` : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const logRenderFailure = (err: unknown): void => {
+    const line = nativeMemLine();
+    if (line) {
+      ctx.log(`esc-menu render failed: ${err} | ${line}`);
+      return;
+    }
     ctx.log(`esc-menu render failed: ${err}`);
   };
 
@@ -813,16 +819,9 @@ export const makeEscMenu = (ctx: EscMenuCtx) => {
     void Promise.resolve(ctx.drainIconQueue()).catch(() => {});
   };
 
-  // best-effort native allocator stats (renderer.lib is private — this is
-  // diagnostics only); lets a tfm-side leak be told apart from system OOM
-  // by comparing the numbers across a session's open/close traces
   const nativeMemTrace = (tag: string): void => {
-    if (!ctx.log) return;
-    try {
-      const s = (ctx.renderer() as unknown as NativeStatsReach).lib?.getAllocatorStats?.();
-      if (s)
-        ctx.log(`${tag} native mem=${(s.totalRequestedBytes / 1048576).toFixed(1)}MB active=${s.activeAllocations}`);
-    } catch {}
+    const line = nativeMemLine();
+    if (line) ctx.log(`${tag} ${line}`);
   };
 
   // lifecycle (open flag, scrim removal, pointer restore) lives in the

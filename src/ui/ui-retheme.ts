@@ -6,14 +6,13 @@
 // colors actually changed. No module-level renderer imports — the widget
 // repaint fns arrive via ctx (same seam as ui-dialogs). ---
 import type { CliRenderer } from "@opentui/core";
-import { existsSync, mkdirSync, watch } from "node:fs";
+import { mkdirSync, watch } from "node:fs";
 import path from "node:path";
 import { bumpHex } from "../config/color";
 import { isDark, resolveTtyMode, ttyStaticTheme } from "./tty";
 import { applySurface, chromeSurface, floatSurface } from "./style";
 import { BAND_ID, DRAG_GHOST_ID } from "../input/grid-input";
 import { loadConfig, saveConfig, configPath, type Config, type Theme } from "../config/config";
-import { THEMES_DIR } from "../config/themes";
 import { UI_SCHEMA, describeKeybindConflicts, findKeybindConflicts } from "../config/config-schema";
 import { debounced } from "../lib/uiutil";
 import type { NotifyLevel } from "../lib/notify-level";
@@ -79,9 +78,6 @@ type RethemeCtx = {
   // side-effect hook for non-visual config consumers (undo journal sync).
   // Runs at the end of every applyConfig.
   onConfigApplied(): void;
-  // [ui] vim: re-merge the live binds after a config commit (the GUI row and
-  // a live-reload both land here). Optional so tests stay light.
-  onVimApply?(): void;
   // dual pane: re-clamp the active pane when dual is disabled (a hidden pane
   // must never own input/status) and repaint the focus cue.
   normalizePanes(): void;
@@ -402,11 +398,6 @@ export const makeRetheme = (ctx: RethemeCtx) => {
     try {
       ctx.onConfigApplied();
     } catch {}
-    // [ui] vim: the binds merge live onto config.keys, so a commit (GUI row,
-    // live-reload, keymap switch) must re-merge after the keys are written
-    try {
-      ctx.onVimApply?.();
-    } catch {}
     // terminal-height is RENDER_EXEMPT (no renderAll above) — the open pane
     // resizes its VT node itself, after the hover drawer settled the host.
     try {
@@ -474,13 +465,6 @@ export const makeRetheme = (ctx: RethemeCtx) => {
       applyFreshConfig();
     });
     watcher.on("error", () => {});
-    // the themes folder is NOT config.toml — editing a user theme file adds
-    // or removes a preset, so the cycle row's list is stale until it repaints.
-    // Re-applying the live theme is a visual no-op but refreshes the row.
-    const themesDir = THEMES_DIR();
-    if (existsSync(themesDir)) {
-      watch(themesDir, () => applyConfig(ctx.config)).on("error", () => {});
-    }
   } catch {}
 
   return { rethemeChrome, applyConfig, scheduleSaveConfig };

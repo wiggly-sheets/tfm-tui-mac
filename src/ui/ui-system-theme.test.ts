@@ -108,6 +108,8 @@ const mkCtx = (
       calls.saves++;
     },
     log: (m: string) => calls.log.push(m),
+    isTtyMode: () => false,
+    onBootDerived: () => {},
     ...(sched ? { sched } : {}),
   });
   return { config, colors, renderer, calls, sys };
@@ -177,6 +179,10 @@ describe("resolveSystemTheme", () => {
       applyConfig: () => {
         throw new Error("must not apply");
       },
+      log: () => {},
+      scheduleSaveConfig: () => {},
+      onBootDerived: () => {},
+      isTtyMode: () => false,
     });
     expect(await sys.resolveSystemTheme(50)).toBe(false);
   });
@@ -200,6 +206,10 @@ describe("applyBootSystemTheme", () => {
       applyConfig: () => {
         applied = true;
       },
+      log: () => {},
+      scheduleSaveConfig: () => {},
+      onBootDerived: () => {},
+      isTtyMode: () => false,
     });
     expect(await sysNoApply.applyBootSystemTheme(200)).toBe(true);
     expect(applied).toBe(false);
@@ -224,6 +234,9 @@ describe("applyBootSystemTheme", () => {
       config: h.config,
       colors: h.colors,
       applyConfig: () => {},
+      log: () => {},
+      scheduleSaveConfig: () => {},
+      onBootDerived: () => {},
       isTtyMode: () => true,
     });
     const before = h.config.theme.bg;
@@ -242,6 +255,9 @@ describe("applyBootSystemTheme", () => {
       config: h.config,
       colors: h.colors,
       applyConfig: () => {},
+      log: () => {},
+      scheduleSaveConfig: () => {},
+      isTtyMode: () => false,
       onBootDerived: (t) => fired.push(t),
     });
     expect(await sys.applyBootSystemTheme(200)).toBe(true);
@@ -254,6 +270,9 @@ describe("applyBootSystemTheme", () => {
       config: silent.config,
       colors: silent.colors,
       applyConfig: () => {},
+      log: () => {},
+      scheduleSaveConfig: () => {},
+      isTtyMode: () => false,
       onBootDerived: () => silentFired++,
     });
     expect(await sysSilent.applyBootSystemTheme(200)).toBe(false);
@@ -368,6 +387,10 @@ describe("stale landings (B2)", () => {
       applyConfig: () => {
         applied++;
       },
+      log: () => {},
+      scheduleSaveConfig: () => {},
+      onBootDerived: () => {},
+      isTtyMode: () => false,
     });
     const p = sys.resolveSystemTheme(2000);
     // user picks a preset while the query is in flight

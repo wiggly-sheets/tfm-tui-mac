@@ -5,9 +5,10 @@
 // Backspace collapses one column (or goes to the parent dir on the root).
 //
 // This is a SEPARATE renderer from ui-grid: it shares no row builders — each
-// entry row is a hand-built Box+Text carrying only the name (no icons, no entry
-// mouse handlers) — and owns its own column-stack state machine, its own
-// viewport windowing and its own scroll containers.
+// entry row is a hand-built Box+Text carrying only the name (no icons; the
+// row's onMouseDown selects the entry and re-renders) — and owns its own
+// column-stack state machine, its own viewport windowing and its own scroll
+// containers.
 
 import path from "node:path";
 import { stat, readFile } from "node:fs/promises";
@@ -297,10 +298,10 @@ export type ColumnsRendererCtx = GridRendererCtx & {
   // columns site (wiring/grid) supplies both, so there is no absent-seam mode
   openFileDefault(p: string): void;
   navigate(dir: string): void;
-  keybinds?(action: KeyAction): string[];
+  keybinds(action: KeyAction): string[];
   // active-entry sink: wiring feeds the shared selection model (status bar,
   // preview/info, file actions)
-  onSelect?(path: string, isDir: boolean): void;
+  onSelect(path: string, isDir: boolean): void;
 };
 
 export const makeColumnsRenderer = (ctx: ColumnsRendererCtx): ColumnsRenderer => {
@@ -312,7 +313,7 @@ export const makeColumnsRenderer = (ctx: ColumnsRendererCtx): ColumnsRenderer =>
     sortBy: ctx.state.sortBy,
     sortAsc: ctx.state.sortAsc,
     openFile: ctx.openFileDefault,
-    onSelect: (p, isDir) => ctx.onSelect?.(p, isDir),
+    onSelect: ctx.onSelect,
     onNavigate: (dir) => ctx.navigate(dir),
   });
 
@@ -367,7 +368,7 @@ export const makeColumnsRenderer = (ctx: ColumnsRendererCtx): ColumnsRenderer =>
       width: "100%",
       height: "100%",
       flexDirection: "row",
-      backgroundColor: ctx.transparentForce?.() ? "transparent" : colors.bg,
+      backgroundColor: ctx.transparentForce() ? "transparent" : colors.bg,
     });
 
     // Populate columns
@@ -450,12 +451,12 @@ export const makeColumnsRenderer = (ctx: ColumnsRendererCtx): ColumnsRenderer =>
   const enterAlias = (name: string): string | null =>
     name === "enter" ? "return" : name === "return" ? "enter" : null;
 
-  // does this event match the configured bind for `action`? With no keybind
-  // seam (older fakes) only the unmodified default key name matches — a
-  // modifier always falls through to the remapped-action block above/below.
+  // does this event match the configured bind for `action`? An action with no
+  // bound spec still matches its unmodified default key name — a modifier
+  // always falls through to the remapped-action block above/below.
   const bound = (ev: KeyEventLike, action: KeyAction, fallbackName: string): boolean => {
-    const specs = ctx.keybinds?.(action);
-    if (specs?.length) {
+    const specs = ctx.keybinds(action);
+    if (specs.length) {
       for (const specText of specs) {
         const spec = parseKeySpec(specText);
         if (!spec) continue;

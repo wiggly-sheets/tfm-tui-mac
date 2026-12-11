@@ -9,6 +9,7 @@ import type { ViewMode } from "../config/config-schema";
 import type { Command } from "../lib/command";
 import type { IconState } from "./ui-slots";
 import { makeLookup } from "./ui-lookup";
+import type { ToolbarEditor } from "./ui-toolbar-editor";
 import { makeToolbarStrip, TOOLBAR_ROW_ID, TOOLBAR_STRIP_ID } from "./ui-toolbar-strip";
 
 const COLORS: any = {
@@ -65,6 +66,7 @@ const harness = async (opts: { toolbar: string[]; viewMode?: ViewMode; commands?
     setStatus: (m) => status.push(m),
     transparentForce: () => false,
     setPointer: () => {},
+    editor: { isActive: () => false, focusIndex: () => -1 } as ToolbarEditor,
   });
   await t.renderOnce();
   const node = (id: string): any => t.renderer.root.findDescendantById(id);

@@ -346,6 +346,8 @@ export const imageProtocolFor = (
 // float's own fill rather than the canvas (see style.slotBg's role arg). The
 // toast shell is per-instance (`tfm-toast-<n>`) — every other root id is a
 // singleton, so those are exact matches and the toast is a prefix.
+// Literal ids, not imports: this is a leaf module, and pulling in the widget
+// modules that own each float would close an import cycle.
 export const FLOAT_ROOT_IDS: ReadonlySet<string> = new Set([
   "tfm-menu",
   "tfm-filemenu",
@@ -356,6 +358,9 @@ export const FLOAT_ROOT_IDS: ReadonlySet<string> = new Set([
   "tfm-yesno",
   "tfm-pick",
   "tfm-bulkrename",
+  "tfm-goto",
+  "tfm-quicklook",
+  "tfm-toolbar-palette",
 ]);
 export const FLOAT_TOAST_PREFIX = "tfm-toast-";
 

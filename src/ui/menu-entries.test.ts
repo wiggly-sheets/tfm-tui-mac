@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { makeMenuEntries, pasteLabel, type MenuEntriesCtx } from "./menu-entries";
 import type { SortMode } from "../lib/sort";
 import { trashFilesDir } from "../fs/fsutil";
-import type { ClipItem, GridTileRef } from "../input/grid-input";
+import type { ClipItem } from "../lib/file-op-types";
+import type { GridTileRef } from "../input/grid-input";
 import type { Place } from "../fs/places";
 import type { LoadedPlugin } from "../plugins/plugin-api";
 
@@ -94,6 +95,8 @@ const baseCtx = (): MenuEntriesCtx & {
     extractArchive: (files, dest) => calls.push(`extract:${files.join(",")}:${dest}`),
     compressionFormats: () => ["tar.gz", "zip"],
     compressTo: (paths) => calls.push(`compressTo:${paths.join(",")}`),
+    plugins: () => [],
+    onPluginError: () => {},
   };
 };
 
@@ -465,7 +468,7 @@ describe("plugin fileMenu entries", () => {
     expect(entries.some((e) => e.label === "Open")).toBe(true); // core intact
   });
 
-  test("no plugins field means no plugin section (existing menus frozen)", () => {
+  test("empty plugin list means no plugin section (existing menus frozen)", () => {
     const ctx = baseCtx();
     const m = makeMenuEntries(ctx);
     expect(m.fileEntriesFor("/a", false, 0, 0).some((e) => e.sep)).toBe(false);

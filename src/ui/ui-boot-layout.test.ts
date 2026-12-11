@@ -75,6 +75,20 @@ describe("tab strip containers", () => {
       expect(bar.overflow).toBe("hidden"); // shrunk chips clip here past the minimum
     }
   });
+
+  test("a p2+ pane never shows a tab strip (chips only render for p0/p1)", () => {
+    const tabbarOf = (id: string): any => {
+      const { col } = buildPaneColumn({
+        id,
+        toolbarShell: Box({}),
+        tabBarVisible: true,
+        pathbarPosition: () => "top",
+      });
+      return ((col as any).children ?? []).find((c: any) => String(c.props?.id ?? c.id).endsWith("-tabbar"));
+    };
+    expect(tabbarOf("p0").props.visible).toBe(true);
+    expect(tabbarOf("p2").props.visible).toBe(false);
+  });
 });
 
 describe("pathbar position", () => {

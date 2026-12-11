@@ -89,7 +89,7 @@ const mkPick = (
     escHintBtn: (id) => Box({ id, width: 3, height: 1 }),
     drainIconQueue: () => {},
     commands,
-    ...(onError ? { onError } : {}),
+    onError: onError ?? (() => {}),
     setPointer: (s) => void pointers.push(s),
   });
 

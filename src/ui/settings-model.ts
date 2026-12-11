@@ -8,7 +8,7 @@ import { spawnSafe } from "../fs/spawn-safe";
 import { checkAllPkgs } from "../app/deps";
 import { spawnOpenTarget } from "../fs/open-url";
 import { errMessage } from "../lib/uiutil";
-import { THEME_PRESETS, type ThemePreset } from "../config/themes";
+import type { ThemePreset } from "../config/themes";
 import type { LoadedPlugin } from "../plugins/plugin-api";
 import {
   makeCommit,
@@ -46,40 +46,37 @@ export type SettingsModelCtx = {
   scheduleSaveConfig(): void;
   // conflict toasts for remapping (wired to notify in the settings wiring)
   warn(message: string, title?: string): void;
-  // installed plugins (loader aggregates them; absent = no plugins). The
-  // model renders one category PER PLUGIN (never inside core groups), each
-  // led by a core-built on/off toggle over the plugin's own store.
-  plugins?: () => LoadedPlugin[];
+  // installed plugins (loader aggregates them). The model renders one
+  // category PER PLUGIN (never inside core groups), each led by a core-built
+  // on/off toggle over the plugin's own store.
+  plugins(): LoadedPlugin[];
   // fired after the on/off toggle writes the store: the wiring re-registers or
   // drops the plugin's UI slots and repaints (the store flag alone only feeds
-  // the action-surface filters, which read it lazily). Optional for tests.
-  onPluginEnabledChanged?(name: string, enabled: boolean): void;
+  // the action-surface filters, which read it lazily).
+  onPluginEnabledChanged(name: string, enabled: boolean): void;
   // system-theme resolve (terminal query → applyConfig): fired when the user
-  // picks the System theme entry. Optional so row SHAPE stays testable
-  // without it; absent = flag commits, derived colors land on next boot.
-  resolveSystemTheme?(): void;
+  // picks the System theme entry.
+  resolveSystemTheme(): void;
   // optional dependencies orchestration (wired in wiring/settings — spawn the
-  // install or open a terminal / notify progress). Optional so row SHAPE stays
-  // testable without it; rows no-op when absent. Never throws (fire-and-forget).
-  depsInstall?: {
+  // install or open a terminal / notify progress). Never throws
+  // (fire-and-forget).
+  depsInstall: {
     install(targets: string[]): void;
     showCommand(targets: string[]): Promise<string>;
   };
   // console-mode read: when active the theme row is display-only (one static
-  // console palette paints regardless of presets). Optional so tests stay light.
-  isTtyMode?(): boolean;
-  // built-ins + user themes from ~/.config/tfm/themes. Absent = bare
-  // THEME_PRESETS (tests). The cycle row and nextTheme keybind read this so a
-  // user theme lands in the list instead of being treated as "custom".
-  themePresets?: ThemePreset[];
+  // console palette paints regardless of presets).
+  isTtyMode(): boolean;
+  // built-ins + user themes from ~/.config/tfm/themes. The cycle row and
+  // nextTheme keybind read this so a user theme lands in the list instead of
+  // being treated as "custom".
+  themePresets: ThemePreset[];
   // per-pane view mode: the ACTIVE pane's stored mode (not the global default),
   // so the settings view-mode cycle row shows what ctrl+g will flip next.
-  // Absent = fall back to the global config value (older fakes).
-  activeViewMode?: () => ViewMode;
+  activeViewMode(): ViewMode;
   // git installer orchestration (wired in wiring/settings — prompt, danger
-  // confirm, clone/pull/rm, rescan). Optional so row SHAPE stays testable
-  // without it; rows no-op when absent. Never throws (fire-and-forget).
-  pluginInstall?: {
+  // confirm, clone/pull/rm, rescan). Never throws (fire-and-forget).
+  pluginInstall: {
     addFromUrl(): void;
     openFolder(): void;
     update(name: string): void;
@@ -90,10 +87,10 @@ export type SettingsModelCtx = {
 };
 
 export const makeSettingModel = (ctx: SettingsModelCtx) => {
-  const presets = ctx.themePresets ?? THEME_PRESETS;
+  const presets = ctx.themePresets;
   const themePresetIdx = (): number => settingsThemePresetIdx(presets, ctx.config.theme);
-  // plugin rows are boot-loaded once (restart-to-reload); absent without plugins
-  const loadedPlugins = (): LoadedPlugin[] => ctx.plugins?.() ?? [];
+  // plugin rows are boot-loaded once (restart-to-reload)
+  const loadedPlugins = (): LoadedPlugin[] => ctx.plugins();
 
   // fresh-object commit: applyConfig diffs vs its LAST-APPLIED state, but
   // building a fresh Config keeps renderer-flipping rows correct regardless
@@ -170,17 +167,16 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
           // per-pane view mode: the ACTIVE pane's stored mode wins over the
           // global default, so the cycle row shows what ctrl+g will flip next
           getIdx: () =>
-            row.prop === "viewMode" && ctx.activeViewMode
+            row.prop === "viewMode"
               ? row.values.indexOf(ctx.activeViewMode())
               : row.values.indexOf(String(uiValue<string | undefined>(prop) ?? row.def)),
           setIdx: (i) => setUi(prop, row.values[i] ?? row.def),
         };
-      // [ui] toolbar is a list of item ids, parse-only for now: its editing
-      // surface ships with the toolbar UI stage and the row is skipped from
-      // the generic builder via SPECIAL_UI_PROPS, so this branch exists only
-      // to keep the switch exhaustive.
-      // shortcut: no toolbar-item editor in the GUI yet; edit [ui] toolbar by
-      // hand or via config.example.toml until the toolbar UI stage lands.
+      // [ui] toolbar is a list of item ids. The toolbar strip has its own
+      // drag-and-drop editor (ui-toolbar-editor.ts: pencil button, editToolbar
+      // action), but the Settings panel does not expose it as a row: the
+      // generic builder skips this prop via SPECIAL_UI_PROPS, so this branch
+      // only keeps the switch exhaustive and renders a header.
       case "strarray":
         return { kind: "header", label: row.label };
     }
@@ -229,8 +225,9 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
   // rows whose presentation a generic schema row can't express (theme presets
   // (+ the System terminal-following entry), adaptive/on tab bar, live
   // show-hidden state sync) are hand-built and substituted IN PLACE of the
-  // schema row. 'toolbar' has no GUI editor yet (skipped). Keyed by prop so a
-  // label rename can't silently drop a row; exported so a test can assert
+  // schema row. 'toolbar' is edited in the toolbar strip, not from a Settings
+  // row (skipped). Keyed by prop so a label rename can't silently drop a row;
+  // exported so a test can assert
   // every key exists in UI_SCHEMA (fails loudly on a prop rename).
   type SpecialUiRow = { row: () => SettingRow; place: "inline" | "afterFirstHeader" } | null;
   // (prop set exported at module scope)
@@ -265,13 +262,13 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
       repaint: true,
       names,
       getIdx: () => {
-        if (ctx.isTtyMode?.()) return -1;
+        if (ctx.isTtyMode()) return -1;
         if (ctx.config.ui.followTerminal) return 0;
         const i = themePresetIdx();
         return i < 0 ? -1 : i + 1;
       },
       setIdx: (i) => {
-        if (ctx.isTtyMode?.()) {
+        if (ctx.isTtyMode()) {
           ctx.warn("theme is fixed on the console — presets apply back on a graphical terminal", "theme");
           return;
         }
@@ -283,7 +280,7 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
           });
           // fire-and-forget by contract: the wiring wraps the promise with
           // .catch (a try/catch here could never see an async rejection)
-          ctx.resolveSystemTheme?.();
+          ctx.resolveSystemTheme();
           return;
         }
         // i - 1 indexes the preset list; a stale index leaves the theme alone
@@ -299,7 +296,7 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
       // prefix (picking any preset returns to an exact match). On the console
       // the static palette is named instead.
       customLabel: () => {
-        if (ctx.isTtyMode?.()) return isDark(ctx.config.theme.bg) ? "Console" : "Console Light";
+        if (ctx.isTtyMode()) return isDark(ctx.config.theme.bg) ? "Console" : "Console Light";
         const n = settingsThemeNearestIdx(presets, ctx.config.theme);
         const near = n >= 0 ? presets[n] : undefined;
         return near ? `~${near.name}` : "custom";
@@ -378,25 +375,6 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
     return rows;
   };
 
-  // master toggles that gate dependent rows (schema showWhen): flipping one
-  // must rebuild the panel so children appear/vanish live (afterAdjust only
-  // repaints the adjusted row's own value text without this)
-  const GATING_MASTERS = new Set([
-    "fileAnimation",
-    "fileHoverAnimation",
-    "sidebarAnimation",
-    "sidebarHoverAnimation",
-    "topbarAnimation",
-    "directoryBarAnimation",
-    "previewEnabled",
-    "infoSidebar",
-    "sidebarAutoHide",
-    "previewAutoHide",
-    "terminalAutoHide",
-    "listingsCache",
-    "windowedGrid",
-  ]);
-
   const genericUiRows = (group: NonNullable<UiSchemaRow["group"]>): SettingRow[] => {
     const rows: SettingRow[] = [];
     // subsection dividers: one header row where the schema's subsection name
@@ -412,7 +390,7 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
     const deferred: SettingRow[] = [];
     for (const row of live) {
       const special = specialForRow(row.prop);
-      if (special === null) continue; // no GUI editor (toolbar)
+      if (special === null) continue; // edited in the toolbar strip, not here
       if (special) {
         if (special.place === "inline") {
           if (row.subsection && row.subsection !== subsection) {
@@ -510,11 +488,7 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
         keepOpen: true,
         run: () => {
           if (st.installed) return;
-          if (ctx.depsInstall) {
-            ctx.depsInstall.install([st.spec.id]);
-          } else {
-            ctx.warn(`Install manually: ${st.spec.name}`, "system tools");
-          }
+          ctx.depsInstall.install([st.spec.id]);
         },
       });
     }
@@ -529,11 +503,7 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
           ctx.warn("All optional tools are already installed", "system tools");
           return;
         }
-        if (ctx.depsInstall) {
-          ctx.depsInstall.install(missing);
-        } else {
-          ctx.warn(`Install manually: ${missing.join(", ")}`, "system tools");
-        }
+        ctx.depsInstall.install(missing);
       },
     });
     rows.push({
@@ -543,14 +513,10 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
       keepOpen: true,
       run: () => {
         const missing = statuses.filter((s) => !s.installed).map((s) => s.spec.id);
-        if (ctx.depsInstall) {
-          ctx.depsInstall
-            .showCommand(missing)
-            .then((cmd) => ctx.warn(cmd, "install command"))
-            .catch((err) => ctx.warn(errMessage(err), "install command"));
-        } else {
-          ctx.warn("No package manager detected", "system tools");
-        }
+        ctx.depsInstall
+          .showCommand(missing)
+          .then((cmd) => ctx.warn(cmd, "install command"))
+          .catch((err) => ctx.warn(errMessage(err), "install command"));
       },
     });
     return rows;
@@ -562,7 +528,7 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
     // cached. Signature covers every ui value a showWhen can read, so a
     // gating toggle's children appear/vanish live (the repaint path calls
     // invalidate() via commit).
-    const sig = `${JSON.stringify(ctx.config.ui)}|${ctx.isTtyMode?.() ? "1" : "0"}`;
+    const sig = `${JSON.stringify(ctx.config.ui)}|${ctx.isTtyMode() ? "1" : "0"}`;
     if (groupsCache && groupsCache.sig === sig) return groupsCache.groups;
     const groups = CATEGORIES.map((cat) => {
       let rows: SettingRow[];
@@ -627,7 +593,7 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
 
   // installer category — ALWAYS first so the Plugins view exists (and the
   // install flow is discoverable) before anything is installed. Rows dispatch
-  // to the wiring-provided orchestration; they no-op when it is absent.
+  // to the wiring-provided orchestration.
   const installGroup = (): SettingGroup => ({
     header: "add plugins",
     rows: [
@@ -637,7 +603,7 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
         blurb: "Install a plugin from a link",
         keepOpen: true,
         run: () => {
-          guardedRun("add plugin failed", () => ctx.pluginInstall?.addFromUrl());
+          guardedRun("add plugin failed", () => ctx.pluginInstall.addFromUrl());
         },
       },
       {
@@ -648,7 +614,7 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
         // changed cwd — close first (rowActivate closes, then runs), landing
         // in the folder
         run: () => {
-          guardedRun("open plugins folder failed", () => ctx.pluginInstall?.openFolder());
+          guardedRun("open plugins folder failed", () => ctx.pluginInstall.openFolder());
         },
       },
       {
@@ -659,7 +625,7 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
         // would wipe the user's position in the install group
         keepOpen: true,
         run: () => {
-          guardedRun("reload plugins failed", () => ctx.pluginInstall?.reload());
+          guardedRun("reload plugins failed", () => ctx.pluginInstall.reload());
         },
       },
     ],
@@ -674,7 +640,7 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
       blurb: "Pull the newest version",
       keepOpen: true,
       run: () => {
-        guardedRun(`update ${p.name} failed`, () => ctx.pluginInstall?.update(p.name));
+        guardedRun(`update ${p.name} failed`, () => ctx.pluginInstall.update(p.name));
       },
     },
     {
@@ -683,7 +649,7 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
       blurb: "Delete this plugin",
       keepOpen: true,
       run: () => {
-        guardedRun(`remove ${p.name} failed`, () => ctx.pluginInstall?.remove(p.name));
+        guardedRun(`remove ${p.name} failed`, () => ctx.pluginInstall.remove(p.name));
       },
     },
   ];
@@ -710,7 +676,7 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
           set: (v) => {
             guardedRun(`plugin ${p.name} store failed`, () => {
               p.store.set("enabled", v);
-              ctx.onPluginEnabledChanged?.(p.name, v);
+              ctx.onPluginEnabledChanged(p.name, v);
             });
           },
         };
@@ -792,6 +758,9 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
 
 // static prop sets for tests (values are always the same regardless of ctx)
 export const SPECIAL_UI_PROPS = new Set(["showHidden", "tabBar", "followTerminal", "toolbar"]);
+// master toggles that gate dependent rows (schema showWhen): flipping one
+// must rebuild the panel so children appear/vanish live (afterAdjust only
+// repaints the adjusted row's own value text without this)
 export const GATING_MASTERS = new Set([
   "fileAnimation",
   "fileHoverAnimation",

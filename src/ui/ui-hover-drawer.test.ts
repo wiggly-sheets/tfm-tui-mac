@@ -103,6 +103,7 @@ describe("makeHoverDrawer (headless)", () => {
       onSettle: () => {
         settles++;
       },
+      log: () => {},
     });
 
   // the node's getters report laid-out values — a render is needed to observe
@@ -390,6 +391,8 @@ describe("terminal auto-hide follows ui().terminalHeight (headless)", () => {
       blocked: () => false,
       setEffectiveSidebar: () => {},
       setEffectivePreview: () => {},
+      onSettle: () => {},
+      log: () => {},
     });
     const host = () => t2.renderer.root.findDescendantById("tfm-term-host") as any;
 
@@ -438,6 +441,8 @@ describe("terminal auto-hide follows ui().terminalHeight (headless)", () => {
       blocked: () => false,
       setEffectiveSidebar: () => {},
       setEffectivePreview: () => {},
+      onSettle: () => {},
+      log: () => {},
     });
     const host = () => t2.renderer.root.findDescendantById("tfm-term-host") as any;
 

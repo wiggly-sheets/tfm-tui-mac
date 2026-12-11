@@ -19,16 +19,16 @@ export type SystemThemeCtx = {
   config: Config;
   colors: Theme;
   applyConfig(fresh: Config): void;
-  log?(msg: string): void;
+  log(msg: string): void;
   // debounced TOML write after a successful runtime resolve — without it the
   // derived hexes never persist and a fast quit can lose even the flag commit
-  scheduleSaveConfig?(): void;
+  scheduleSaveConfig(): void;
   // console/tty mode: the static console palette paints, so the boot derive
   // must not clobber it (applyConfig already honors tty mode; boot bypasses it)
-  isTtyMode?(): boolean;
+  isTtyMode(): boolean;
   // boot-path hook so the plugin `theme` event still fires on a System boot
   // (the runtime path emits through applyConfig's onConfigApplied instead)
-  onBootDerived?(theme: Theme): void;
+  onBootDerived(theme: Theme): void;
   // virtual-clock seam for the follow debounce (timing units take one and
   // test on it — bun has no fake timers); query bounds stay wall-clock
   sched?: Scheduler;
@@ -99,7 +99,7 @@ export const makeSystemTheme = (ctx: SystemThemeCtx) => {
     const q = await queryTerminal(timeoutMs);
     if (!q) {
       try {
-        ctx.log?.("system theme: terminal did not answer color query, keeping preset");
+        ctx.log("system theme: terminal did not answer color query, keeping preset");
       } catch {}
       return null;
     }
@@ -107,7 +107,7 @@ export const makeSystemTheme = (ctx: SystemThemeCtx) => {
     // always-on trace (DND_LOG): what the terminal answered and what we
     // painted from it — no --debug needed, no manual checking
     try {
-      ctx.log?.(
+      ctx.log(
         `system theme derived mode=${q.mode ?? "inferred"} bg=${theme.bg} accent=${theme.accent} accentBg=${theme.accentBg} border=${theme.border} sidebarBg=${theme.sidebarBg}`,
       );
     } catch {}
@@ -126,7 +126,7 @@ export const makeSystemTheme = (ctx: SystemThemeCtx) => {
     if (!theme) return false;
     ctx.applyConfig({ ui: { ...ctx.config.ui }, theme, keys: { ...ctx.config.keys }, update: ctx.config.update });
     try {
-      ctx.scheduleSaveConfig?.();
+      ctx.scheduleSaveConfig();
     } catch {}
     return true;
   };
@@ -142,7 +142,7 @@ export const makeSystemTheme = (ctx: SystemThemeCtx) => {
     // tty/console mode paints the static console palette and applyConfig
     // skips the truecolor bg; boot must match or the first frame is derived
     // while themeSig believes the console theme is active
-    if (ctx.isTtyMode?.()) return false;
+    if (ctx.isTtyMode()) return false;
     const g = ++gen;
     const theme = await queryAndDerive(timeoutMs);
     if (g !== gen || !ctx.config.ui.followTerminal) return false;
@@ -154,7 +154,7 @@ export const makeSystemTheme = (ctx: SystemThemeCtx) => {
       ctx.renderer()?.setBackgroundColor?.(ctx.config.ui.transparentBg !== "off" ? "transparent" : ctx.colors.bg);
     } catch {}
     try {
-      ctx.onBootDerived?.(theme);
+      ctx.onBootDerived(theme);
     } catch {}
     return true;
   };

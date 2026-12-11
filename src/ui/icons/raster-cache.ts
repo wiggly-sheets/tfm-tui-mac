@@ -6,8 +6,7 @@ import os from "node:os";
 import { atomicWriteFile } from "../../fs/fsutil";
 import { swallow } from "../../app/log";
 import type { IconStyle } from "../../config/config-schema";
-import { iconCacheKey, renderInproc, resolveIconName, svgRenderer, svgSourceMtime } from "./registry";
-import { embeddedIconTexts, svgAssetPath } from "./registry";
+import { iconCacheKey, loadSvgText, renderInproc, resolveIconName, svgRenderer, svgSourceMtime } from "./registry";
 import { rasterizeSvg, renderInprocExact } from "./svg-raster";
 import { glyphFor } from "../glyphs";
 
@@ -155,7 +154,7 @@ export const brandPng = async (name: string, pxW: number, pxH: number, bg?: stri
     await acquireRasterSlot();
     try {
       if (!svgRenderer()) throw new Error("no SVG rasterizer available (bun add @resvg/resvg-js)");
-      const svg = (await embeddedIconTexts()).get(name) ?? readFileSync(svgAssetPath(name), "utf8");
+      const svg = await loadSvgText(name);
       const bytes = renderInprocExact(svg, pxW, pxH, bg);
       lruSet(brandCache, key, bytes, BRAND_CACHE_MAX);
       const diskPath = iconDiskPath(key);
@@ -172,7 +171,6 @@ export const brandPng = async (name: string, pxW: number, pxH: number, bg?: stri
   return job;
 };
 
-// need embeddedIconTexts, svgAssetPath from registry
 // --- glyphPng ---------------------------------------------------------------
 
 export const glyphPng = async (

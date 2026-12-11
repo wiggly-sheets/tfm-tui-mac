@@ -152,8 +152,8 @@ export type HoverDrawerCtx = {
   setEffectiveSidebar(n: number): void;
   setEffectivePreview(n: number): void;
   // called when a slide settles — the grid rebuilds its rows here
-  onSettle?(): void;
-  log?(msg: string): void;
+  onSettle(): void;
+  log(msg: string): void;
 };
 
 type Panel = {
@@ -194,7 +194,7 @@ export const makeHoverDrawer = (ctx: HoverDrawerCtx) => {
       return null;
     }
   };
-  const log = (msg: string): void => ctx.log?.(msg);
+  const log = (msg: string): void => ctx.log(msg);
 
   const setTitleVisible = (visible: boolean): void => {
     const t = getNode("tfm-title-box");
@@ -347,7 +347,7 @@ export const makeHoverDrawer = (ctx: HoverDrawerCtx) => {
       // never rebuild under a modal/drag/rename — the column math would run
       // on a hidden grid and churn native buffers for nothing
       if (ctx.blocked()) return;
-      ctx.onSettle?.();
+      ctx.onSettle();
     }, 80);
   };
 
@@ -480,15 +480,14 @@ export const makeHoverDrawer = (ctx: HoverDrawerCtx) => {
     }
   }
 
-  // same attach guard as the sidebar/grid animators: a renderer without a
-  // frame loop must never reach engine.attach (it overwrites the singleton
-  // before calling setFrameCallback, wedging every later attach process-wide)
+  // attach the shared timeline engine once; a torn-down renderer may throw
+  // here and that must never break drawer construction
   let attached = false;
   const attach = (): void => {
     if (attached) return;
     attached = true;
     try {
-      if (typeof ctx.renderer?.setFrameCallback === "function") engine.attach(ctx.renderer);
+      engine.attach(ctx.renderer);
     } catch {}
   };
   attach();

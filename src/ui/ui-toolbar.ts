@@ -34,8 +34,10 @@ type ToolbarCtx = {
   renderer(): CliRenderer;
   byId(id: string): MaybeNode;
   // destroys the removed children's native buffers too — never a detach-only
-  // sweep, or every crumb rebuild defers its TextBuffers to the GC poke
-  destroyChildren(node: unknown): void;
+  // sweep, or every crumb rebuild defers its TextBuffers to the GC poke.
+  // `keep` is removed but not destroyed (the live path editor survives a
+  // rebuild while keeping its typed value and cursor).
+  destroyChildren(node: unknown, keep?: unknown): void;
   stripSelectable(): void;
   uiStyle(): UiStyle;
   // live theme — always read through the getter, never captured
@@ -319,10 +321,14 @@ export const makeToolbar = (ctx: ToolbarCtx) => {
     lastCrumbsBox = box;
 
     if (pathEditMode) {
-      ctx.destroyChildren(box);
-      // resolve once and construct only on a miss: both branches share this
-      // binding, and a `let` would lose its narrowing inside the enter handler
+      // resolve BEFORE the sweep: destroyChildren removes every child, so a
+      // lookup afterwards always misses. Keep the live editor through the
+      // rebuild so typed text and the cursor survive a signature change
+      // (cwd/theme flip while editing).
       const existing = ctx.byId(id("path-input"));
+      ctx.destroyChildren(box, existing);
+      // construct only on a miss: both branches share this binding, and a
+      // `let` would lose its narrowing inside the enter handler
       const input =
         existing ??
         new InputRenderable(ctx.renderer(), {
@@ -333,10 +339,11 @@ export const makeToolbar = (ctx: ToolbarCtx) => {
           focusedBackgroundColor: ctx.colors().accentBg,
           textColor: ctx.colors().white,
         });
+      // re-add on both paths: the sweep detached even the kept editor
+      box.add(input);
       if (!existing) {
         // real class instance: proxied composition nodes don't mount under an
         // already-mounted parent
-        box.add(input);
         input.on?.("enter", () => {
           const target = String(input.value ?? "").replace(/^~(?=\/|$)/, ctx.home);
           // validate before leaving the edit: navigate() silently ignores
@@ -361,11 +368,8 @@ export const makeToolbar = (ctx: ToolbarCtx) => {
           }
           return prevHandler ? prevHandler(key) : false;
         };
-      } else {
-        try {
-          input.value = isVirtualUri(ctx.cwd()) ? ctx.cwd() : path.resolve(ctx.cwd());
-        } catch {}
       }
+      // reuse keeps the typed value and cursor untouched
       try {
         input.visible = true;
       } catch {}

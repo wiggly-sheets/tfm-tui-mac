@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { pngFromProc } from "./decoders";
 import { magickFitTail } from "./decoders";
-import { embeddedIconTexts, loadInprocResvg, renderInproc, svgAssetPath, svgRenderer } from "./registry";
+import { loadInprocResvg, loadSvgText, renderInproc, svgRenderer } from "./registry";
 
 const SVG_ROOT_OPEN = /<svg\b([^>]*)>/i;
 const SVG_GEOMETRY_ATTR = /\s*\b(?:x|y|width|height|viewBox|preserveAspectRatio)\s*=\s*(?:"[^"]*"|'[^']*')/gi;
@@ -75,7 +75,7 @@ export const rasterizeSvg = async (
   transparent = false,
 ): Promise<Uint8Array> => {
   if (!svgRenderer()) throw new Error("no SVG rasterizer available (bun add @resvg/resvg-js)");
-  const svg = (await embeddedIconTexts()).get(name) ?? readFileSync(svgAssetPath(name), "utf8");
+  const svg = await loadSvgText(name);
   const tinted = /#[0-9a-fA-F]{6}/.test(svg)
     ? svg.replace(/#[0-9a-fA-F]{6}/g, fg)
     : svg.replace(/<svg\b/, `<svg fill="${fg}"`);

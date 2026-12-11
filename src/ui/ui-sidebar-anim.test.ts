@@ -38,7 +38,12 @@ const fakeCtx = (o: SidebarAnimOpts, ids: { root: string; rows: string[]; title?
   const titleId = ids.title ?? `${ids.root}-title`;
   if (ids.title) nodes.add(ids.title);
   const anim = makeSidebarAnim({
-    renderer: {} as unknown as CliRenderer,
+    renderer: {
+      setFrameCallback: () => {},
+      removeFrameCallback: () => {},
+      requestLive: () => {},
+      dropLive: () => {},
+    } as unknown as CliRenderer,
     byId: nodes.byId,
     opts: () => o,
     rootId: () => ids.root,

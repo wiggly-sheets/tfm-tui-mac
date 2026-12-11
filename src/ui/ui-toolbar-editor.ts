@@ -67,10 +67,10 @@ export type ToolbarEditorCtx = {
   floats: Floats;
   stripLeft(): number;
   panelLeft(): number;
-  transparentForce?(): boolean;
-  setPointer?(style: PointerStyle): void;
+  transparentForce(): boolean;
+  setPointer(style: PointerStyle): void;
   // strip rebuild after a focus-only change (wired once the strip exists)
-  repaint?(): void;
+  repaint(): void;
 };
 
 export type ToolbarEditor = {
@@ -104,7 +104,7 @@ export const makeToolbarEditor = (ctx: ToolbarEditorCtx): ToolbarEditor => {
   const paletteIds = (): ToolbarItemId[] => Object.keys(TOOLBAR_ITEMS) as ToolbarItemId[];
   const repaint = (): void => {
     try {
-      ctx.repaint?.();
+      ctx.repaint();
     } catch {}
   };
 
@@ -133,7 +133,7 @@ export const makeToolbarEditor = (ctx: ToolbarEditorCtx): ToolbarEditor => {
         columnGap: 1,
         paddingLeft: 1,
         paddingRight: 1,
-        ...btnSurface(ctx.uiStyle(), c, focused, undefined, ctx.transparentForce?.() ? "force" : undefined),
+        ...btnSurface(ctx.uiStyle(), c, focused, undefined, ctx.transparentForce() ? "force" : undefined),
         backgroundColor: focused ? c.accentBg : c.sidebarBg,
         onMouseDown: (ev: { stopPropagation?(): void }) => {
           try {

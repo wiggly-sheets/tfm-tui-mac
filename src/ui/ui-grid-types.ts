@@ -72,9 +72,8 @@ export type GridRendererCtx = {
   // instead of replaying the intro cascade.
   rasterSig?(): string;
   // transparent-bg force: empty/loading panes clear their fill so the terminal
-  // shows through (tile fills clear via selection.setTileVisual). Optional so
-  // test fakes keep working.
-  transparentForce?(): boolean;
+  // shows through (tile fills clear via selection.setTileVisual).
+  transparentForce(): boolean;
   // global line-wrap mode ([ui] wrap-mode): grid tile labels wrap in this
   // mode, preview bodies follow it for code. Part of the content sig.
   wrapMode(): WrapMode;
@@ -188,7 +187,6 @@ export type GridCtx = GridRendererCtx &
       GridRendererCtx,
       | "hoverLiftOpts"
       | "rasterSig"
-      | "transparentForce"
       | "availW"
       | "tileIdPrefix"
       | "setTextOnId"

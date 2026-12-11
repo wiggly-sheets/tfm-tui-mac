@@ -27,7 +27,7 @@ export type TagsCtx = {
   setOnId(id: string, fn: (n: NodeLike) => void): void;
   colors(): Theme;
   uiStyle(): UiStyle;
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
 };
 
 const read = (p: string): Promise<string[]> =>

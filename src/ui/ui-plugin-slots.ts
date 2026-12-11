@@ -53,7 +53,7 @@ export type PluginSlots = {
 export const makePluginSlots = (opts: {
   renderer: CliRenderer;
   context: TfmSlotContext;
-  log?: (message: string) => void;
+  log(message: string): void;
 }): PluginSlots => {
   let registry: CoreSlotRegistry<TfmSlotName, TfmSlotContext, TfmSlotData> | null = null;
   try {
@@ -61,7 +61,7 @@ export const makePluginSlots = (opts: {
   } catch (err) {
     // a renderer without a live slot-registry store (tests / headless wiring)
     // degrades to a no-op host — logged so a real failure isn't silent
-    opts.log?.(`plugin slots disabled: ${errMessage(err)}`);
+    opts.log(`plugin slots disabled: ${errMessage(err)}`);
     registry = null;
   }
   if (!registry) {
@@ -137,7 +137,7 @@ export const makePluginSlots = (opts: {
       parent.add(slot);
       mounted.push(slot);
     } catch (err) {
-      opts.log?.(`plugin slot ${name} mount failed: ${errMessage(err)}`);
+      opts.log(`plugin slot ${name} mount failed: ${errMessage(err)}`);
     }
   };
 

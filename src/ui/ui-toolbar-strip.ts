@@ -46,9 +46,9 @@ export type ToolbarStripCtx = HoverBtnCtx & {
   // (view-mode toggle), so the strip strips its OWN subtree instead of relying
   // on the pipeline's stripSelectable step.
   stripSelectable(node?: MaybeNode): void;
-  // edit-mode owner (ui-toolbar-editor.ts). Absent = plain strip (old fakes,
-  // headless callers): no pencil button, no drag surface.
-  editor?: ToolbarEditor;
+  // edit-mode owner (ui-toolbar-editor.ts): the pencil button and drag
+  // surface always route through it.
+  editor: ToolbarEditor;
 };
 
 export const makeToolbarStrip = (ctx: ToolbarStripCtx) => {
@@ -64,13 +64,13 @@ export const makeToolbarStrip = (ctx: ToolbarStripCtx) => {
     // `drop`/`over`/`out`. Guarded by edit mode so a normal-strip click never
     // reads them.
     onMouseOver: (ev: { x: number; y: number }) => {
-      if (ctx.editor?.isActive()) ctx.editor.dragOver(ev.x, ev.y);
+      if (ctx.editor.isActive()) ctx.editor.dragOver(ev.x, ev.y);
     },
     onMouseOut: () => {
-      if (ctx.editor?.isActive()) ctx.editor.dragOut();
+      if (ctx.editor.isActive()) ctx.editor.dragOut();
     },
     onMouseDrop: (ev: { x: number }) => {
-      if (ctx.editor?.isActive()) ctx.editor.dropAt(ev.x);
+      if (ctx.editor.isActive()) ctx.editor.dropAt(ev.x);
     },
   });
 
@@ -111,7 +111,7 @@ export const makeToolbarStrip = (ctx: ToolbarStripCtx) => {
     const item = TOOLBAR_ITEMS[itemId];
     const id = `${TOOLBAR_STRIP_ID}-${itemId}`;
     const tForce = () => (ctx.transparentForce() ? "force" : undefined);
-    const focused = ctx.editor?.focusIndex() === index;
+    const focused = ctx.editor.focusIndex() === index;
     const states = () => [
       { fg: ctx.colors().sidebarFg, bg: ctx.colors().bg },
       { fg: ctx.colors().sidebarFg, bg: ctx.colors().hoverBg },
@@ -128,10 +128,10 @@ export const makeToolbarStrip = (ctx: ToolbarStripCtx) => {
         width: TOOLBAR_ITEM_W,
         justifyContent: "center",
         ...btnSurface(ctx.uiStyle(), ctx.colors(), focused, undefined, tForce()),
-        onMouseDown: () => ctx.editor?.itemDragStart(index),
-        onMouseDrag: (ev: { x: number; y: number }) => ctx.editor?.dragMove(ev.x, ev.y),
-        onMouseDragEnd: () => ctx.editor?.endGesture(),
-        onMouseUp: () => ctx.editor?.endGesture(),
+        onMouseDown: () => ctx.editor.itemDragStart(index),
+        onMouseDrag: (ev: { x: number; y: number }) => ctx.editor.dragMove(ev.x, ev.y),
+        onMouseDragEnd: () => ctx.editor.endGesture(),
+        onMouseUp: () => ctx.editor.endGesture(),
         ...hoverEvents(paint, ctx.setPointer),
       },
       slot.el,
@@ -145,7 +145,7 @@ export const makeToolbarStrip = (ctx: ToolbarStripCtx) => {
       ctx,
       `${TOOLBAR_STRIP_ID}-edit`,
       "pencil",
-      () => ctx.editor?.toggle(),
+      () => ctx.editor.toggle(),
       (hover) => ctx.setStatus(hover ? "Edit toolbar" : ""),
     );
 
@@ -177,7 +177,7 @@ export const makeToolbarStrip = (ctx: ToolbarStripCtx) => {
   let lastStrip: MaybeNode = null;
   const refresh = (): void => {
     const ids = sanitizeToolbar(ctx.ui().toolbar);
-    const editing = !!ctx.editor?.isActive();
+    const editing = ctx.editor.isActive();
     // boot height comes from ui-boot-layout, so a runtime [ui] toolbar edit
     // flips the row here: an empty list must not occupy a row (but edit mode
     // keeps it open so the palette has somewhere to drop)
@@ -192,7 +192,7 @@ export const makeToolbarStrip = (ctx: ToolbarStripCtx) => {
     const sig = JSON.stringify([
       ids,
       editing,
-      ctx.editor?.focusIndex() ?? -1,
+      ctx.editor.focusIndex(),
       ctx.viewMode(),
       ctx.uiStyle(),
       ctx.colors(),

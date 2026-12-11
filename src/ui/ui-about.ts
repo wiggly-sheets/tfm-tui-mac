@@ -32,7 +32,7 @@ export type AboutDeps = {
   detail: AboutDetail;
   onOpenDetail(key: Exclude<AboutDetail, null>): void;
   onBack(): void;
-  setPointer?(style: PointerStyle): void;
+  setPointer(style: PointerStyle): void;
 };
 
 export type AboutRow = { key: string; label: string; value: string; url?: string };
