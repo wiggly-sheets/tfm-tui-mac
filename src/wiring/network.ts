@@ -77,15 +77,28 @@ export const wireNetwork = (deps: {
       return { code: 127, stdout: "", stderr: errMessage(err) };
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let escalateTimer: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
     let cancelled = false;
+    const terminate = (): void => {
+      try {
+        proc.kill("SIGTERM");
+      } catch {}
+      // a SIGTERM-immune gio (wedged GVFS/FUSE) would hold `await proc.exited`
+      // forever — escalate once to SIGKILL, cleared on exit below
+      if (escalateTimer === undefined) {
+        escalateTimer = setTimeout(() => {
+          try {
+            proc.kill("SIGKILL");
+          } catch {}
+        }, 2000);
+      }
+    };
     const arm = (): void => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         timedOut = true;
-        try {
-          proc.kill();
-        } catch {}
+        terminate();
         // the credential prompt may be mid-open above a dead proc — settle
         // it as cancel so answerPrompt's await resolves instead of hanging
         try {
@@ -120,9 +133,8 @@ export const wireNetwork = (deps: {
       }
       if (answer === null) {
         cancelled = true;
-        try {
-          proc.kill();
-        } catch {}
+        terminate();
+        if (timer) clearTimeout(timer);
         return;
       }
       try {
@@ -154,6 +166,7 @@ export const wireNetwork = (deps: {
     })();
     const code = await proc.exited;
     clearTimeout(timer);
+    if (escalateTimer) clearTimeout(escalateTimer);
     await Promise.all([stdoutDone, stderrDone]);
     if (cancelled) return { code: 130, stdout: "", stderr: "cancelled" };
     // buf is what is left after prompt consumption: the output callers can

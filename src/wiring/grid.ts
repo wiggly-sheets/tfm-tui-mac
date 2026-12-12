@@ -42,6 +42,19 @@ import type { PluginsWiring } from "./plugins";
 import { isPluginEnabled } from "../plugins/plugin-api";
 import type { RethemeWiring } from "./settings";
 
+// Items a drop into dest should actually move: exclude the destination
+// folder itself and anything already living directly in it. Sameness is
+// judged per item against the destination only — never against the source
+// pane's cwd, which split panes commonly share, while search results and
+// columns tiles carry paths outside every pane cwd.
+export const itemsToMoveInto = <T extends { path: string }>(dest: string, items: readonly T[]): T[] => {
+  const resolvedDest = path.resolve(dest);
+  return items.filter((item) => {
+    const resolved = path.resolve(item.path);
+    return resolved !== resolvedDest && path.dirname(resolved) !== resolvedDest;
+  });
+};
+
 export const wireGrid = (deps: {
   core: CoreWiring;
   nav: NavWiring;
@@ -319,12 +332,15 @@ export const wireGrid = (deps: {
     gridDrag.keys = null; // clears motion drag + fallback keys
     gridDrag.fallback = false;
     if (isVirtualUri(dest) || isTrashFilesDir(dest)) return;
-    if (dest === core.state.cwd) {
+    // sameness is per item against the DESTINATION (see itemsToMoveInto):
+    // judging dest against the active pane's cwd discarded drags whose items
+    // live elsewhere whenever split panes shared a cwd
+    const items = itemsToMoveInto(dest, keys);
+    if (!items.length) {
       chrome.notify("Already here", "move", "info");
       return;
     }
-    const items = keys.filter((k) => k.path !== dest);
-    if (items.length) void fileops.fileops.moveInto(dest, items);
+    void fileops.fileops.moveInto(dest, items);
   };
 
   const entryMouseHandlers = makeLeafRegistry(core.panes, (id) => {

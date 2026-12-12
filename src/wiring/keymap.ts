@@ -1,10 +1,9 @@
-// --- Keyboard wiring: the modal precedence chain router lives in ./keymap
-// (capture > quit/restart > overlay-modals (prompt/bulk-rename/conflict/yes-no/rename/props) >
-// pick > esc-menu > terminal > path-edit > file menu > search > sidebar >
-// grid > actions — mirrored from its header) + sidebar kb-focus state + the
-// generic pick overlay widget (api.ui.pick primitive) and the single-line
-// prompt overlay (plugin git-URL entry). Last wiring step — everything it
-// reads exists by now. ---
+// --- Keyboard wiring: the modal precedence chain for the one keypress
+// router is canonical in ../input/keymap (its "Keyboard router" header) —
+// do not restate the order here; it is load-bearing and drifts. + sidebar
+// kb-focus state + the generic pick overlay widget (api.ui.pick primitive)
+// and the single-line prompt overlay (plugin git-URL entry). Last wiring
+// step — everything it reads exists by now. ---
 
 import type { KeyEvent } from "@opentui/core";
 import type { KeyAction } from "../config/config-schema";

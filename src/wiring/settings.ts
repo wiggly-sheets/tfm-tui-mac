@@ -390,6 +390,7 @@ export const wireRetheme = (deps: {
   // repaint time, long after the wiring settled.
   getKeymap: () => {
     pick: { isOpen(): boolean; repaint(): void };
+    prompt: { isOpen(): boolean; repaint(): void };
     goToFolder: { isOpen(): boolean; repaint(): void };
     quicklook: { isOpen(): boolean; repaint(): void };
   };
@@ -417,13 +418,14 @@ export const wireRetheme = (deps: {
   // --- Config application & persistence: lives in ./ui-retheme (rethemeChrome,
   // applyConfig, scheduleSaveConfig, live reload). Geometry rewrites go
   // through the core cell's setters — never bake them into consts. ---
-  // floats that persist while open (pick, goto, quicklook, conflict/yes-no,
+  // floats that persist while open (pick, prompt, goto, quicklook, toolbar palette, conflict/yes-no,
   // bulk-rename, props, progress): rethemeChrome repaints each open one by id when a
   // theme switch lands underneath it — none of them rebuild on their own.
   // Getters (never captured handles): keymap wires last, same TDZ seam as
   // the settings model above.
   const floatRepaints: Array<{ isOpen(): boolean; repaint(): void }> = [
     { isOpen: () => getKeymap().pick.isOpen(), repaint: () => getKeymap().pick.repaint() },
+    { isOpen: () => getKeymap().prompt.isOpen(), repaint: () => getKeymap().prompt.repaint() },
     { isOpen: () => getKeymap().goToFolder.isOpen(), repaint: () => getKeymap().goToFolder.repaint() },
     { isOpen: () => getKeymap().quicklook.isOpen(), repaint: () => getKeymap().quicklook.repaint() },
     { isOpen: () => fileops.conflict.isOpen(), repaint: () => fileops.conflict.repaint() },
@@ -431,6 +433,7 @@ export const wireRetheme = (deps: {
     { isOpen: () => getGridFoundation().bulkRename.isOpen(), repaint: () => getGridFoundation().bulkRename.repaint() },
     { isOpen: () => getGrid().props.isOpen(), repaint: () => getGrid().props.repaint() },
     { isOpen: () => fileops.progress.isOpen(), repaint: () => fileops.progress.repaint() },
+    { isOpen: () => chrome.toolbarEditor.isOpen(), repaint: () => chrome.toolbarEditor.repaint() },
   ];
 
   let lastDual = core.config.ui.dualPane;
