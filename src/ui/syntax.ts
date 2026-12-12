@@ -10,11 +10,14 @@ import { FILE_ICON_BY_EXT, mimeForExt } from "../fs/filetype";
 // style builder. Pure module — no renderer/state imports; the theme arrives
 // as a parameter.
 //
-// Supply chain note: every URL below is version-pinned (v0.24.8, …), but the
-// opentui download API takes plain URLs with no integrity-hash field, so
-// there is nothing to pin a sha against here — treat first-use downloads as
-// untrusted-network traffic (https only) and set TFM_NO_SYNTAX_DL=1 on
-// offline/air-gapped machines. ---
+// Supply chain note: the wasm URLs below are version-pinned (v0.24.8, …),
+// but the highlight query URLs are not pinned: most track nvim-treesitter
+// refs/heads/master, python tracks tree-sitter-python master, and toml
+// tracks nvim-treesitter master, so a query's contents can change between
+// downloads. The opentui download API takes plain URLs with no
+// integrity-hash field, so there is nothing to pin a sha against here —
+// treat first-use downloads as untrusted-network traffic (https only) and
+// set TFM_NO_SYNTAX_DL=1 on offline/air-gapped machines. ---
 
 export const EXTRA_PARSERS = [
   {

@@ -374,3 +374,142 @@ describe("columns re-list with the live sort/hidden toggles", () => {
     }
   });
 });
+
+describe("columns stale async completions", () => {
+  test("a slow preview for an earlier file never lands under a later file", async () => {
+    const fs = makeFs();
+    const seen: Array<[string, boolean]> = [];
+    const readResolvers = new Map<string, (text: string) => void>();
+    const m = makeColumnsModel({
+      cwd: "/root",
+      showHidden: false,
+      sortBy: "name",
+      sortAsc: true,
+      listDir: fs.listDir,
+      readFile: (p) =>
+        new Promise<string | null>((resolve) => {
+          readResolvers.set(p, resolve);
+        }),
+      onSelect: (p, isDir) => seen.push([p, isDir]),
+    });
+    await m.init();
+    const first = m.select(0, 1); // a.txt, slow read
+    const second = m.select(0, 2); // b.txt, last intent
+    readResolvers.get("/root/b.txt")!("content of b.txt");
+    await second;
+    expect(m.getPreview()).toEqual({ path: "/root/b.txt", text: "content of b.txt" });
+    expect(seen.at(-1)).toEqual(["/root/b.txt", false]);
+    readResolvers.get("/root/a.txt")!("content of a.txt");
+    await first;
+    // the stale completion must not swap the preview pair or re-emit
+    expect(m.getPreview()).toEqual({ path: "/root/b.txt", text: "content of b.txt" });
+    expect(m.getColumns()[0]!.sel).toBe(2);
+    expect(seen.at(-1)).toEqual(["/root/b.txt", false]);
+    expect(seen.some(([p]) => p === "/root/a.txt")).toBe(false);
+  });
+
+  test("a slow directory listing for an earlier selection never overwrites a later one", async () => {
+    const tree: Record<string, Entry[]> = {
+      "/root": [
+        { name: "dirA", isDir: true, abs: "/root/dirA" },
+        { name: "dirB", isDir: true, abs: "/root/dirB" },
+      ],
+      "/root/dirA": [{ name: "a.txt", isDir: false, abs: "/root/dirA/a.txt" }],
+      "/root/dirB": [{ name: "b.txt", isDir: false, abs: "/root/dirB/b.txt" }],
+    };
+    let releaseDirA: (entries: Entry[]) => void = () => {};
+    const dirAGate = new Promise<Entry[]>((resolve) => {
+      releaseDirA = resolve;
+    });
+    const seen: Array<[string, boolean]> = [];
+    const m = makeColumnsModel({
+      cwd: "/root",
+      showHidden: false,
+      sortBy: "name",
+      sortAsc: true,
+      listDir: async (dir) => (dir === "/root/dirA" ? dirAGate : (tree[dir] ?? [])),
+      readFile: async (p) => `content of ${path.basename(p)}`,
+      onSelect: (p, isDir) => seen.push([p, isDir]),
+    });
+    await m.init();
+    const first = m.select(0, 0); // dirA, slow listing
+    const second = m.select(0, 1); // dirB, last intent
+    await second;
+    expect(m.getColumns().map((c) => c.dir)).toEqual(["/root", "/root/dirB"]);
+    expect(m.getActiveCol()).toBe(1);
+    expect(seen.at(-1)).toEqual(["/root/dirB/b.txt", false]);
+    releaseDirA(tree["/root/dirA"]!);
+    await first;
+    expect(m.getColumns().map((c) => c.dir)).toEqual(["/root", "/root/dirB"]);
+    expect(m.getColumns()[1]!.entries.map((e) => e.name)).toEqual(["b.txt"]);
+    expect(m.getActiveCol()).toBe(1);
+    expect(seen.at(-1)).toEqual(["/root/dirB/b.txt", false]);
+  });
+
+  test("a watcher reload finishing after user navigation does not overwrite it", async () => {
+    const fs = makeFs();
+    const seen: Array<[string, boolean]> = [];
+    let deferred = false;
+    const pending: Array<{ dir: string; resolve: (entries: Entry[]) => void }> = [];
+    const listDir = (dir: string): Promise<Entry[]> => {
+      if (!deferred) return Promise.resolve(fs.tree[dir] ?? []);
+      return new Promise<Entry[]>((resolve) => {
+        pending.push({ dir, resolve });
+      });
+    };
+    const m = makeColumnsModel({
+      cwd: "/root",
+      showHidden: false,
+      sortBy: "name",
+      sortAsc: true,
+      listDir,
+      readFile: async (p) => `content of ${path.basename(p)}`,
+      onSelect: (p, isDir) => seen.push([p, isDir]),
+    });
+    await m.init();
+    await m.select(0, 0); // root + sub, active column 1
+    deferred = true;
+    const reloading = m.reload(); // stalls on the gated /root listing
+    deferred = false;
+    await m.select(0, 1); // user navigates to a.txt during the reload
+    expect(m.getColumns().map((c) => c.dir)).toEqual(["/root"]);
+    expect(m.getPreview()).toEqual({ path: "/root/a.txt", text: "content of a.txt" });
+    for (const p of pending.splice(0)) p.resolve(fs.tree[p.dir] ?? []);
+    await reloading;
+    expect(m.getColumns().map((c) => c.dir)).toEqual(["/root"]);
+    expect(m.getColumns()[0]!.sel).toBe(1);
+    expect(m.getActiveCol()).toBe(0);
+    expect(m.getPreview()).toEqual({ path: "/root/a.txt", text: "content of a.txt" });
+    expect(seen.at(-1)).toEqual(["/root/a.txt", false]);
+  });
+
+  test("a reload during a slow preview of the same file refills the preview", async () => {
+    const fs = makeFs();
+    const reads: Array<{ path: string; resolve: (text: string) => void }> = [];
+    const m = makeColumnsModel({
+      cwd: "/root",
+      showHidden: false,
+      sortBy: "name",
+      sortAsc: true,
+      listDir: fs.listDir,
+      readFile: (p) =>
+        new Promise<string | null>((resolve) => {
+          reads.push({ path: p, resolve });
+        }),
+    });
+    await m.init();
+    const selecting = m.select(0, 1); // a.txt, read in flight
+    const reloading = m.reload(); // supersedes that read, same active file
+    for (let i = 0; i < 200 && reads.length < 2; i++) {
+      await new Promise((r) => setImmediate(r));
+    }
+    expect(reads.map((r) => r.path)).toEqual(["/root/a.txt", "/root/a.txt"]);
+    reads[1]!.resolve("content of a.txt");
+    await reloading;
+    expect(m.getPreview()).toEqual({ path: "/root/a.txt", text: "content of a.txt" });
+    // the superseded original read lands last and must not corrupt the pair
+    reads[0]!.resolve("content of a.txt");
+    await selecting;
+    expect(m.getPreview()).toEqual({ path: "/root/a.txt", text: "content of a.txt" });
+  });
+});

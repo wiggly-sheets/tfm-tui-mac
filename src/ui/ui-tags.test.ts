@@ -357,4 +357,35 @@ describe("mountTagsSection write honesty", () => {
       t.renderer.destroy();
     }
   });
+
+  test("a draft typed during the tag write survives; an unchanged submit still clears", async () => {
+    const t = await createTestRenderer({ width: 60, height: 20 });
+    try {
+      const { deps } = mkDeps({ mdls: "(Red)" });
+      let releaseWrite: () => void = () => {};
+      const writeGate = new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+      deps.exec = async () => {
+        await writeGate;
+      };
+      const { byId } = await mountEnv(t, deps);
+      await settle(t, () => listTags(byId).join(",") === "Red");
+      addViaButton(byId, "Blue");
+      // the user keeps typing the next tag while the tag CLI write is in flight
+      byId(TAG_INPUT_ID).value = "Green next";
+      releaseWrite();
+      await settle(t, () => listTags(byId).includes("Blue"));
+      await flush(t);
+      expect(listTags(byId)).toContain("Blue");
+      expect(byId(TAG_INPUT_ID).value).toBe("Green next");
+      // submitting that draft unchanged (write gate already open) clears it
+      addViaButton(byId, "Green next");
+      await settle(t, () => listTags(byId).includes("Green next"));
+      await flush(t);
+      expect(byId(TAG_INPUT_ID).value).toBe("");
+    } finally {
+      t.renderer.destroy();
+    }
+  });
 });

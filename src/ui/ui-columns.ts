@@ -65,6 +65,12 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
   let activeCol = 0;
   let previewText: string | null = null;
   let previewFile: string | null = null;
+  // Operation generation: bumped at the start of every user-intent operation.
+  // An async completion whose captured generation is no longer current is
+  // stale and must not mutate columns/preview or emit a selection, so a slow
+  // earlier intent cannot land under (or overwrite) a fast later one.
+  let opGen = 0;
+  const isStale = (gen: number): boolean => gen !== opGen;
 
   const getColumns = (): readonly ColumnData[] => columns;
   const getActiveCol = (): number => activeCol;
@@ -96,33 +102,43 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
     }
   };
 
-  const loadPreview = async (filePath: string): Promise<void> => {
+  const loadPreview = async (filePath: string, gen: number): Promise<void> => {
     previewFile = filePath;
     previewText = null;
+    // Superseded by a newer intent (or a different file): late text must
+    // never be written under the current previewFile.
+    const superseded = (): boolean => isStale(gen) || previewFile !== filePath;
     if (opts.readFile) {
-      previewText = await opts.readFile(filePath);
+      const text = await opts.readFile(filePath);
+      if (superseded()) return;
+      previewText = text;
       return;
     }
     try {
       const st = await stat(filePath);
+      if (superseded()) return;
       if (st.size > PREVIEW_MAX_BYTES) {
         previewText = `[File too large to preview: ${fmtBytes(st.size)}]`;
         return;
       }
       const raw = await readFile(filePath, "utf8");
+      if (superseded()) return;
       const lines = raw.split("\n").slice(0, PREVIEW_MAX_LINES);
       previewText = lines.join("\n");
       if (lines.length === PREVIEW_MAX_LINES) {
         previewText += `\n[Preview truncated at ${PREVIEW_MAX_LINES} lines]`;
       }
     } catch (err) {
+      if (superseded()) return;
       previewText = `[Error loading preview: ${err instanceof Error ? err.message : String(err)}]`;
     }
   };
 
   const init = async (dir?: string): Promise<void> => {
+    const gen = ++opGen;
     const rootDir = dir ?? opts.cwd;
     const entries = await loadEntries(rootDir);
+    if (isStale(gen)) return;
     columns = [{ dir: rootDir, entries, sel: 0 }];
     activeCol = 0;
     previewText = null;
@@ -130,7 +146,7 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
     emitSelection();
   };
 
-  const updateSelectionForCol = async (colIdx: number, selIdx: number): Promise<void> => {
+  const updateSelectionForCol = async (colIdx: number, selIdx: number, gen: number): Promise<void> => {
     const col = columns[colIdx];
     if (!col) return;
     col.sel = Math.max(0, Math.min(selIdx, col.entries.length - 1));
@@ -147,6 +163,7 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
     if (entry.isDir) {
       // dir selected: collapse everything past colIdx, push children as colIdx + 1
       const subEntries = await loadEntries(itemPath);
+      if (isStale(gen)) return;
       columns = columns.slice(0, colIdx + 1);
       columns.push({ dir: itemPath, entries: subEntries, sel: 0 });
       activeCol = columns.length - 1;
@@ -156,20 +173,23 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
       // file selected: collapse everything past colIdx, rightmost shows preview
       columns = columns.slice(0, colIdx + 1);
       activeCol = colIdx;
-      await loadPreview(itemPath);
+      await loadPreview(itemPath, gen);
     }
   };
 
   // Click or arrow select within column `colIdx` at entry `selIdx`
   const select = async (colIdx: number, selIdx: number): Promise<void> => {
     if (colIdx < 0 || colIdx >= columns.length) return;
+    const gen = ++opGen;
     activeCol = colIdx;
-    await updateSelectionForCol(colIdx, selIdx);
+    await updateSelectionForCol(colIdx, selIdx, gen);
+    if (isStale(gen)) return;
     emitSelection();
   };
 
   const moveCol = (delta: number): void => {
     if (columns.length === 0) return;
+    ++opGen;
     const next = Math.max(0, Math.min(columns.length - 1, activeCol + delta));
     activeCol = next;
     emitSelection();
@@ -178,10 +198,12 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
   const moveRow = async (delta: number): Promise<void> => {
     const col = columns[activeCol];
     if (!col || col.entries.length === 0) return;
+    const gen = ++opGen;
     const nextSel = Math.max(0, Math.min(col.entries.length - 1, col.sel + delta));
     if (nextSel !== col.sel) {
-      await updateSelectionForCol(activeCol, nextSel);
+      await updateSelectionForCol(activeCol, nextSel, gen);
     }
+    if (isStale(gen)) return;
     emitSelection();
   };
 
@@ -191,9 +213,12 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
   // vanished.
   const reload = async (): Promise<void> => {
     if (!columns.length) return;
+    const gen = ++opGen;
+    const snapshot = [...columns];
     const next: ColumnData[] = [];
-    for (const col of columns) {
+    for (const col of snapshot) {
       const entries = await loadEntries(col.dir);
+      if (isStale(gen)) return;
       // keep a child column whose folder still exists even when it lists
       // empty (or only hidden dotfiles): Finder shows an empty column, and
       // dropping it made Enter on an empty folder a dead end. Only a truly
@@ -207,10 +232,12 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
           return entries.length > 0;
         }
       })();
+      if (isStale(gen)) return;
       if (!alive && next.length > 0) break;
       next.push({ dir: col.dir, entries, sel: Math.max(0, Math.min(col.sel, entries.length - 1)) });
       if (!alive) break;
     }
+    if (isStale(gen)) return;
     columns = next;
     activeCol = Math.max(0, Math.min(activeCol, columns.length - 1));
     const col = columns[activeCol];
@@ -221,6 +248,13 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
       previewFile = null;
       previewText = null;
     }
+    // This reload superseded a preview load still in flight for the same
+    // file (its late text will bail as stale): refill it under this
+    // reload's generation so the preview does not stay blank.
+    if (itemPath !== null && previewFile === itemPath && previewText === null) {
+      await loadPreview(itemPath, gen);
+      if (isStale(gen)) return;
+    }
     emitSelection();
   };
 
@@ -230,6 +264,7 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
     const entry = col.entries[col.sel];
     if (!entry) return;
     const itemPath = entry.abs ?? path.join(col.dir, entry.name);
+    const gen = ++opGen;
     if (entry.isDir && isDarwin() && isAppBundle(itemPath) && !forceFolder) {
       opts.openFile?.(itemPath);
     } else if (entry.isDir) {
@@ -238,17 +273,19 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
       if (activeCol + 1 < columns.length) {
         activeCol++;
       } else {
-        await updateSelectionForCol(activeCol, col.sel);
+        await updateSelectionForCol(activeCol, col.sel, gen);
       }
     } else {
       opts.openFile?.(itemPath);
     }
+    if (isStale(gen)) return;
     emitSelection();
   };
 
   const backspace = async (): Promise<boolean> => {
     // If more than 1 column, pop the last one and step back
     if (columns.length > 1) {
+      ++opGen;
       columns.pop();
       activeCol = Math.max(0, Math.min(activeCol, columns.length - 1));
       previewFile = null;
@@ -260,6 +297,7 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
     const current = columns[0]?.dir ?? opts.cwd;
     const parent = path.dirname(current);
     if (parent !== current) {
+      ++opGen;
       opts.onNavigate?.(parent);
       return true;
     }

@@ -230,7 +230,9 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[],
     if (tag === "Starred") for (const p of paths) starredAdd(p);
     try {
       const input = ctx.byId(TAG_INPUT_ID);
-      if (input) input.value = "";
+      // clear only the submitted text: a draft typed while the tag CLI write
+      // was in flight must survive the success path
+      if (input && String(input.value ?? "").trim() === tag) input.value = "";
     } catch {}
     renderList();
     syncAfterWrite();
