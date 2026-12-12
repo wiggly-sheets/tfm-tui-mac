@@ -32,6 +32,7 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { envOr } from "../lib/env";
 import { withTimeout, errMessage } from "../lib/uiutil";
 import { validateKeybindSpec } from "../config/keyspec";
 import { sharedPluginOperations, type PluginOperations } from "../lib/plugin-operations";
@@ -54,7 +55,7 @@ import { isValidSettingRow, type SettingRow } from "../config/config-schema";
 // user plugin home: alongside config.toml (XDG_CONFIG_HOME aware so tests
 // can sandbox it — never hardcode ~/.config)
 export const pluginsDir = (): string => {
-  const base = process.env.XDG_CONFIG_HOME ?? path.join(os.homedir(), ".config");
+  const base = envOr("XDG_CONFIG_HOME", path.join(os.homedir(), ".config"));
   return path.join(base, "tfm", "plugins");
 };
 
@@ -63,7 +64,7 @@ export const pluginsDir = (): string => {
 // a new path => Bun's module cache misses and the edit loads live (query
 // strings don't bust it, probed 2026-09). XDG_CACHE_HOME aware for tests.
 export const pluginBuildDir = (): string => {
-  const base = process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), ".cache");
+  const base = envOr("XDG_CACHE_HOME", path.join(os.homedir(), ".cache"));
   return path.join(base, "tfm", "plugin-build");
 };
 
@@ -636,25 +637,29 @@ export const makePluginRegistry = (deps: {
       // freeze whichever instance's closures were registered during
       // activate — on a reload that is the OLD code (split-brain vs the
       // palette, which reads the live registry)
-      const fileMenuWithOps =
-        ownFileMenu === null && pendingOps.length === 0
-          ? null
-          : (sel: { paths: string[] }): PluginFileMenuEntry[] => [
-              ...operations
-                .list()
-                .filter((o) => o.plugin === m.name)
-                .map(
-                  (o): PluginFileMenuEntry => ({
-                    label: o.title,
-                    run: (paths) =>
-                      operations
-                        .list()
-                        .find((live) => live.plugin === m.name && live.id === o.id)
-                        ?.run(paths),
-                  }),
-                ),
-              ...(ownFileMenu ? ownFileMenu(sel) : []),
-            ];
+      // always built, even with no own menu and no ops at load: a plugin may
+      // register an operation later from an event handler on the held api
+      // (post-commit registrations go live immediately), and a load-time
+      // snapshot gate would keep it out of the file menu forever while the
+      // palette (live registry) shows it. An empty result is harmless — the
+      // menu builder (menu-entries pluginSection) drops empty sections, so
+      // no separator or blank row appears.
+      const fileMenuWithOps = (sel: { paths: string[] }): PluginFileMenuEntry[] => [
+        ...operations
+          .list()
+          .filter((o) => o.plugin === m.name)
+          .map(
+            (o): PluginFileMenuEntry => ({
+              label: o.title,
+              run: (paths) =>
+                operations
+                  .list()
+                  .find((live) => live.plugin === m.name && live.id === o.id)
+                  ?.run(paths),
+            }),
+          ),
+        ...(ownFileMenu ? ownFileMenu(sel) : []),
+      ];
       const meta = (v: unknown): string => (typeof v === "string" ? v.slice(0, 200) : "");
       // OpenTUI slot contributions (statusbar / sidebar-footer). Registering is
       // isolated: a throw drops just the slots, never the plugin.

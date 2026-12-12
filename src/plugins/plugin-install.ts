@@ -17,6 +17,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -303,8 +304,9 @@ export const updatePlugin = async (opts: { dir: string; name: string; exec?: Exe
     return res.output.slice(0, 200) || "updated";
   }
   // refresh path: folder/subdir installs carry provenance but no .git, so
-  // re-clone and copy the same plugin over the live folder. state.json
-  // (enabled flag, keybinds) and the provenance record survive the refresh.
+  // re-clone and swap the same plugin in via a staged copy. Root state.json
+  // (enabled flag, keybinds) and the provenance record survive; everything
+  // else is upstream's new tree.
   const src = readSourceManifest(dest);
   if (!src) throw new Error(`"${name}" is not a git checkout (installed manually?)`);
   // re-validate provenance: install gated the URL through parseGitUrl, update
@@ -316,7 +318,10 @@ export const updatePlugin = async (opts: { dir: string; name: string; exec?: Exe
   if (src.subdir && (path.isAbsolute(src.subdir) || src.subdir.split(/[\\/]/).includes("..")))
     throw new Error(`unsafe subdir in ${SOURCE_FILE}: ${JSON.stringify(src.subdir)}`);
   const tmp = path.join(dir, `.tmp-update-${process.pid}-${crypto.randomUUID()}`);
+  const staged = path.join(dir, `.tmp-update-staged-${process.pid}-${crypto.randomUUID()}`);
+  const backup = path.join(dir, `.tmp-update-old-${process.pid}-${crypto.randomUUID()}`);
   rmrf(tmp);
+  rmrf(staged);
   try {
     const args = ["clone", "--depth", "1"];
     if (src.ref) args.push("--branch", src.ref);
@@ -333,16 +338,35 @@ export const updatePlugin = async (opts: { dir: string; name: string; exec?: Exe
     const main = mains.find((m) => m === `${name}/${name}.ts` || m === `${name}.ts`);
     if (!main) throw new Error(`upstream no longer contains "${name}" (reinstall from URL?)`);
     const srcFolder = main.includes("/") ? path.join(source, path.dirname(main)) : source;
-    cpSync(srcFolder, dest, {
-      recursive: true,
-      filter: (s) => {
-        const b = path.basename(s);
-        return b !== "state.json" && b !== SOURCE_FILE;
-      },
-    });
+    // Stage the new version beside dest, then swap: root-level user state
+    // and provenance carry over explicitly (nested files with those names
+    // come from upstream normally), and files deleted upstream disappear
+    // with the old folder instead of persisting as an overlay left them.
+    cpSync(srcFolder, staged, { recursive: true });
+    for (const f of ["state.json", SOURCE_FILE]) {
+      const cur = path.join(dest, f);
+      if (!existsSync(cur)) continue;
+      const target = path.join(staged, f);
+      rmSync(target, { recursive: true, force: true });
+      cpSync(cur, target, { recursive: true });
+    }
+    renameSync(dest, backup);
+    try {
+      renameSync(staged, dest);
+    } catch (err) {
+      // restore the old install — a failed swap must not strand the user
+      // without a plugin (if the restore also fails, the backup stays put
+      // for manual recovery)
+      try {
+        renameSync(backup, dest);
+      } catch {}
+      throw err;
+    }
+    rmrf(backup);
     return "updated";
   } finally {
     rmrf(tmp);
+    rmrf(staged);
   }
 };
 

@@ -341,6 +341,40 @@ describe("update via provenance (no-.git installs)", () => {
     }
   });
 
+  test("update replaces the tree: deleted files go, nested state updates, root state/provenance survive", async () => {
+    const dir = mkDir();
+    try {
+      const { exec: installExec } = fakeCloneWith((dest) => {
+        mkdirSync(path.join(dest, "cool", "data"), { recursive: true });
+        writeFileSync(path.join(dest, "cool", "cool.ts"), "export const v = 1;\n");
+        writeFileSync(path.join(dest, "cool", "old.txt"), "gone upstream\n");
+        writeFileSync(path.join(dest, "cool", "data", "state.json"), JSON.stringify({ v: 1 }));
+        writeFileSync(path.join(dest, "cool", "data", ".tfm-source.json"), JSON.stringify({ nested: 1 }));
+      });
+      const res = await installPlugin({ dir, raw: "https://github.com/u/repo", exec: installExec });
+      writeFileSync(path.join(res.dest, "state.json"), JSON.stringify({ enabled: false }));
+      const { exec: updateExec } = fakeCloneWith((dest) => {
+        mkdirSync(path.join(dest, "cool", "data"), { recursive: true });
+        writeFileSync(path.join(dest, "cool", "cool.ts"), "export const v = 2;\n");
+        writeFileSync(path.join(dest, "cool", "data", "state.json"), JSON.stringify({ v: 2 }));
+        writeFileSync(path.join(dest, "cool", "data", ".tfm-source.json"), JSON.stringify({ nested: 2 }));
+      });
+      const out = await updatePlugin({ dir, name: "cool", exec: updateExec });
+      expect(out).toBe("updated");
+      expect(readFileSync(path.join(res.dest, "cool.ts"), "utf8")).toContain("v = 2");
+      expect(existsSync(path.join(res.dest, "old.txt"))).toBe(false); // deleted upstream, gone — not overlaid
+      expect(JSON.parse(readFileSync(path.join(res.dest, "data", "state.json"), "utf8"))).toEqual({ v: 2 });
+      expect(JSON.parse(readFileSync(path.join(res.dest, "data", ".tfm-source.json"), "utf8"))).toEqual({ nested: 2 });
+      expect(JSON.parse(readFileSync(path.join(res.dest, "state.json"), "utf8"))).toEqual({ enabled: false });
+      expect(JSON.parse(readFileSync(path.join(res.dest, ".tfm-source.json"), "utf8"))).toEqual({
+        url: "https://github.com/u/repo",
+      });
+      expect(readdirSync(dir).filter((n) => n.startsWith(".tmp-"))).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("upstream without the plugin errors instead of wiping the install", async () => {
     const dir = mkDir();
     try {

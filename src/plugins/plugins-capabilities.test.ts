@@ -68,6 +68,17 @@ const CAP_V2 = CAP_V1.replaceAll("v1", "v2");
 
 // the same ids from a second plugin: both registrations must be dropped, the
 // first plugin winning, each with a log line
+// registers NOTHING at activate; the test drives a late registration
+// through the held api (the event-handler-after-activate shape)
+const LATE_PLUGIN = `export default {
+  name: "late",
+  activate(api) {
+    globalThis.__lateRegister = (op) => api.operations.register(op);
+    return {};
+  },
+};
+`;
+
 const DUP_PLUGIN = `export default {
   name: "dup",
   activate(api) {
@@ -156,6 +167,44 @@ describe("capability registrations through the loader", () => {
       expect(p?.fileMenu).not.toBeNull();
       const entries = p?.fileMenu?.({ paths: [] }) ?? [];
       expect(entries.map((e) => e.label)).toEqual(["Cap: zip", "own entry"]);
+      calls.op.length = 0;
+      entries[0]?.run(["/a", "/b"]);
+      expect(calls.op).toEqual([["/a", "/b"]]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("an operation registered after activate still reaches the file menu", async () => {
+    const dir = mkDir();
+    try {
+      writePlugin(dir, "late.ts", LATE_PLUGIN);
+      const notes: string[] = [];
+      const { registry, operations } = await load(dir, notes);
+      const p = registry.plugins.find((x): x is LoadedPlugin => x.name === "late");
+      // no own fileMenu, no ops at load: the builder exists and renders nothing
+      expect(p?.fileMenu).not.toBeNull();
+      expect(p?.fileMenu?.({ paths: ["/a"] })).toEqual([]);
+      expect(operations.list()).toEqual([]);
+
+      // post-commit registration (event handler holding the api) goes live
+      const g = globalThis as {
+        __lateRegister?: (
+          op: Parameters<PluginApi["operations"]["register"]>[0],
+        ) => ReturnType<PluginApi["operations"]["register"]>;
+      };
+      expect(typeof g.__lateRegister).toBe("function");
+      g.__lateRegister?.({
+        id: "late:zip",
+        title: "Late: zip",
+        run: (paths) => {
+          calls.op.push(paths);
+        },
+      });
+      expect(operations.list().map((o) => `${o.plugin}/${o.id}`)).toEqual(["late/late:zip"]);
+
+      const entries = p?.fileMenu?.({ paths: ["/a"] }) ?? [];
+      expect(entries.map((e) => e.label)).toEqual(["Late: zip"]);
       calls.op.length = 0;
       entries[0]?.run(["/a", "/b"]);
       expect(calls.op).toEqual([["/a", "/b"]]);

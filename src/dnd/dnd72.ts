@@ -48,6 +48,12 @@ export const splitOsc72Seq = (seq: string): { meta: string; payload: string } | 
   return { meta: sep < 0 ? body : body.slice(0, sep), payload: sep < 0 ? "" : body.slice(sep + 1) };
 };
 
+// cap on ONE incoming drop's reassembled uri-list (base64 chars: ~bytes) —
+// generous enough that no real uri-list reaches it, small enough that a
+// stalled/runaway sender cannot grow `incoming.payload` without bound and
+// wedge the busy guard until a leave/error frame happens to arrive
+export const LOCAL_DROP_MAX_BYTES = 16 * 1024 * 1024;
+
 export type DropTarget = { kind: "folder" | "place"; path: string };
 
 export type Dnd72Ctx = {
@@ -85,6 +91,9 @@ export type Dnd72Ctx = {
   // injectable so tests don't wait out / fill up the production values
   remoteTimeoutMs?(): number;
   remoteMaxBytes?(): number;
+  // local uri-list reassembly cap; absent = LOCAL_DROP_MAX_BYTES (injectable
+  // so tests don't fill up the production value)
+  localMaxBytes?(): number;
   // sanctioned OSC receiver — never a second process.stdin listener
   subscribeOsc(cb: (seq: string) => void): void;
 };
@@ -118,6 +127,23 @@ export const makeDnd72 = (ctx: Dnd72Ctx) => {
   // the error branch and the finish all go through here)
   const clearIncoming = (): void => {
     incoming = null;
+  };
+  // Append one reassembly chunk. False means the cap was exceeded and the
+  // drop was aborted (record cleared, cancel frame sent, user notified), so
+  // a later drop is accepted instead of wedging on the busy guard.
+  const appendIncoming = (payload: string): boolean => {
+    if (!incoming) return false;
+    const cap = ctx.localMaxBytes?.() ?? LOCAL_DROP_MAX_BYTES;
+    if (incoming.payload.length + payload.length > cap) {
+      const size = incoming.payload.length + payload.length;
+      clearIncoming();
+      write(cancelDropFrame(), "local drop too large");
+      ctx.log(`local drop aborted: uri-list ${size} bytes exceeds cap ${cap}`);
+      ctx.notify("Drop failed (uri-list too large)", "drop failed", "error");
+      return false;
+    }
+    incoming.payload += payload;
+    return true;
   };
   let dragPaths: string[] | null = null;
   // entries behind the outgoing drag, in presented order — t=k serve requests
@@ -571,7 +597,7 @@ export const makeDnd72 = (ctx: Dnd72Ctx) => {
       // X=1 flags a cross-machine payload. It can ride ANY chunk — the first
       // one is not guaranteed to carry it.
       if (X === 1) incoming.remote = true;
-      incoming.payload += payload;
+      if (!appendIncoming(payload)) return;
       // presence of payload or m=1 means more chunks are coming
       if (!payload && !m) void finishDrop(incoming.idx);
       return;
@@ -581,7 +607,7 @@ export const makeDnd72 = (ctx: Dnd72Ctx) => {
     // >3KB uri-list never completes and the in-flight drop wedges every
     // later drop.
     if (t === "" && incoming) {
-      incoming.payload += payload;
+      if (!appendIncoming(payload)) return;
       if (!payload && !m) void finishDrop(incoming.idx);
       return;
     }

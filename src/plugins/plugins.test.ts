@@ -505,6 +505,22 @@ describe("pluginsDir", () => {
     }
     expect(pluginsDir().endsWith(path.join("tfm", "plugins"))).toBe(true);
   });
+
+  test("empty XDG vars mean unset (XDG spec), not cwd-relative", () => {
+    const prevConfig = process.env.XDG_CONFIG_HOME;
+    const prevCache = process.env.XDG_CACHE_HOME;
+    try {
+      process.env.XDG_CONFIG_HOME = "";
+      process.env.XDG_CACHE_HOME = "";
+      expect(pluginsDir()).toBe(path.join(os.homedir(), ".config", "tfm", "plugins"));
+      expect(pluginBuildDir()).toBe(path.join(os.homedir(), ".cache", "tfm", "plugin-build"));
+    } finally {
+      if (prevConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = prevConfig;
+      if (prevCache === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = prevCache;
+    }
+  });
 });
 describe("plugin commands", () => {
   test("commands are collected per plugin; malformed ones drop, plugin stays", async () => {

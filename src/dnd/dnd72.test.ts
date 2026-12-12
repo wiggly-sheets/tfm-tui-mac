@@ -780,6 +780,41 @@ describe("remote drops", () => {
     await settleUntil(() => ctx.runTransfers.length > 0);
     expect(ctx.runTransfers.length).toBe(1);
   });
+
+  test("multi-chunk local uri-list still completes", async () => {
+    const { ctx, feed } = baseCtx();
+    makeDnd72(ctx);
+    feed("t=m", "text/uri-list");
+    feed("t=M:x=1", "text/uri-list");
+    const full = b64("file:///home/u/a.txt\r\nfile:///home/u/b.txt");
+    feed("t=r:x=1:m=1", full.slice(0, 10));
+    feed("m=1", full.slice(10));
+    feed("t=r:x=1");
+    await settleUntil(() => ctx.runTransfers.length > 0);
+    expect(ctx.runTransfers[0][2]).toEqual(["/home/u/a.txt", "/home/u/b.txt"]);
+  });
+
+  test("local chunks over the cap abort and clear, later drop accepted", async () => {
+    const { ctx, feed, logs, notes, tx } = baseCtx();
+    ctx.localMaxBytes = () => 64;
+    makeDnd72(ctx);
+    feed("t=m", "text/uri-list");
+    feed("t=M:x=1", "text/uri-list");
+    feed("t=r:x=1:m=1", "A".repeat(40));
+    feed("m=1", "A".repeat(40)); // 80 > 64 cap
+    expect(tx.some((s) => s === "\x1b]72;t=r:o=0\x1b\\")).toBe(true); // cancel frame
+    expect(notes).toContain("drop failed:error: Drop failed (uri-list too large)");
+    expect(logs.some((l) => l.includes("local drop aborted"))).toBe(true);
+    expect(ctx.runTransfers).toEqual([]);
+    // incoming was cleared: a later drop is accepted and lands normally
+    feed("t=m", "text/uri-list");
+    feed("t=M:x=1", "text/uri-list");
+    feed("t=r:x=1", b64("file:///home/u/a.txt"));
+    feed("t=r:x=1");
+    await settleUntil(() => ctx.runTransfers.length > 0);
+    expect(ctx.runTransfers.length).toBe(1);
+    expect(ctx.runTransfers[0][2]).toEqual(["/home/u/a.txt"]);
+  });
 });
 
 describe("external drag end", () => {
