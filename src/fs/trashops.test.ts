@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { trashDir, trashFilesDir, xdgTrashMove, xdgTrashMoveToRoot } from "./fsutil";
 import { makeTrashConfirms, makeTrashOps, trashOrigPath, trashOrigPathForFile, type TrashOpsSink } from "./trashops";
+import type { UndoUnit } from "../app/undo";
 
 const oldDataHome = process.env.XDG_DATA_HOME;
 const oldHome = process.env.HOME;
@@ -43,6 +44,20 @@ const recordingSink = (): TrashOpsSink & {
     notify: (msg, title, level) => notes.push(`notify:${title ?? ""}:${level ?? ""}:${msg}`),
     renderAll: () => notes.push("renderAll"),
   };
+};
+
+// capturing variant: keeps the undo/redo closures so redo-failure tests can
+// invoke them directly (recordingSink above only counts them)
+const capturingSink = (): {
+  sink: ReturnType<typeof recordingSink>;
+  pushed: { label: string; units: UndoUnit[]; redos: UndoUnit[] }[];
+} => {
+  const sink = recordingSink();
+  const pushed: { label: string; units: UndoUnit[]; redos: UndoUnit[] }[] = [];
+  sink.pushUndoBatch = (label, units, redos) => {
+    pushed.push({ label, units, redos });
+  };
+  return { sink, pushed };
 };
 
 describe("trashPaths", () => {
@@ -230,6 +245,64 @@ describe("restoreFromTrash", () => {
   });
 });
 
+describe("trash/restore redo failures", () => {
+  test("trash redo throws on a real failure instead of swallowing it, silent no-op when the path is absent", async () => {
+    const root = sandbox();
+    try {
+      const file = path.join(root, "redo.txt");
+      writeFileSync(file, "bye");
+      const { sink, pushed } = capturingSink();
+      await makeTrashOps(sink, "linux").trashPaths([file]);
+      expect(pushed[0]!.label).toBe("trash 1 item");
+      const redo = pushed[0]!.redos[0]!;
+      // already trashed: orig absent is the redo end-state, a silent no-op
+      await redo();
+      // recreate orig, then break the trash lane (info dir replaced by a
+      // file, so the move's mkdir fails): the redo must throw, not log-only
+      writeFileSync(file, "back");
+      const infoDir = path.join(trashDir(process.platform), "info");
+      rmSync(infoDir, { recursive: true, force: true });
+      writeFileSync(infoDir, "not a dir");
+      await expect(redo()).rejects.toThrow();
+      expect(existsSync(file)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("restore redo throws on a real failure, and is a no-op before undo runs", async () => {
+    const root = sandbox();
+    try {
+      const origDir = path.join(root, "orig-redo");
+      mkdirSync(origDir, { recursive: true });
+      mkdirSync(path.join(trashDir(process.platform), "files"), { recursive: true });
+      mkdirSync(path.join(trashDir(process.platform), "info"), { recursive: true });
+      const landed = path.join(trashDir(process.platform), "files", "back.txt");
+      writeFileSync(landed, "data");
+      writeFileSync(
+        path.join(trashDir(process.platform), "info", "back.txt.trashinfo"),
+        `[Trash Info]\nPath=${origDir}/back.txt\n`,
+      );
+      const { sink, pushed } = capturingSink();
+      await makeTrashOps(sink, "linux").restoreFromTrash([landed]);
+      expect(pushed[0]!.label).toBe("restore 1 item");
+      const undo = pushed[0]!.units[0]!;
+      const redo = pushed[0]!.redos[0]!;
+      // undo has not run (no trash landing captured): nothing to redo
+      await redo();
+      await undo();
+      expect(existsSync(path.join(origDir, "back.txt"))).toBe(false);
+      // break the restore target: orig dir replaced by a regular file, so
+      // safeRestoreMove's parent mkdir fails for real — redo must throw
+      rmSync(origDir, { recursive: true, force: true });
+      writeFileSync(origDir, "not a dir");
+      await expect(redo()).rejects.toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("darwin native trash (origin sidecar)", () => {
   // a native root is shape-based (.Trash), so the sandbox needs no real
   // ~/.Trash: the trash lane and the restore read the same sidecar next to it
@@ -344,6 +417,29 @@ describe("deleteForever / emptyTrash", () => {
       expect(existsSync(path.join(trashDir(process.platform), "files", "x.txt"))).toBe(false);
       expect(existsSync(path.join(trashDir(process.platform), "info", "x.txt.trashinfo"))).toBe(false);
       expect(sink.batches.length).toBe(0);
+      expect(sink.notes.some((n) => n === "notify:delete:success:Deleted 1 item · cannot be undone")).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("deleteForever on a non-landing path never deletes a same-basename home trash sidecar", async () => {
+    const root = sandbox();
+    try {
+      // a DIFFERENT trashed file with the same basename lives in home trash:
+      // its sidecar is its only restore origin and must survive
+      const homeInfo = path.join(trashDir(process.platform), "info");
+      mkdirSync(homeInfo, { recursive: true });
+      const sidecar = path.join(homeInfo, "same.txt.trashinfo");
+      writeFileSync(sidecar, "[Trash Info]\nPath=/orig/same.txt\n");
+      const elsewhere = path.join(root, "elsewhere");
+      mkdirSync(elsewhere, { recursive: true });
+      const stray = path.join(elsewhere, "same.txt");
+      writeFileSync(stray, "stray");
+      const sink = recordingSink();
+      await makeTrashOps(sink, "linux").deleteForever([stray]);
+      expect(existsSync(stray)).toBe(false);
+      expect(existsSync(sidecar)).toBe(true);
       expect(sink.notes.some((n) => n === "notify:delete:success:Deleted 1 item · cannot be undone")).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });

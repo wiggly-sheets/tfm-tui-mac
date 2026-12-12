@@ -636,6 +636,12 @@ const MAX_CAPTURE = 256 * 1024;
 const appendCapped = (cur: string, s: string): string =>
   cur.length >= MAX_CAPTURE ? cur : cur + s.slice(0, MAX_CAPTURE - cur.length);
 
+// hung-tool backstop shared by the extract/compress ops (archive-ops) and
+// every listing run below: generous for multi-GB archives, fatal only for a
+// truly stuck child. On expiry the runner resolves code -1, which the
+// listing wrappers degrade honestly (count 0, contents null).
+export const ARCHIVE_TIMEOUT_MS = 15 * 60 * 1000;
+
 export const runArchiveTool = (spec: ToolSpec, opts: ArchiveRunOpts = {}): Promise<ArchiveRunResult> =>
   new Promise((resolve) => {
     const spawnFn: SpawnFn = opts.spawn ?? spawnSafe;
@@ -719,7 +725,7 @@ export const listArchiveEntries = async (
   let n = 0;
   const res = await run(
     { tool: listTool(fmt, which, platform), args: listArgs(fmt, file, which, platform) },
-    { onLine: () => n++ },
+    { onLine: () => n++, timeoutMs: ARCHIVE_TIMEOUT_MS },
   );
   if (res.code !== 0 && res.code !== 1) return 0;
   return n;
@@ -857,6 +863,7 @@ export const listArchiveContents = async (
         const e = parseListingLine(fmt, line);
         if (e) out.push(e);
       },
+      timeoutMs: ARCHIVE_TIMEOUT_MS,
     },
   );
   if (res.code !== 0 && res.code !== 1) return null;
@@ -932,7 +939,11 @@ export const readArchiveEntry = async (
   const maxBytes = opts.maxBytes ?? ENTRY_READ_MAX_BYTES;
   if (selectArchiveLane(fmt, "extract", which, platform) === "js") return readJsEntry(fmt, file, name, maxBytes);
   const run = opts.run ?? runArchiveTool;
-  const res = await run(entryReadPlan(fmt, file, name, which, platform), { maxBytes });
+  // same hung-tool backstop as the listing runs: a wedged tar/unzip/7z on a
+  // dead mount would otherwise hang this preview promise (and its child)
+  // forever, and each focus move spawns another. Expiry resolves code -1,
+  // which already degrades to null below.
+  const res = await run(entryReadPlan(fmt, file, name, which, platform), { maxBytes, timeoutMs: ARCHIVE_TIMEOUT_MS });
   return res.code === 0 && res.bytes ? res.bytes : null;
 };
 

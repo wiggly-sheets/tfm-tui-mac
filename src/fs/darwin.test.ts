@@ -193,6 +193,17 @@ describe("darwinTrashMove", () => {
     expect(loc).toBe("/T/a.txt");
     await expect(darwinTrashMove("/src/a.txt", async () => ({ code: 1 }))).rejects.toThrow("trash failed");
   });
+  test("unlocatable landing throws instead of retrying later lanes", async () => {
+    const calls: string[] = [];
+    const run = async (bin: string): Promise<{ code: number }> => {
+      calls.push(bin);
+      return { code: 0 };
+    };
+    await expect(
+      darwinTrashMove("/src/a.txt", run, { trashRoots: ["/T"], exists: () => true, readdir: () => ["a.txt"] }),
+    ).rejects.toThrow("could not be located");
+    expect(calls).toEqual(["/usr/bin/trash"]);
+  });
   test("volume trash root shape", () => {
     expect(darwinVolumeTrash("/Volumes/USB", 501)).toBe("/Volumes/USB/.Trashes/501");
   });
@@ -211,6 +222,24 @@ describe("mount parsing", () => {
     expect(rows).toHaveLength(5);
     expect(rows[2]).toEqual({ device: "/dev/disk7s1", target: "/Volumes/Crucial X9", fstype: "apfs" });
     expect(rows[3]).toEqual({ device: "//ZEB@nas/share", target: "/Volumes/share", fstype: "smbfs" });
+  });
+  test("parseMountTable keeps parens in the volume name (fstype group is last)", () => {
+    expect(parseMountTable("/dev/disk9s1 on /Volumes/Backup (2024) (apfs, local, journaled)")).toEqual([
+      { device: "/dev/disk9s1", target: "/Volumes/Backup (2024)", fstype: "apfs" },
+    ]);
+    expect(parseMountTable("/dev/disk9s1 on /Volumes/Backup (2024) (old) (smbfs, nobrowse)")).toEqual([
+      { device: "/dev/disk9s1", target: "/Volumes/Backup (2024) (old)", fstype: "smbfs" },
+    ]);
+  });
+  test("parseMountTable: ordinary line parses, malformed/header lines skip", () => {
+    const text = [
+      "/dev/d1 on /Volumes/X (msdos, local)",
+      "Filesystem Mounted on",
+      "",
+      "/dev/d2 on /Volumes/Y",
+      "garbage",
+    ].join("\n");
+    expect(parseMountTable(text)).toEqual([{ device: "/dev/d1", target: "/Volumes/X", fstype: "msdos" }]);
   });
   test("parseDiskutilListPlist pairs DeviceIdentifier/MountPoint/VolumeName", () => {
     const xml = `<dict>
@@ -388,29 +417,73 @@ describe("finder tags (read + write)", () => {
     await expect(readFinderTags({ run, platform: "darwin" }, "/x")).resolves.toEqual([]);
   });
 
-  test("writeFinderTags: no CLI or off darwin is a silent no-op", () => {
+  test("writeFinderTags: no CLI or off darwin is a silent no-op", async () => {
     const calls: Array<[string, string[]]> = [];
     const deps = { which: () => null, exec: (b: string, a: string[]) => void calls.push([b, a]) };
-    expect(writeFinderTags({ ...deps, platform: "darwin" }, [["-a", "Red", "/x"]])).toBe(false);
+    expect(await writeFinderTags({ ...deps, platform: "darwin" }, [["-a", "Red", "/x"]])).toBe(false);
     expect(
-      writeFinderTags({ which: () => "/opt/homebrew/bin/tag", exec: deps.exec, platform: "linux" }, [
+      await writeFinderTags({ which: () => "/opt/homebrew/bin/tag", exec: deps.exec, platform: "linux" }, [
         ["-a", "Red", "/x"],
       ]),
     ).toBe(false);
     expect(calls).toEqual([]);
   });
 
-  test("writeFinderTags applies one argv per target through the CLI", () => {
+  test("writeFinderTags applies one argv per target through the CLI", async () => {
     const calls: Array<[string, string[]]> = [];
     const deps = {
       which: () => "/opt/homebrew/bin/tag",
-      exec: (b: string, a: string[]) => void calls.push([b, a]),
+      exec: async (b: string, a: string[]) => {
+        calls.push([b, a]);
+      },
       platform: "darwin",
     };
-    expect(writeFinderTags(deps, [tagAddArgs("Red", "/x/a"), tagAddArgs("Red", "/x/b")])).toBe(true);
+    expect(await writeFinderTags(deps, [tagAddArgs("Red", "/x/a"), tagAddArgs("Red", "/x/b")])).toBe(true);
     expect(calls).toEqual([
       ["/opt/homebrew/bin/tag", ["-a", "Red", "/x/a"]],
       ["/opt/homebrew/bin/tag", ["-a", "Red", "/x/b"]],
+    ]);
+  });
+
+  test("writeFinderTags resolves false when an exec rejects", async () => {
+    const deps = {
+      which: () => "/opt/homebrew/bin/tag",
+      exec: async () => {
+        throw new Error("tag CLI failed");
+      },
+      platform: "darwin",
+    };
+    await expect(writeFinderTags(deps, [tagAddArgs("Red", "/x/a")])).resolves.toBe(false);
+  });
+
+  test("writeFinderTags resolves false when a sync exec throws", async () => {
+    const deps = {
+      which: () => "/opt/homebrew/bin/tag",
+      exec: () => {
+        throw new Error("spawn failed synchronously");
+      },
+      platform: "darwin",
+    };
+    await expect(writeFinderTags(deps, [tagRemoveArgs("Red", "/x/a")])).resolves.toBe(false);
+  });
+
+  test("writeFinderTags resolves false when one of several targets fails (all attempted)", async () => {
+    const calls: string[][] = [];
+    const deps = {
+      which: () => "/opt/homebrew/bin/tag",
+      exec: async (_b: string, a: string[]) => {
+        calls.push(a);
+        if (a.includes("/x/b")) throw new Error("cannot tag /x/b");
+      },
+      platform: "darwin",
+    };
+    await expect(
+      writeFinderTags(deps, [tagAddArgs("Red", "/x/a"), tagAddArgs("Red", "/x/b"), tagAddArgs("Red", "/x/c")]),
+    ).resolves.toBe(false);
+    expect(calls).toEqual([
+      ["-a", "Red", "/x/a"],
+      ["-a", "Red", "/x/b"],
+      ["-a", "Red", "/x/c"],
     ]);
   });
 });

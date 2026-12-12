@@ -135,7 +135,24 @@ export const readRecentXbelAsync = async (platform: string = process.platform): 
 let recentListGen = 0;
 export const recentListingGen = (): number => recentListGen;
 
-export const upsertRecentXbel = async (paths: string[]): Promise<void> => {
+// XBEL read-modify-write is serialized on one promise lane (same pattern
+// as the starred registry below): overlapping debounced flushes read the
+// same XML and the last write would silently drop the first batch. The
+// whole read-modify-write runs inside the lane, so each op sees its
+// predecessor's document. Callers keep the fire-and-forget shape — the
+// returned promise never rejects (errors are swallowed inside, as before).
+let xbelLane: Promise<void> = Promise.resolve();
+
+const enqueueXbelWrite = (op: () => Promise<void>): Promise<void> => {
+  const settled = xbelLane.then(op).catch(() => {});
+  xbelLane = settled;
+  return settled;
+};
+
+// drain the lane (tests; shutdown) — resolves once every enqueued write settled
+export const awaitRecentXbelWrites = (): Promise<void> => xbelLane;
+
+const writeRecentXbel = async (paths: string[]): Promise<void> => {
   try {
     let xml = "";
     try {
@@ -192,6 +209,11 @@ export const upsertRecentXbel = async (paths: string[]): Promise<void> => {
   }
 };
 
+export const upsertRecentXbel = async (paths: string[]): Promise<void> => {
+  const batch = [...paths];
+  await enqueueXbelWrite(() => writeRecentXbel(batch));
+};
+
 // Starred registry: tfm's own list, kept in sync with gvfs metadata so
 // nautilus sees the same stars (gio set metadata::starred).
 const starredListPath = (): string => path.join(xdgStateHome(), "tfm", "starred.list");
@@ -217,9 +239,23 @@ export const writeStarredList = async (paths: string[]): Promise<void> => {
   }
 };
 
+// Starred writes are serialized on one promise lane: callers fire adds and
+// removes in the same tick (the properties dialog loops a multi-selection),
+// and each op must read the list its predecessor left behind. Snapshotting
+// readStarredList() at the call site would miss every sibling in the loop
+// and the last writer would win — all but one star lost, deterministically.
+let starredLane: Promise<void> = Promise.resolve();
+
+const enqueueStarredWrite = (op: () => Promise<void>): void => {
+  starredLane = starredLane.then(op).catch(() => {});
+};
+
+// drain the lane (tests; shutdown) — resolves once every enqueued write settled
+export const awaitStarredWrites = (): Promise<void> => starredLane;
+
 export const starredRegistryAdd = (p: string): void => {
-  void writeStarredList([...readStarredList(), p]);
+  enqueueStarredWrite(() => writeStarredList([...readStarredList(), p]));
 };
 export const starredRegistryRemove = (p: string): void => {
-  void writeStarredList(readStarredList().filter((x) => x !== p));
+  enqueueStarredWrite(() => writeStarredList(readStarredList().filter((x) => x !== p)));
 };

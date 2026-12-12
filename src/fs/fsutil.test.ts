@@ -10,6 +10,7 @@ import {
   writeFileSync,
   chmodSync,
   linkSync,
+  readlinkSync,
   symlinkSync,
 } from "node:fs";
 import os from "node:os";
@@ -153,6 +154,19 @@ describe("uniqueTarget", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("a dangling symlink at the first copy name counts as occupied", () => {
+    const dir = mktmp("tfm-ut-");
+    try {
+      W(path.join(dir, "f.txt"));
+      const dangling = path.join(dir, "f (copy).txt");
+      symlinkSync("nowhere-target", dangling);
+      expect(uniqueTarget(dir, "f.txt")).toBe(path.join(dir, "f (copy 2).txt"));
+      expect(readlinkSync(dangling)).toBe("nowhere-target");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("fsMove / safeRestoreMove", () => {
@@ -176,6 +190,61 @@ describe("fsMove / safeRestoreMove", () => {
       await safeRestoreMove(path.join(dir, "src.txt"), path.join(dir, "dst.txt"));
       expect(readFileSync(path.join(dir, "dst.txt"), "utf8")).toBe("current");
       expect(readFileSync(path.join(dir, "dst (copy).txt"), "utf8")).toBe("restored");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // Regression: existsSync follows links, so a dangling " (copy)" candidate
+  // read as free, link() EEXISTed on it, and the bump re-offered the same
+  // name forever — undo/restore spun at 100% CPU. The move must terminate,
+  // land at the next free candidate, and leave both occupants untouched.
+  test("safeRestoreMove terminates past a dangling symlink at the first copy name", async () => {
+    const dir = mktmp("tfm-mv-");
+    try {
+      W(path.join(dir, "src.txt"), "restored");
+      W(path.join(dir, "dst.txt"), "current");
+      const dangling = path.join(dir, "dst (copy).txt");
+      symlinkSync("nowhere-target", dangling);
+      const landed = await safeRestoreMove(path.join(dir, "src.txt"), path.join(dir, "dst.txt"));
+      expect(landed).toBe(path.join(dir, "dst (copy 2).txt"));
+      expect(readFileSync(path.join(dir, "dst.txt"), "utf8")).toBe("current");
+      expect(readlinkSync(dangling)).toBe("nowhere-target");
+      expect(readFileSync(path.join(dir, "dst (copy 2).txt"), "utf8")).toBe("restored");
+      expect(existsSync(path.join(dir, "src.txt"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("safeRestoreMove does not clobber a target created during the mkdir window", async () => {
+    const dir = mktmp("tfm-mv-");
+    try {
+      W(path.join(dir, "src.txt"), "restored");
+      const dest = path.join(dir, "dst.txt");
+      const landed = await safeRestoreMove(path.join(dir, "src.txt"), dest, {
+        afterMkdir: () => W(dest, "current"),
+      });
+      expect(landed).toBe(path.join(dir, "dst (copy).txt"));
+      expect(readFileSync(dest, "utf8")).toBe("current");
+      expect(readFileSync(path.join(dir, "dst (copy).txt"), "utf8")).toBe("restored");
+      expect(existsSync(path.join(dir, "src.txt"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("safeRestoreMove directory source does not clobber a target created during the mkdir window", async () => {
+    const dir = mktmp("tfm-mv-");
+    try {
+      W(path.join(dir, "srcdir", "inner.txt"), "restored");
+      const dest = path.join(dir, "dstdir");
+      const landed = await safeRestoreMove(path.join(dir, "srcdir"), dest, {
+        afterMkdir: () => W(dest, "current"),
+      });
+      expect(landed).toBe(path.join(dir, "dstdir (copy)"));
+      expect(readFileSync(dest, "utf8")).toBe("current");
+      expect(readFileSync(path.join(dir, "dstdir (copy)", "inner.txt"), "utf8")).toBe("restored");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

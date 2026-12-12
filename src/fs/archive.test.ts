@@ -10,12 +10,14 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import {
+  ARCHIVE_TIMEOUT_MS,
   availableCompressionFormats,
   canExtract,
   commonParent,
@@ -45,6 +47,7 @@ import {
   firstUnsafeMember,
 } from "./archive";
 import { makeArchiveOps } from "./archive-ops";
+import { uniqueTarget } from "./fsutil";
 import type { ResolveCollision } from "./collision";
 import type { FileOpsCtx } from "./fileops-types";
 import type { ProgressState } from "../lib/file-op-types";
@@ -503,6 +506,18 @@ describe("listArchiveEntries", () => {
   test("fatal listing failure yields 0 so the op still proceeds", async () => {
     const run = async () => ({ code: 2, stdout: "", stderr: "bad" });
     expect(await listArchiveEntries("zip", "x.zip", run, which("unzip"))).toBe(0);
+  });
+
+  test("listing run carries the hung-tool timeout and a timeout degrades to 0", async () => {
+    // the fake stands in for runArchiveTool's timer: it answers -1 only as a
+    // timeout would, so the assertion pins the plumbing without waiting 15min
+    let seenTimeout: number | undefined;
+    const run = async (_spec: unknown, opts?: { timeoutMs?: number }) => {
+      seenTimeout = opts?.timeoutMs;
+      return { code: -1, stdout: "", stderr: "timed out" };
+    };
+    expect(await listArchiveEntries("tar", "x.tar", run, which("tar"))).toBe(0);
+    expect(seenTimeout).toBe(ARCHIVE_TIMEOUT_MS);
   });
 });
 
@@ -1024,6 +1039,34 @@ describe("js lanes round-trip (no tools installed)", () => {
     }
   });
 
+  test("js deadline expiry between entries fails instead of wedging the queue", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-jsdeadline-"));
+    try {
+      mkdirSync(path.join(dir, "src"));
+      for (let i = 0; i < 20; i++) writeFileSync(path.join(dir, "src", `f${i}.txt`), "x".repeat(100));
+      const out = path.join(dir, "out.tar.gz");
+      // 1ms budget + a pause gate that sleeps past it: the entry poll after
+      // the gate must report the timeout as a failure (code 2), never the
+      // cancel shape (code 0) that would read as unwritten success — and
+      // no partial archive may land.
+      const res = await runArchiveTask(
+        { op: "compress", fmt: "tar.gz", outFile: out, names: ["src"], parent: dir },
+        {
+          which: none,
+          timeoutMs: 1,
+          pauseGate: async () => {
+            await new Promise((r) => setTimeout(r, 10));
+          },
+        },
+      );
+      expect(res.code).toBe(2);
+      expect(res.stderr).toContain("timed out");
+      expect(existsSync(out)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("js totals match js progress emissions exactly on a benign tree", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-jstotals-"));
     try {
@@ -1376,6 +1419,23 @@ describe("readArchiveEntry (preview reader)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("spawn-lane read carries the hung-tool timeout and a timeout degrades to null", async () => {
+    // stand-in for runArchiveTool's timer: it answers -1 only as a timeout
+    // would, so the assertion pins the plumbing without waiting it out
+    let seenTimeout: number | undefined;
+    let seenMaxBytes: number | undefined;
+    const run = async (_spec: unknown, opts?: { timeoutMs?: number; maxBytes?: number }) => {
+      seenTimeout = opts?.timeoutMs;
+      seenMaxBytes = opts?.maxBytes;
+      return { code: -1, stdout: "", stderr: "timed out" };
+    };
+    expect(
+      await readArchiveEntry("tar", "/x/a.tar", "a.txt", { which: which("tar", "gzip"), platform: "linux", run }),
+    ).toBeNull();
+    expect(seenTimeout).toBe(ARCHIVE_TIMEOUT_MS);
+    expect(seenMaxBytes).toBeGreaterThan(0);
+  });
 });
 
 describe("listArchiveContents / firstUnsafeMember (spawn lane)", () => {
@@ -1412,6 +1472,22 @@ describe("listArchiveContents / firstUnsafeMember (spawn lane)", () => {
     // cannot list cannot be refused honestly (the staging sweep is the backstop)
     const deadRun = async () => ({ code: 2, stdout: "", stderr: "bad" });
     expect(await firstUnsafeMember("zip", "x.zip", deadRun, whichUnzip)).toBeNull();
+  });
+
+  test("listing run carries the hung-tool timeout and a timeout degrades to null", async () => {
+    // same stand-in as the count test: code -1 is what runArchiveTool resolves
+    // when its timer kills a wedged child, so no 15-minute wait is needed
+    const seen: Array<number | undefined> = [];
+    const wedged = async (_spec: unknown, opts?: { timeoutMs?: number }) => {
+      seen.push(opts?.timeoutMs);
+      return { code: -1, stdout: "", stderr: "timed out" };
+    };
+    expect(await listArchiveContents("zip", "x.zip", wedged, whichUnzip)).toBeNull();
+    // firstUnsafeMember lists through the same wrapper, so the zip-slip
+    // preflight is bounded too (a timed-out listing passes; the staging
+    // sweep stays the backstop, like every other unlistable archive)
+    expect(await firstUnsafeMember("zip", "x.zip", wedged, whichUnzip)).toBeNull();
+    expect(seen).toEqual([ARCHIVE_TIMEOUT_MS, ARCHIVE_TIMEOUT_MS]);
   });
 });
 
@@ -1732,6 +1808,152 @@ describe("extract stage retention", () => {
       await ops.extractArchive([archive], destDir);
       expect(readdirSync(destDir).sort()).toEqual(["foo", "foo (copy)"]);
       expect(readFileSync(path.join(destDir, "foo (copy)"), "utf8")).toBe("extracted");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // existsSync follows links, so a dangling symlink at the member name read
+  // as free: no collision ran and the rename landing replaced the link
+  // itself. A dangling target must count as occupied (lstat), get the
+  // collision path, and survive — as must a dangling first copy name.
+  test("a dangling symlink at the target counts as occupied and survives the collision path", async () => {
+    const { dir, destDir, archive } = seed();
+    try {
+      const dangling = path.join(destDir, "foo");
+      symlinkSync("nowhere-target", dangling);
+      const danglingCopy = path.join(destDir, "foo (copy)");
+      symlinkSync("nowhere-copy", danglingCopy);
+      const seen: string[] = [];
+      const { ops } = makeExtractOps(async (req) => {
+        seen.push(req.target);
+        // the real keepBoth choice: bump through uniqueTarget
+        return { kind: "proceed", target: uniqueTarget(req.dir, req.base), replaced: false, sudo: false };
+      });
+      await ops.extractArchive([archive], destDir);
+      expect(seen).toEqual([path.join(destDir, "foo")]);
+      expect(readlinkSync(dangling)).toBe("nowhere-target");
+      expect(readlinkSync(danglingCopy)).toBe("nowhere-copy");
+      expect(readFileSync(path.join(destDir, "foo (copy 2)"), "utf8")).toBe("extracted");
+      expect(readdirSync(destDir).sort()).toEqual(["foo", "foo (copy)", "foo (copy 2)"].sort());
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // The pre-rename recheck guards a create landing between the collision
+  // decision and the move; a dangling symlink in that window must bump the
+  // landing instead of being silently replaced by the rename.
+  test("a dangling symlink at the decided target is bumped by the pre-rename recheck", async () => {
+    const { dir, destDir, archive } = seed();
+    try {
+      const dangling = path.join(destDir, "foo");
+      symlinkSync("nowhere-target", dangling);
+      const decided = path.join(destDir, "foo (copy)");
+      symlinkSync("nowhere-copy", decided);
+      const { ops } = makeExtractOps(async () => ({
+        kind: "proceed",
+        target: decided,
+        replaced: false,
+        sudo: false,
+      }));
+      await ops.extractArchive([archive], destDir);
+      expect(readlinkSync(dangling)).toBe("nowhere-target");
+      expect(readlinkSync(decided)).toBe("nowhere-copy");
+      expect(readFileSync(path.join(destDir, "foo (copy 2)"), "utf8")).toBe("extracted");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("compress landing (raced occupant)", () => {
+  test("an occupant created during the tool run is never overwritten; the archive bumps past it (and past a dangling (copy) link)", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-compressland-"));
+    try {
+      const srcDir = path.join(dir, "src");
+      mkdirSync(srcDir);
+      const src = path.join(srcDir, "a.txt");
+      writeFileSync(src, "hi");
+      const destDir = path.join(dir, "dest");
+      mkdirSync(destDir);
+      const out = path.join(destDir, "a.txt.tar.gz");
+      // a dangling symlink at the first bump name: existsSync misses it, so
+      // uniqueArchiveTarget offers it and link() EEXISTs — the landing must
+      // walk past it instead of spinning or replacing the link
+      const dangling = path.join(destDir, "a.txt (copy).tar.gz");
+      symlinkSync("nowhere-target", dangling);
+      const calls: string[] = [];
+      const prog: ProgressState = {
+        active: false,
+        verb: "compressing",
+        doneFiles: 0,
+        totalFiles: 0,
+        bytes: 0,
+        totalBytes: 0,
+        paused: false,
+        cancelled: false,
+        currentRs: null,
+        toastUp: false,
+        processCancel: null,
+        processPause: null,
+      };
+      const ctx: FileOpsCtx = {
+        conflict: { resetPolicy: () => {}, policy: () => null, promptConflict: async () => "skip" },
+        prog,
+        paintProgress: () => {},
+        showProgressToast: () => {},
+        finishProgressToast: () => {},
+        pauseGate: async () => {},
+        pushUndoBatch: (label, units, redos) => calls.push(`undo:${label}:${units.length}:${redos.length}`),
+        renderAll: () => {},
+        notify: (msg, title, level) => calls.push(`notify:${title ?? ""}:${level ?? ""}:${msg}`),
+        home: os.homedir(),
+        refreshCutVisuals: () => {},
+        platform: "linux",
+        log: () => {},
+        // fake spawn lane: the tool writes its tmp archive, and a raced
+        // occupant ("another instance / script / sync tool") lands at the
+        // decided output name while it "runs"
+        runArchive: async (spec) => {
+          const fIdx = spec.args.indexOf("-f");
+          const tmp = fIdx >= 0 ? spec.args[fIdx + 1] : undefined;
+          if (tmp) writeFileSync(tmp, "new-archive");
+          writeFileSync(out, "occupant");
+          return { code: 0, stdout: "", stderr: "" };
+        },
+        listArchive: async () => 1,
+        archiveWhich: (bin) => (bin === "tar" || bin === "gzip" ? `/usr/bin/${bin}` : null),
+      };
+      const ops = makeArchiveOps({
+        ctx,
+        platform: "linux",
+        queue: { enqueue: async <T>(fn: () => Promise<T>) => fn() },
+        guardOp: (_noun, fn) => fn(),
+        vetoedByPlugin: () => false,
+        preScan: async () => ({ files: 1, bytes: 2, armed: false }),
+        finishOpSummary: (op, _noun, _successText, msg, _paths, dest) =>
+          calls.push(`summary:${op}:${dest ?? ""}:${msg}`),
+        // out is free at decision time: a collision call here means the
+        // landing moved earlier than the tool run, which is the bug shape
+        collision: async () => ({ kind: "failed", why: "unexpected collision" }),
+        sudoGate: () => async () => false,
+      });
+      await ops.compressPaths([src], "tar.gz", destDir);
+      const bumped = path.join(destDir, "a.txt (copy 2).tar.gz");
+      // the raced occupant survives byte-for-byte, and so does the
+      // dangling link at the first bump name...
+      expect(readFileSync(out, "utf8")).toBe("occupant");
+      expect(readlinkSync(dangling)).toBe("nowhere-target");
+      // ...and the new archive lands beside both under the bumped name,
+      // with no tmp left behind
+      expect(readFileSync(bumped, "utf8")).toBe("new-archive");
+      expect(readdirSync(destDir).sort()).toEqual(
+        ["a.txt (copy 2).tar.gz", "a.txt (copy).tar.gz", "a.txt.tar.gz"].sort(),
+      );
+      // undo bookkeeping and the summary follow the LANDED path
+      expect(calls.some((c) => c.startsWith("undo:compress a.txt (copy 2).tar.gz:1:0"))).toBe(true);
+      expect(calls.some((c) => c.includes(`summary:compress:${bumped}:`))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -6,15 +6,17 @@
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, readdir, readlink, rm, rename as fsRename } from "node:fs/promises";
+import { link, lstat, mkdir, readdir, readlink, rm } from "node:fs/promises";
 import { swallow } from "../app/log";
 import {
+  errCode,
   extractStageName,
   failSuffix,
   fileIdOf,
   fsErrText,
   fsMove,
   keepExtractStage,
+  pathOccupied,
   shouldToast,
   tmpName,
   trashIfSameFile,
@@ -22,6 +24,7 @@ import {
   xdgTrashMove,
 } from "./fsutil";
 import {
+  ARCHIVE_TIMEOUT_MS,
   commonParent,
   compressionExt,
   countArchiveEntries,
@@ -87,7 +90,7 @@ export const makeArchiveOps = (deps: ArchiveOpsDeps) => {
       // hung-tool backstop (a wedged tar/7z holds the serial queue, and
       // quit/restart refuse while busy): generous enough for multi-GB
       // archives, fatal only for a truly stuck child
-      timeoutMs: 15 * 60 * 1000,
+      timeoutMs: ARCHIVE_TIMEOUT_MS,
     });
 
   // archive progress helpers: reset shared flags per op (stale-cancel lesson),
@@ -372,7 +375,7 @@ export const makeArchiveOps = (deps: ArchiveOpsDeps) => {
         for (const name of entries) {
           const src = path.join(stagePath, name);
           let target = path.join(destDir, name);
-          if (existsSync(target)) {
+          if (pathOccupied(target)) {
             const c = await collision({ target, dir: destDir, base: name, remaining: 0, units, dUnits, needSudo });
             if (c.kind === "skip") {
               skipped++;
@@ -395,7 +398,7 @@ export const makeArchiveOps = (deps: ArchiveOpsDeps) => {
             // re-check right before the rename: a create can land between the
             // conflict decision and here, and rename() would silently clobber
             // it — bump to "name (copy)" (the no-clobber restore pattern)
-            if (existsSync(target)) target = uniqueTarget(destDir, name);
+            if (pathOccupied(target)) target = uniqueTarget(destDir, name);
             await fsMove(src, target);
             const tid = fileIdOf(target);
             units.push(() => trashIfSameFile(target, tid, ctx.log, platform));
@@ -558,7 +561,41 @@ export const makeArchiveOps = (deps: ArchiveOpsDeps) => {
         failed++;
         failWhy.add(firstErrLine(res.stderr) || "compress failed");
       } else {
-        await fsRename(tmp, out);
+        // Exclusive landing, like the transfer engine: link() onto the
+        // sibling tmp fails EEXIST atomically instead of a POSIX rename
+        // silently replacing an occupant created during the pre-scan or
+        // the tool run (another instance, a script, a sync tool). On
+        // EEXIST bump to the next copy name and retry the link; any other
+        // error (e.g. a filesystem without hardlinks) throws to the catch
+        // below as a loud failure — the occupant is never clobbered.
+        let landed = out;
+        const attempted = new Set<string>([landed]);
+        for (;;) {
+          try {
+            await link(tmp, landed);
+            break;
+          } catch (err) {
+            if (errCode(err) !== "EEXIST") throw err;
+            attempted.add(landed);
+            landed = uniqueArchiveTarget(destDir, base, ext);
+            if (attempted.has(landed)) {
+              // uniqueArchiveTarget probes with existsSync, which misses a
+              // dangling symlink: retrying that candidate would spin on
+              // EEXIST forever. Walk the same (copy) numbering past every
+              // name already attempted; each EEXIST grows the set, so the
+              // loop always progresses to a fresh candidate.
+              for (let i = 2; ; i++) {
+                const alt = path.join(destDir, i === 2 ? `${base} (copy)${ext}` : `${base} (copy ${i - 1})${ext}`);
+                if (!attempted.has(alt)) {
+                  landed = alt;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        out = landed;
+        await rm(tmp, { force: true });
         const oid = fileIdOf(out);
         units.push(() => trashIfSameFile(out, oid, ctx.log, platform));
         dUnits.push({ op: "trash", path: out, ...(oid ?? {}) });
@@ -569,7 +606,7 @@ export const makeArchiveOps = (deps: ArchiveOpsDeps) => {
       failed++;
       failWhy.add(fsErrText(err));
     } finally {
-      // success already renamed tmp away; force rm is a no-op then and the
+      // success already unlinked tmp; force rm is a no-op then and the
       // cancel/fail cleanup otherwise
       try {
         await rm(tmp, { force: true });

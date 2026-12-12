@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { gunzipSync } from "fflate";
 import { latestReleaseApiUrl, type UpdateCheckCache } from "../app/update";
+import { envOr } from "../lib/env";
 import { atomicWriteFile, fsyncPath } from "./fsutil";
 import { spawnSafe } from "./spawn-safe";
 
@@ -18,7 +19,7 @@ const DEFAULT_TIMEOUT_MS = 8000;
 
 // `${XDG_DATA_HOME:-$HOME/.local/share}/tfm` — the install.sh data root.
 export const tfmDataDir = (): string =>
-  path.join(process.env.XDG_DATA_HOME ?? path.join(os.homedir(), ".local", "share"), "tfm");
+  path.join(envOr("XDG_DATA_HOME", path.join(os.homedir(), ".local", "share")), "tfm");
 
 export const installMarkerPath = (): string => path.join(tfmDataDir(), "install.json");
 export const updateCheckPath = (): string => path.join(tfmDataDir(), "update-check.json");

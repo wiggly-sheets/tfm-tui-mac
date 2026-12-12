@@ -10,8 +10,10 @@ import type { ArchiveRunOpts, ArchiveRunResult, ArchiveTask } from "./archive-ty
 // ArchiveRunResult contract as the spawn path — and the same never-throws
 // rule (a throw would escape fileops' fire-and-forget `void` into the crash
 // handler): every failure resolves { code: 2, stderr }. Cancellation is
-// cooperative via opts.isCancelled/pauseGate (no child to signal); on cancel
-// the op resolves code 0 unwritten and fileops' prog.cancelled check owns
+// cooperative via opts.isCancelled/pauseGate (no child to signal), and
+// opts.timeoutMs becomes a between-entries deadline (see the stop helpers
+// below); on cancel the op resolves code 0 unwritten and fileops'
+// prog.cancelled check owns
 // the outcome, exactly like the spawn path. ---
 
 // everything here holds the archive (and its decompressed form) in RAM, so
@@ -74,7 +76,29 @@ export const readZipEntries = (bytes: Uint8Array, maxEntries?: number): ZipEntry
   }
 };
 
-const stopRequested = (opts: ArchiveRunOpts): boolean => opts.isCancelled?.() === true;
+// cooperative stop checks ride the two control channels the spawn lane has
+// equivalents for: ✕ (isCancelled) and the hung-tool backstop (timeoutMs).
+// The deadline is computed ONCE at runJsArchive entry and threaded through
+// every lane; the checks below run only between entries (the walk loops,
+// the extract write loops, the gates before a heavy tail). Long single
+// stretches stay unpreemptible — a hung Bun.file(abs).bytes() await, the
+// gunzipSync/unzipSync decompress, Bun.Archive.extract/.bytes() and the
+// zip tail write never reach a poll — so the deadline bounds entry-granular
+// work only, and expiry noticed right after such a stretch still reports
+// failure (mirroring the spawn lane, whose kill lands mid-stretch). On
+// expiry the lane resolves the js-lane failure shape { code: 2, stderr },
+// never the cancel shape { code: 0 }: fileops reads code 0 as "cancelled,
+// nothing written" only via prog.cancelled, and a timeout with
+// prog.cancelled false would otherwise land as a false success.
+type ArchiveDeadline = number | null;
+const isExpired = (deadline: ArchiveDeadline): boolean => deadline !== null && Date.now() >= deadline;
+const timeoutResult = (opts: ArchiveRunOpts): ArchiveRunResult => ({
+  code: 2,
+  stdout: "",
+  stderr: `timed out after ${opts.timeoutMs}ms`,
+});
+const stopRequested = (opts: ArchiveRunOpts, deadline: ArchiveDeadline): boolean =>
+  opts.isCancelled?.() === true || isExpired(deadline);
 
 // one shared selection walk for both js create lanes (vanished entries skip,
 // cancel/pause checked between entries): the per-node sink is the only
@@ -83,6 +107,7 @@ const walkSelection = async (
   names: string[],
   parent: string,
   opts: ArchiveRunOpts,
+  deadline: ArchiveDeadline,
   onNode: (rel: string, abs: string, st: Stats) => Promise<boolean>,
 ): Promise<boolean> => {
   const walk = async (rel: string): Promise<boolean> => {
@@ -96,7 +121,7 @@ const walkSelection = async (
     if (!(await onNode(rel, abs, st))) return false;
     if (st.isDirectory()) {
       for (const kid of await readdir(abs)) {
-        if (stopRequested(opts)) return false;
+        if (stopRequested(opts, deadline)) return false;
         await opts.pauseGate?.();
         if (!(await walk(path.join(rel, kid)))) return false;
       }
@@ -104,7 +129,7 @@ const walkSelection = async (
     return true;
   };
   for (const n of names) {
-    if (stopRequested(opts)) return false;
+    if (stopRequested(opts, deadline)) return false;
     await opts.pauseGate?.();
     if (!(await walk(n))) return false;
   }
@@ -117,13 +142,14 @@ const jsTarCompress = async (
   outFile: string,
   gzip: boolean,
   opts: ArchiveRunOpts,
+  deadline: ArchiveDeadline,
 ): Promise<ArchiveRunResult> => {
   try {
     const rec: Record<string, Uint8Array> = {};
     let held = 0;
     let exec = 0;
     let links = 0;
-    const done = await walkSelection(names, parent, opts, async (rel, abs, st) => {
+    const done = await walkSelection(names, parent, opts, deadline, async (rel, abs, st) => {
       const key = rel.split(path.sep).join("/");
       if (st.isDirectory()) {
         rec[`${key}/`] = new Uint8Array(0);
@@ -143,12 +169,15 @@ const jsTarCompress = async (
       opts.onLine?.(rel);
       return true;
     });
-    if (!done) return { code: 0, stdout: "", stderr: "" };
+    if (!done) return isExpired(deadline) ? timeoutResult(opts) : { code: 0, stdout: "", stderr: "" };
     // one last gate before the heavy serialize+write tail (a walk of many
     // small files can hand hundreds of MB to this single uninterruptible
-    // stretch — don't start it on an already-cancelled op)
-    if (stopRequested(opts)) return { code: 0, stdout: "", stderr: "" };
+    // stretch — don't start it on an already-cancelled op; the recheck
+    // after the pause catches a pause that spans the deadline)
+    if (isExpired(deadline)) return timeoutResult(opts);
+    if (opts.isCancelled?.() === true) return { code: 0, stdout: "", stderr: "" };
     await opts.pauseGate?.();
+    if (isExpired(deadline)) return timeoutResult(opts);
     // NOTE: Bun.write(out, arch) ignores { compress } on 1.4.0 (writes raw
     // tar — probed) and Bun.file refs write 0-byte entries (#28459): bytes
     // in, .bytes() out is the only correct sink until upstream fixes both.
@@ -166,6 +195,7 @@ const jsTarExtract = async (
   destDir: string,
   gunzip: boolean,
   opts: ArchiveRunOpts,
+  deadline: ArchiveDeadline,
 ): Promise<ArchiveRunResult> => {
   try {
     // stat BEFORE the read: the guard must fire before the load it guards
@@ -177,13 +207,15 @@ const jsTarExtract = async (
     const data = gunzip ? Bun.gunzipSync(raw) : raw;
     if (data.length > JS_ARCHIVE_MEMORY_LIMIT)
       return { code: 2, stdout: "", stderr: `archive too large for fallback: install tar` };
-    if (stopRequested(opts)) return { code: 0, stdout: "", stderr: "" };
+    if (isExpired(deadline)) return timeoutResult(opts);
+    if (opts.isCancelled?.() === true) return { code: 0, stdout: "", stderr: "" };
     // Bun.Archive.extract restores modes/symlinks/empty dirs of real
     // tarballs (probed) — the create-side loss above doesn't apply here.
     // No per-entry callback exists, so progress lands as one honest jump.
     const n = await new Bun.Archive(data).extract(destDir);
     for (let i = 0; i < n; i++) {
-      if (stopRequested(opts)) break;
+      if (isExpired(deadline)) return timeoutResult(opts);
+      if (opts.isCancelled?.() === true) break;
       opts.onLine?.("entry");
     }
     return { code: 0, stdout: "", stderr: "" };
@@ -197,6 +229,7 @@ const jsZipCompress = async (
   parent: string,
   outFile: string,
   opts: ArchiveRunOpts,
+  deadline: ArchiveDeadline,
 ): Promise<ArchiveRunResult> => {
   // lazy import INSIDE the guarded promise: only zip-fallback runs pay the
   // module load (~84ms cold, benched) — and an import failure resolves
@@ -228,7 +261,7 @@ const jsZipCompress = async (
         const overLimit = (): boolean => outBytes > JS_ARCHIVE_MEMORY_LIMIT;
         try {
           let held = 0;
-          const finished = await walkSelection(names, parent, opts, async (rel, abs, st) => {
+          const finished = await walkSelection(names, parent, opts, deadline, async (rel, abs, st) => {
             // output chunks live in RAM until zip.end(): bail loudly (code 2,
             // never a silent partial) past the limit on ANY entry kind
             if (overLimit())
@@ -277,7 +310,14 @@ const jsZipCompress = async (
             return true;
           });
           if (!finished) {
-            done({ code: 0, stdout: "", stderr: "" });
+            done(isExpired(deadline) ? timeoutResult(opts) : { code: 0, stdout: "", stderr: "" });
+            return;
+          }
+          // expiry during the last entry (or its pre-entry pause) has no
+          // later poll — recheck before the finalizing zip.end() tail, or
+          // the fflate callback would still write the archive as code 0
+          if (isExpired(deadline)) {
+            done(timeoutResult(opts));
             return;
           }
           zip.end();
@@ -291,7 +331,12 @@ const jsZipCompress = async (
   });
 };
 
-const jsZipExtract = async (file: string, destDir: string, opts: ArchiveRunOpts): Promise<ArchiveRunResult> => {
+const jsZipExtract = async (
+  file: string,
+  destDir: string,
+  opts: ArchiveRunOpts,
+  deadline: ArchiveDeadline,
+): Promise<ArchiveRunResult> => {
   try {
     const { unzipSync } = await import("fflate");
     const st = statSync(file, { throwIfNoEntry: false });
@@ -304,7 +349,8 @@ const jsZipExtract = async (file: string, destDir: string, opts: ArchiveRunOpts)
     const total = entries.reduce((n, e) => n + e.size, 0);
     if (total > JS_ARCHIVE_MEMORY_LIMIT)
       return { code: 2, stdout: "", stderr: `archive too large for fallback: install unzip` };
-    if (stopRequested(opts)) return { code: 0, stdout: "", stderr: "" };
+    if (isExpired(deadline)) return timeoutResult(opts);
+    if (opts.isCancelled?.() === true) return { code: 0, stdout: "", stderr: "" };
     const map = unzipSync(raw);
     const base = path.resolve(destDir);
     // skipped = REFUSED before any disk write (unsafe name, undecodable
@@ -352,14 +398,16 @@ const jsZipExtract = async (file: string, destDir: string, opts: ArchiveRunOpts)
     };
     for (const e of entries) {
       if (e.symlink) continue;
-      if (stopRequested(opts)) return { code: 0, stdout: "", stderr: "" };
+      if (isExpired(deadline)) return timeoutResult(opts);
+      if (opts.isCancelled?.() === true) return { code: 0, stdout: "", stderr: "" };
       await opts.pauseGate?.();
       if (!writeOne(e)) skipped++;
       opts.onLine?.(e.name);
     }
     for (const e of entries) {
       if (!e.symlink) continue;
-      if (stopRequested(opts)) return { code: 0, stdout: "", stderr: "" };
+      if (isExpired(deadline)) return timeoutResult(opts);
+      if (opts.isCancelled?.() === true) return { code: 0, stdout: "", stderr: "" };
       await opts.pauseGate?.();
       const dest = e.name ? path.resolve(base, e.name) : null;
       const data = e.name ? map[e.name] : undefined;
@@ -401,8 +449,14 @@ const jsZipExtract = async (file: string, destDir: string, opts: ArchiveRunOpts)
 };
 
 export const runJsArchive = (task: ArchiveTask, opts: ArchiveRunOpts): Promise<ArchiveRunResult> => {
-  if (task.op === "extract" && task.fmt === "zip") return jsZipExtract(task.file, task.destDir, opts);
-  if (task.op === "extract") return jsTarExtract(task.file, task.destDir, task.fmt === "tar.gz", opts);
-  if (task.op === "compress" && task.fmt === "zip") return jsZipCompress(task.names, task.parent, task.outFile, opts);
-  return jsTarCompress(task.names, task.parent, task.outFile, task.fmt === "tar.gz", opts);
+  // the spawn lane's timeoutMs, translated to a deadline for the lanes with
+  // no child to kill: computed once here so every between-entries poll in
+  // the lane shares the same budget (see the stop helpers above for what
+  // stays unpreemptible). Absent/zero timeoutMs = no deadline, as before.
+  const deadline: ArchiveDeadline = opts.timeoutMs && opts.timeoutMs > 0 ? Date.now() + opts.timeoutMs : null;
+  if (task.op === "extract" && task.fmt === "zip") return jsZipExtract(task.file, task.destDir, opts, deadline);
+  if (task.op === "extract") return jsTarExtract(task.file, task.destDir, task.fmt === "tar.gz", opts, deadline);
+  if (task.op === "compress" && task.fmt === "zip")
+    return jsZipCompress(task.names, task.parent, task.outFile, opts, deadline);
+  return jsTarCompress(task.names, task.parent, task.outFile, task.fmt === "tar.gz", opts, deadline);
 };

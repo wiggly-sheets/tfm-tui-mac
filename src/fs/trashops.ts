@@ -181,12 +181,10 @@ export const makeTrashOps = (sink: TrashOpsSink, platform: string = process.plat
         });
         dUnits.push({ op: "restore-move", from, to: orig });
         dUnits.push({ op: "rm-trashinfo", name: hit, path: from });
+        // orig already absent = the redo end-state (silent no-op); a real
+        // trash failure must throw so runBatch tallies it in the redo summary
         redos.push(async () => {
-          try {
-            if (existsSync(orig)) await xdgTrashMove(orig, platform);
-          } catch (err) {
-            sink.log?.(`redo trash ${orig}: ${fsErrText(err)}`);
-          }
+          if (existsSync(orig)) await xdgTrashMove(orig, platform);
         });
         dRedos.push({ op: "trash-if-exists", path: orig });
       };
@@ -289,18 +287,16 @@ export const makeTrashOps = (sink: TrashOpsSink, platform: string = process.plat
             }
           });
           dUnits.push({ op: "trash", path: restoredDest, ...(rid ?? {}) });
+          // undo skipped (!loc) = nothing to redo, silent no-op; real
+          // failures below must throw so the redo summary reports them
           redos.push(async () => {
-            try {
-              if (!loc) {
-                sink.log?.(`redo restore ${restoredDest}: nothing to redo (undo skipped)`);
-                return;
-              }
-              const back = await trashOrigPathForFile(loc, platform);
-              await safeRestoreMove(loc, back ?? restoredDest);
-              await rmTrashInfoForPath(loc, sink.log?.bind(sink), platform);
-            } catch (err) {
-              sink.log?.(`redo restore ${restoredDest}: ${fsErrText(err)}`);
+            if (!loc) {
+              sink.log?.(`redo restore ${restoredDest}: nothing to redo (undo skipped)`);
+              return;
             }
+            const back = await trashOrigPathForFile(loc, platform);
+            await safeRestoreMove(loc, back ?? restoredDest);
+            await rmTrashInfoForPath(loc, sink.log?.bind(sink), platform);
           });
           ok++;
         } catch (err) {
@@ -359,6 +355,12 @@ export const makeTrashOps = (sink: TrashOpsSink, platform: string = process.plat
     const failWhy = new Set<string>();
     // one password gate per batch: a "no" must not re-prompt per file
     const needSudo = makeSudoGate(sink.ensureSudo, sudoLabel);
+    // sibling-aware sidecar cleanup ONLY: a non-landing path must never take
+    // rmTrashInfoForPath's home fallback by basename — that sidecar belongs
+    // to a different trashed file and deleting it orphans its restore origin
+    const rmTrashSidecar = async (p: string): Promise<void> => {
+      if (trashInfoPathForTrashFile(p, platform)) await rmTrashInfoForPath(p, sink.log?.bind(sink), platform);
+    };
     try {
       for (const p of items) {
         if (dp?.cancelled()) {
@@ -368,7 +370,7 @@ export const makeTrashOps = (sink: TrashOpsSink, platform: string = process.plat
         try {
           if (dp) await rmTreeProgress(p, dp.sink);
           else await rm(p, { recursive: true });
-          await rmTrashInfoForPath(p, sink.log?.bind(sink), platform);
+          await rmTrashSidecar(p);
           ok++;
         } catch (err) {
           // cancel raced the last file: the checkpoint threw, not the fs
@@ -390,7 +392,7 @@ export const makeTrashOps = (sink: TrashOpsSink, platform: string = process.plat
             if (sudoOk) {
               try {
                 await sudoRm(p);
-                await rmTrashInfoForPath(p, sink.log?.bind(sink), platform);
+                await rmTrashSidecar(p);
                 ok++;
                 continue;
               } catch (sudoErr) {

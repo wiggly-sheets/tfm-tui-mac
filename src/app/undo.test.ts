@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { makeUndo, MAX_UNDO_BATCHES, stepToUnit, type UndoBatchData, type UndoSink } from "./undo";
@@ -499,6 +499,111 @@ describe("journal trash identity", () => {
       else process.env.XDG_DATA_HOME = oldDataHome;
       rmSync(dir, { recursive: true, force: true });
       rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("journal conditional step failures", () => {
+  // conditional (-if-) steps: the end-state guard stays a silent no-op, but
+  // a real failure must throw so runBatch tallies it — never catch-and-log
+  test("trash-if-exists throws on a real trash failure, no-op when the path is absent", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-undo-tie-"));
+    const xdg = mkdtempSync(path.join(os.tmpdir(), "tfm-undo-tie-xdg-"));
+    const oldDataHome = process.env.XDG_DATA_HOME;
+    process.env.XDG_DATA_HOME = xdg;
+    try {
+      // break the trash lane: the info path is a regular file, so the
+      // move's mkdir of it fails for real
+      mkdirSync(path.join(xdg, "Trash"), { recursive: true });
+      writeFileSync(path.join(xdg, "Trash", "info"), "not a dir");
+      const present = path.join(dir, "a.txt");
+      writeFileSync(present, "x");
+      await expect(stepToUnit({ op: "trash-if-exists", path: present }, () => {}, "linux")()).rejects.toThrow();
+      expect(existsSync(present)).toBe(true);
+      // absent path = the redo end-state: silent no-op, no throw
+      await stepToUnit({ op: "trash-if-exists", path: path.join(dir, "gone.txt") }, () => {}, "linux")();
+    } finally {
+      if (oldDataHome === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = oldDataHome;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("rename-if redo failure is tallied into the redo summary, guards stay no-ops", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-undo-rif-"));
+    try {
+      const from = path.join(dir, "from.txt");
+      writeFileSync(from, "data");
+      const blocker = path.join(dir, "blocker");
+      writeFileSync(blocker, "x");
+      const to = path.join(blocker, "to.txt");
+      // guard states first: source gone / target occupied resolve silently
+      await stepToUnit({ op: "rename-if", from: path.join(dir, "gone.txt"), to: path.join(dir, "dest.txt") })();
+      const occupied = path.join(dir, "occupied.txt");
+      writeFileSync(occupied, "keep");
+      await stepToUnit({ op: "rename-if", from, to: occupied })();
+      expect(readFileSync(from, "utf8")).toBe("data");
+      expect(readFileSync(occupied, "utf8")).toBe("keep");
+      // a real rename failure (target parent is a file) throws, and the
+      // redo summary reports FAILED instead of a lying success
+      const sink = recordingSink();
+      const undo = makeUndo(sink);
+      undo.pushUndoBatch("rename", [() => {}], [stepToUnit({ op: "rename-if", from, to })]);
+      undo.undoLast();
+      await settleUntil(() => sink.notes.some((n) => n.startsWith("notify:undo:")));
+      undo.redoLast();
+      await settleUntil(() => sink.notes.some((n) => n.startsWith("notify:redo")));
+      expect(sink.notes).toContain("notify:redo failed:error:Redo rename · 1 FAILED (not a directory)");
+      expect(existsSync(from)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("copy-tree-if-missing throws on a real copy failure, no-op when dest exists", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-undo-ctm-"));
+    try {
+      const dest = path.join(dir, "dest.txt");
+      // missing source + missing dest: the copy fails for real and throws
+      await expect(
+        stepToUnit({ op: "copy-tree-if-missing", src: path.join(dir, "gone.txt"), dest })(),
+      ).rejects.toThrow();
+      expect(existsSync(dest)).toBe(false);
+      // dest already there = the redo end-state: silent no-op, untouched
+      writeFileSync(dest, "here");
+      await stepToUnit({ op: "copy-tree-if-missing", src: path.join(dir, "gone.txt"), dest })();
+      expect(readFileSync(dest, "utf8")).toBe("here");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("mkdir-if-missing throws on a real mkdir failure, no-op when the path exists", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-undo-mim-"));
+    try {
+      const blocker = path.join(dir, "blocker");
+      writeFileSync(blocker, "x");
+      // parent component is a regular file: mkdir fails ENOTDIR, must throw
+      await expect(stepToUnit({ op: "mkdir-if-missing", path: path.join(blocker, "sub") })()).rejects.toThrow();
+      // existing path = already at the end-state: silent no-op
+      await stepToUnit({ op: "mkdir-if-missing", path: dir })();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("write-empty-if-missing throws on a real write failure", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-undo-wem-"));
+    try {
+      const blocker = path.join(dir, "blocker");
+      writeFileSync(blocker, "x");
+      // parent component is a regular file: the O_EXCL create fails
+      // ENOTDIR (not EEXIST), so it must throw rather than vanish
+      await expect(stepToUnit({ op: "write-empty-if-missing", path: path.join(blocker, "n.txt") })()).rejects.toThrow();
+      expect(existsSync(path.join(blocker, "n.txt"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

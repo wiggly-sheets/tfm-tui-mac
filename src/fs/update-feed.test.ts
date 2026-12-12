@@ -22,6 +22,7 @@ import {
   readUpdateCheck,
   refreshSecondName,
   replaceBinaryAtomic,
+  tfmDataDir,
   writeUpdateCheck,
 } from "./update-feed";
 
@@ -39,6 +40,13 @@ afterEach(() => {
 });
 
 const shaOf = (b: Uint8Array): string => createHash("sha256").update(b).digest("hex");
+
+describe("tfmDataDir", () => {
+  test("empty XDG_DATA_HOME means unset (spec default-expansion), not cwd-relative", () => {
+    process.env.XDG_DATA_HOME = "";
+    expect(tfmDataDir()).toBe(path.join(os.homedir(), ".local", "share", "tfm"));
+  });
+});
 
 // serves the gz + its sidecar from memory; `sha` overrides the published digest
 const fakeFetch = (gz: Uint8Array, sha: string): typeof fetch =>

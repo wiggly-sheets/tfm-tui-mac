@@ -5,6 +5,7 @@
 import { appendFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { envOr } from "../lib/env";
 
 const tmpDir = (): string => {
   try {
@@ -31,7 +32,7 @@ export const isDebug = debugFlagIn(process.argv);
 // $TFM_DEBUG_LOG is user-set (see session.ts): inherited at exec from the
 // user's own shell/launcher, so it is a user-controlled write target, not a
 // privilege boundary — trusted by design, no path validation needed.
-export const DEBUG_LOG = process.env.TFM_DEBUG_LOG ?? path.join(tmpDir(), "tfm-debug.log");
+export const DEBUG_LOG = envOr("TFM_DEBUG_LOG", path.join(tmpDir(), "tfm-debug.log"));
 
 export const appendLog = (msg: string): void => {
   try {
@@ -76,7 +77,7 @@ export const swallow = (what: string, err: unknown): void => {
 // a "Moved 0 items" toast can be traced backwards. Always-on (cheap appends),
 // mirrored into the debug event log under --debug. ---
 
-export const DND_LOG = process.env.TFM_DND_LOG ?? path.join(tmpDir(), "tfm-dnd.log");
+export const DND_LOG = envOr("TFM_DND_LOG", path.join(tmpDir(), "tfm-dnd.log"));
 
 export const dlog = (msg: string): void => {
   try {

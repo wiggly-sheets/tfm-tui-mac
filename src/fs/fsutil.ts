@@ -1,4 +1,4 @@
-import { chmod, cp, mkdir, rename as fsRename, rm, writeFile, open } from "node:fs/promises";
+import { chmod, cp, link, mkdir, rename as fsRename, rm, writeFile, open } from "node:fs/promises";
 import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -518,6 +518,21 @@ export const splitStemExt = (base: string): { stem: string; ext: string } => {
   return dot > 0 ? { stem: base.slice(0, dot), ext: base.slice(dot) } : { stem: base, ext: "" };
 };
 
+// Occupancy by lstat, not existsSync: existsSync follows links, so a
+// dangling symlink reads as free — but link()/rename() still collide with
+// (or replace) the link itself. lstat succeeds on the link, so a dangling
+// name counts as occupied. Any lstat failure reads as free, matching
+// existsSync's swallow-all-errors semantics: callers proceed and fail
+// loudly on the real operation instead of skipping names forever.
+export const pathOccupied = (p: string): boolean => {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 // nautilus naming for an OCCUPIED name: first suggestion is " (copy)", then
 // " (copy 2)", … Callers must only invoke this when `dir/base` already exists
 // (runTransfer collisions, replace-stash) — the base name itself is never
@@ -526,7 +541,7 @@ export const uniqueTarget = (dir: string, base: string): string => {
   const { stem, ext } = splitStemExt(base);
   for (let i = 2; ; i++) {
     const cand = i === 2 ? path.join(dir, `${stem} (copy)${ext}`) : path.join(dir, `${stem} (copy ${i - 1})${ext}`);
-    if (!existsSync(cand)) return cand;
+    if (!pathOccupied(cand)) return cand;
   }
 };
 
@@ -580,12 +595,74 @@ export const fsMove = async (src: string, dest: string): Promise<void> => {
 // rename() silently overwrites on Linux, so a file created between the original
 // op and ctrl+z would be destroyed. Bump to "name (copy)" instead. Returns
 // the final destination (== dest unless it was occupied).
-export const safeRestoreMove = async (src: string, dest: string): Promise<string> => {
+//
+// The parent mkdir runs FIRST and the destination is only chosen afterwards:
+// checking before that await left a window where an external tool could
+// recreate the (predictable) original path and the rename would clobber it.
+// Regular files then land via link(), whose EEXIST is atomic — no window at
+// all. Directories, symlinks and cross-device files have no portable atomic
+// no-clobber rename, so they fall back to rechecking immediately before the
+// move. deps.afterMkdir is a test seam: it runs inside that former window.
+export type SafeRestoreMoveDeps = { afterMkdir?: () => void | Promise<void> };
+
+export const safeRestoreMove = async (src: string, dest: string, deps?: SafeRestoreMoveDeps): Promise<string> => {
+  const dir = path.dirname(dest);
+  await mkdir(dir, { recursive: true });
+  await deps?.afterMkdir?.();
+  let srcIsFile = false;
+  try {
+    srcIsFile = lstatSync(src).isFile();
+  } catch {}
   let d = dest;
-  if (existsSync(d)) d = uniqueTarget(path.dirname(d), path.basename(d));
-  await mkdir(path.dirname(d), { recursive: true });
-  await fsMove(src, d);
-  return d;
+  // Every name tried this call. uniqueTarget probes by occupancy, but a
+  // name created dangling between the probe and link() would make it
+  // re-offer that same candidate on EEXIST and spin. Bumping past every
+  // attempted name guarantees each retry uses a fresh candidate, so the
+  // loop always progresses (mirrors the compress landing in archive-ops).
+  const attempted = new Set<string>();
+  const bump = (): string => {
+    const cand = uniqueTarget(dir, path.basename(dest));
+    if (!attempted.has(cand)) return cand;
+    const { stem, ext } = splitStemExt(path.basename(dest));
+    for (let i = 2; ; i++) {
+      const alt = path.join(dir, i === 2 ? `${stem} (copy)${ext}` : `${stem} (copy ${i - 1})${ext}`);
+      if (!attempted.has(alt)) return alt;
+    }
+  };
+  for (;;) {
+    attempted.add(d);
+    if (pathOccupied(d)) {
+      d = bump();
+      continue;
+    }
+    if (!srcIsFile) {
+      await fsMove(src, d);
+      return d;
+    }
+    try {
+      await link(src, d);
+    } catch (err) {
+      const code = errCode(err);
+      if (code === "EEXIST") {
+        d = bump();
+        continue;
+      }
+      if (code === "EXDEV" || code === "EPERM" || code === "EOPNOTSUPP" || code === "ENOTSUP") {
+        // cross-device / linkless fs: fall back to recheck + fsMove
+        srcIsFile = false;
+        continue;
+      }
+      throw err;
+    }
+    try {
+      await rm(src);
+    } catch (err) {
+      throw new SourceRemovalFailedError(d, err);
+    }
+    // mirror fsMove's tail: a file leaving a trash root loses its restore origin
+    if (trashInfoPathForTrashFile(src)) await rmTrashInfoForPath(src);
+    return d;
+  }
 };
 
 // best-effort removal of one trashinfo sidecar (undo/restore cleanup). Never

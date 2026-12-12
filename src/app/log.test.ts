@@ -38,9 +38,12 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-const run = (tag: string, mode: string, args: string[], redirect = true) => {
+const run = (tag: string, mode: string, args: string[], redirect = true, emptyEnv = false) => {
   const env: Record<string, string | undefined> = { ...process.env };
-  if (redirect) {
+  if (emptyEnv) {
+    env.TFM_DEBUG_LOG = "";
+    env.TFM_DND_LOG = "";
+  } else if (redirect) {
     env.TFM_DEBUG_LOG = path.join(dir, `${tag}-debug.log`);
     env.TFM_DND_LOG = path.join(dir, `${tag}-dnd.log`);
   } else {
@@ -62,6 +65,13 @@ describe("paths", () => {
     const p = JSON.parse(run("paths", "paths", []).text);
     expect(p.DEBUG_LOG).toBe(path.join(dir, "paths-debug.log"));
     expect(p.DND_LOG).toBe(path.join(dir, "paths-dnd.log"));
+  });
+
+  test("empty TFM_DEBUG_LOG / TFM_DND_LOG mean unset (defaults), not cwd-relative", () => {
+    const tmp = process.env.TMPDIR || os.tmpdir();
+    const p = JSON.parse(run("emptyenv", "paths", [], true, true).text);
+    expect(p.DEBUG_LOG).toBe(path.join(tmp, "tfm-debug.log"));
+    expect(p.DND_LOG).toBe(path.join(tmp, "tfm-dnd.log"));
   });
 
   test("without the env, the documented tmp paths are used", () => {

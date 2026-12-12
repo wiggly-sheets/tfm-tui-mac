@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdir, rename as fsRename, rm, writeFile } from "node:fs/promises";
 import {
+  errCode,
   failSuffix,
   fsErrText,
   rmTrashInfo,
@@ -43,8 +44,9 @@ type OpBatch = { label: string; units: UndoUnit[]; redos: UndoUnit[] };
 
 // --- Serializable undo steps: every undo/redo closure in the app is one of
 // these fs operations (moves, trashes, renames, creates). Conditional (-if-)
-// steps never throw — they encode redo guards (`if (!existsSync(t)) …`).
-// Unconditional steps throw so the outer handler reports them like today. ---
+// steps encode redo guards (`if (!existsSync(t)) …`): already at the desired
+// end-state is a silent no-op, but a real failure throws so runBatch tallies
+// it into the undo/redo summary — never catch-and-log. ---
 export type UndoStep =
   | { op: "trash"; path: string; dev?: number; ino?: number; born?: number }
   | { op: "trash-if-exists"; path: string }
@@ -78,8 +80,8 @@ export type UndoSink = {
 
 export const MAX_UNDO_BATCHES = 30;
 
-// interpret one journal step back into a live closure. `log` mirrors the
-// catch-and-log the original inline closures carry (redos especially).
+// interpret one journal step back into a live closure. `log` feeds the
+// identity-trash skip and the trashinfo cleanup; step failures throw.
 export const stepToUnit = (
   step: UndoStep,
   log: (msg: string) => void = () => {},
@@ -102,12 +104,10 @@ export const stepToUnit = (
           platform,
         );
     case "trash-if-exists":
+      // path already absent = the redo end-state (silent no-op); a real
+      // trash failure throws so runBatch tallies it (live redo contract)
       return async () => {
-        try {
-          if (existsSync(step.path)) await xdgTrashMove(step.path, platform);
-        } catch (err) {
-          log(`redo trash ${step.path}: ${fsErrText(err)}`);
-        }
+        if (existsSync(step.path)) await xdgTrashMove(step.path, platform);
       };
     case "restore-move":
       return () => safeRestoreMove(step.from, step.to).then(() => undefined);
@@ -116,36 +116,46 @@ export const stepToUnit = (
       // original name (same guard every other undo inverse uses)
       return () => safeRestoreMove(step.from, step.to).then(() => undefined);
     case "rename-if":
+      // source gone / target occupied = intentional no-op; a real rename
+      // failure throws so runBatch tallies it (mirrors the live redos)
       return async () => {
-        try {
-          if (existsSync(step.from) && !existsSync(step.to)) await fsRename(step.from, step.to);
-        } catch (err) {
-          log(`redo rename ${step.to}: ${fsErrText(err)}`);
-        }
+        if (existsSync(step.from) && !existsSync(step.to)) await fsRename(step.from, step.to);
       };
     case "copy-tree-if-missing":
       return async () => {
+        if (existsSync(step.dest)) return;
         try {
-          if (!existsSync(step.dest)) await copyTreeProgress(step.src, step.dest, nullSink);
+          await copyTreeProgress(step.src, step.dest, nullSink);
         } catch (err) {
-          log(`redo copy ${step.dest}: ${fsErrText(err)}`);
+          // a raced occupant is the redo end-state (mirrors the live copy
+          // redo in fileops); anything else is a real failure — throw
+          if (existsSync(step.dest)) return;
+          throw err;
         }
       };
     case "rm":
       return () => rm(step.path, { recursive: true });
     case "mkdir-if-missing":
       return async () => {
+        if (existsSync(step.path)) return;
         try {
-          if (!existsSync(step.path)) await mkdir(step.path, { recursive: true });
-        } catch {}
+          await mkdir(step.path, { recursive: true });
+        } catch (err) {
+          // occupant raced the guard (EEXIST): already exists, silent no-op
+          if (errCode(err) !== "EEXIST") throw err;
+        }
       };
     case "write-empty-if-missing":
       return async () => {
+        // O_EXCL create, not check-then-write: a raced occupant between
+        // existsSync and writeFile would be silently truncated otherwise
+        if (existsSync(step.path)) return;
         try {
-          // O_EXCL create, not check-then-write: a raced occupant between
-          // existsSync and writeFile would be silently truncated otherwise
-          if (!existsSync(step.path)) await writeFile(step.path, "", { flag: "wx" });
-        } catch {}
+          await writeFile(step.path, "", { flag: "wx" });
+        } catch (err) {
+          // occupant raced the guard (EEXIST): already exists, silent no-op
+          if (errCode(err) !== "EEXIST") throw err;
+        }
       };
     case "rm-trashinfo":
       return () => (step.path ? rmTrashInfoForPath(step.path, log) : rmTrashInfo(step.name, log));

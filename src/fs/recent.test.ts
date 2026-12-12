@@ -2,7 +2,17 @@ import { beforeAll, afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { readRecentXbel, readStarredList, upsertRecentXbel, writeStarredList } from "./recent";
+import {
+  awaitRecentXbelWrites,
+  awaitStarredWrites,
+  readRecentXbel,
+  readStarredList,
+  recentListingGen,
+  starredRegistryAdd,
+  starredRegistryRemove,
+  upsertRecentXbel,
+  writeStarredList,
+} from "./recent";
 
 // xbelPath()/starredListPath() are computed per call from XDG env, so each
 // test redirects both homes into a throwaway fixture dir.
@@ -79,6 +89,24 @@ describe("upsertRecentXbel", () => {
     expect(xml).toContain('href="file:///kept.txt" added=');
   });
 
+  test("overlapping upserts both survive (serialized read-modify-write)", async () => {
+    writeXbel(`  <bookmark href="file:///kept.txt" added="2026-01-01T00:00:00Z" modified="2026-01-01T00:00:00Z" visited="2026-01-01T00:00:00Z">
+    <info><metadata owner="http://freedesktop.org"><bookmark:applications><bookmark:application name="tfm" exec="&apos;tfm&apos;" modified="2026-01-01T00:00:00Z" count="1"/></bookmark:applications></metadata></info>
+  </bookmark>`);
+    const before = recentListingGen();
+    // same-tick fire-and-forget calls (the recent-open flush shape): without
+    // serialization both read the same XML and the last write silently
+    // drops the first batch
+    void upsertRecentXbel(["/tmp/overlap-a.txt"]);
+    void upsertRecentXbel(["/tmp/overlap-b.txt"]);
+    await awaitRecentXbelWrites();
+    const xml = readFileSync(XBEL, "utf8");
+    expect(xml).toContain("file:///kept.txt");
+    expect(xml).toContain("file:///tmp/overlap-a.txt");
+    expect(xml).toContain("file:///tmp/overlap-b.txt");
+    expect(recentListingGen()).toBe(before + 2);
+  });
+
   test("caps the document at 500 entries", async () => {
     const many = Array.from({ length: 510 }, (_, i) => `/tmp/f-${i}.txt`);
     await upsertRecentXbel(many);
@@ -111,6 +139,27 @@ describe("starred registry", () => {
     await writeStarredList(["/a", "/b"]);
     await writeStarredList([...readStarredList(), "/b", "/c"]);
     expect(readStarredList()).toEqual(["/a", "/b", "/c"]);
+  });
+
+  test("same-tick adds all survive (serialized read-modify-write)", async () => {
+    await awaitStarredWrites();
+    await writeStarredList([]);
+    starredRegistryAdd("/one");
+    starredRegistryAdd("/two");
+    starredRegistryAdd("/three");
+    await awaitStarredWrites();
+    expect(readStarredList()).toEqual(["/one", "/two", "/three"]);
+  });
+
+  test("same-tick add/remove commute in call order", async () => {
+    await awaitStarredWrites();
+    await writeStarredList(["/x"]);
+    starredRegistryAdd("/y");
+    starredRegistryRemove("/x");
+    starredRegistryAdd("/z");
+    starredRegistryRemove("/y");
+    await awaitStarredWrites();
+    expect(readStarredList()).toEqual(["/z"]);
   });
 });
 

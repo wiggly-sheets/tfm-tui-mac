@@ -159,20 +159,23 @@ export const darwinTrashMove = async (
     ["/usr/bin/osascript", finderDeleteArgs(absSrc)],
   ];
   for (const [bin, args] of lanes) {
+    let r: { code: number };
     try {
-      const r = await run(bin, args);
-      if (r.code !== 0) continue;
-      for (const root of roots) {
-        const hit = findTrashedPath(root, base, opts?.exists, opts?.readdir, opts?.mtimeMs, before.get(root), started);
-        if (hit) return hit;
-      }
-      // trashed but unlocatable (raced listing): never guess a path that
-      // already existed — that would overwrite an unrelated entry's origin and
-      // restore the wrong file. Throwing is safer than a wrong undo pairing.
-      const guess = `${roots[0] ?? path.join(os.homedir(), ".Trash")}/${base}`;
-      if (!(opts?.exists?.(guess) ?? false)) return guess;
-      throw new Error(`trash landed but could not be located: ${base}`);
-    } catch {}
+      r = await run(bin, args);
+    } catch {
+      continue;
+    }
+    if (r.code !== 0) continue;
+    for (const root of roots) {
+      const hit = findTrashedPath(root, base, opts?.exists, opts?.readdir, opts?.mtimeMs, before.get(root), started);
+      if (hit) return hit;
+    }
+    // trashed but unlocatable (raced listing): never guess a path that
+    // already existed — that would overwrite an unrelated entry's origin and
+    // restore the wrong file. Throwing is safer than a wrong undo pairing.
+    const guess = `${roots[0] ?? path.join(os.homedir(), ".Trash")}/${base}`;
+    if (!(opts?.exists?.(guess) ?? false)) return guess;
+    throw new Error(`trash landed but could not be located: ${base}`);
   }
   throw new Error(`trash failed for ${base} (no native lane worked)`);
 };
@@ -217,8 +220,9 @@ export type DarwinMount = { device: string; target: string; fstype: string };
 
 // "dev on target (fstype, opts…)" — split on the FIRST " on " (devices are
 // single tokens except map names like `map auto_home`, which never contain
-// " on "; targets may hold spaces). fstype is the first token inside the
-// parens. Non-matching lines (headers, blanks) skip.
+// " on "; targets may hold spaces). The fstype group is the LAST " (" —
+// volume names may hold parens ("Backup (2024)"). fstype is the first token
+// inside that group. Non-matching lines (headers, blanks) skip.
 export const parseMountTable = (text: string): DarwinMount[] => {
   const out: DarwinMount[] = [];
   for (const raw of text.split("\n")) {
@@ -227,7 +231,7 @@ export const parseMountTable = (text: string): DarwinMount[] => {
     if (on <= 0) continue;
     const device = line.slice(0, on).trim();
     const rest = line.slice(on + 4);
-    const paren = rest.indexOf(" (");
+    const paren = rest.lastIndexOf(" (");
     if (paren <= 0) continue;
     const target = rest.slice(0, paren).trim();
     const fstype = rest
@@ -392,20 +396,20 @@ export const readFinderTags = async (deps: TagReadDeps, p: string): Promise<stri
 
 export type TagWriteDeps = StarTagDeps & { platform?: string };
 
-// apply one `tag` CLI argv per target. No-op off darwin or when the CLI is
-// absent; each failure is swallowed (best-effort — never throws). Returns
-// false when nothing was written (CLI missing / wrong platform) so the tag
-// editor can say so instead of optimistically showing an edit that never landed.
-export const writeFinderTags = (deps: TagWriteDeps, argvs: string[][]): boolean => {
+// apply one `tag` CLI argv per target and await every exec: overall success
+// only when all of them land. False (never throws) off darwin, when the CLI
+// is absent, or when any exec throws/rejects — a success claim with a failed
+// write would diverge the UI from the Finder tags on disk.
+export const writeFinderTags = async (deps: TagWriteDeps, argvs: string[][]): Promise<boolean> => {
   if (!isDarwin(deps.platform ?? process.platform)) return false;
   const tagBin = deps.which("tag");
   if (!tagBin) return false;
-  for (const args of argvs) {
-    try {
-      void deps.exec(tagBin, args);
-    } catch {}
-  }
-  return true;
+  const results = await Promise.allSettled(
+    argvs.map(async (args) => {
+      await deps.exec(tagBin, args);
+    }),
+  );
+  return results.every((r) => r.status === "fulfilled");
 };
 
 export type TagMergeOp = {
