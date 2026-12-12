@@ -1,12 +1,18 @@
 import { readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
-import path from "node:path";
-import { createHash } from "node:crypto";
-import os from "node:os";
 import { atomicWriteFile } from "../../fs/fsutil";
 import { swallow } from "../../app/log";
 import type { IconStyle } from "../../config/config-schema";
-import { iconCacheKey, loadSvgText, renderInproc, resolveIconName, svgRenderer, svgSourceMtime } from "./registry";
+import {
+  diskCacheDir,
+  diskCachePath,
+  iconCacheKey,
+  loadSvgText,
+  renderInproc,
+  resolveIconName,
+  svgRenderer,
+  svgSourceMtime,
+} from "./registry";
 import { rasterizeSvg, renderInprocExact } from "./svg-raster";
 import { glyphFor } from "../glyphs";
 
@@ -63,11 +69,9 @@ export const clearGlyphCaches = (): void => {
 // --- disk cache for icons ----------------------------------------------------
 
 const ICON_DISK_VER = "v5";
-const home = os.homedir();
 const iconSalt = (): string => `${ICON_DISK_VER}:${svgRenderer() ?? "none"}`;
-const iconDiskDir = (): string => path.join(process.env.XDG_CACHE_HOME ?? path.join(home, ".cache"), "tfm", "icons");
-const iconDiskPath = (key: string): string =>
-  path.join(iconDiskDir(), `${createHash("sha1").update(`${iconSalt()}:${key}`).digest("hex").slice(0, 20)}.png`);
+const iconDiskDir = (): string => diskCacheDir("icons");
+const iconDiskPath = (key: string): string => diskCachePath("icons", iconSalt(), key);
 let iconDirReady: Promise<void> | null = null;
 const ensureIconDir = (): Promise<void> =>
   (iconDirReady ??= mkdir(iconDiskDir(), { recursive: true })

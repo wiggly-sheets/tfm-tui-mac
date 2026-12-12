@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { Box } from "@opentui/core";
+import { Box, Text } from "@opentui/core";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 import {
   hexToRgb16,
@@ -532,6 +532,65 @@ describe("openTerminalHere", () => {
     await t.renderOnce();
     const header = t.renderer.root.findDescendantById("tfm-term-header") as any;
     expect([...header.backgroundColor.toInts()]).toEqual(hexSidebarBg());
+    fac.closeTerminalPane();
+  });
+
+  test("theme swap repaints the terminal title fg via syncTerminalTheme", async () => {
+    let muted = "#555555";
+    const fac = mkTerm({
+      colors: () => ({
+        sidebarBg: "#0000aa",
+        sidebarFgMuted: muted,
+        bg: "#aaaaaa",
+        white: "#ffffff",
+        accent: "#ffffff",
+      }),
+    });
+    fac.openTerminalHere("/tmp");
+    await t.renderOnce();
+    const title = t.renderer.root.findDescendantById("tfm-term-title") as any;
+    expect(title).toBeTruthy();
+    expect([...title.fg.toInts()]).toEqual([0x55, 0x55, 0x55, 255]);
+    muted = "#a1b2c3";
+    fac.syncTerminalTheme();
+    await t.renderOnce();
+    expect([...title.fg.toInts()]).toEqual([0xa1, 0xb2, 0xc3, 255]);
+    fac.closeTerminalPane();
+  });
+
+  test("theme swap repaints the terminal esc glyph fg and rest visibility in glyph mode", async () => {
+    let muted = "#555555";
+    let sidebarBg = "#0000aa";
+    const fac = mkTerm({
+      colors: () => ({
+        sidebarBg,
+        sidebarFgMuted: muted,
+        bg: "#aaaaaa",
+        white: "#ffffff",
+        accent: "#ffffff",
+      }),
+      // glyph-mode slot shape (makeIconSlot with no raster states): a lone
+      // -g Text whose fg/visibility the drain never revisits off-raster
+      escHintBtn: (id: string) =>
+        Box(
+          { id, width: 3, height: 1 },
+          Box({ id: "tfm-icon-term" }, Text({ id: "tfm-icon-term-g", content: "\u00D7", fg: muted })),
+        ),
+    });
+    fac.openTerminalHere("/tmp");
+    await t.renderOnce();
+    const glyph = t.renderer.root.findDescendantById("tfm-icon-term-g") as any;
+    expect(glyph).toBeTruthy();
+    expect([...glyph.fg.toInts()]).toEqual([0x55, 0x55, 0x55, 255]);
+    glyph.visible = false;
+    muted = "#a1b2c3";
+    sidebarBg = "#102030";
+    fac.syncTerminalTheme();
+    await t.renderOnce();
+    expect([...glyph.fg.toInts()]).toEqual([0xa1, 0xb2, 0xc3, 255]);
+    expect(glyph.visible).toBe(true);
+    const esc = t.renderer.root.findDescendantById("tfm-esc-term") as any;
+    expect([...esc.backgroundColor.toInts()]).toEqual([0x10, 0x20, 0x30, 255]);
     fac.closeTerminalPane();
   });
 

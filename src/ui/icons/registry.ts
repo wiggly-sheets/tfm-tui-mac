@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { IconStyle } from "../../config/config-schema";
 import { swallow } from "../../app/log";
 
@@ -6,6 +9,15 @@ import { swallow } from "../../app/log";
 // Exported so ui-grid-rows' plan and ui-slots' probe share one predicate.
 // (lives here as a leaf constant; thumbs re-exports it at the barrel)
 export const THUMB_MAX_BYTES = 26214400;
+
+// --- disk cache plumbing (icons + thumbs) -----------------------------------
+// Shared tfm/<name> cache root + salted sha1 path. Salt/version stays with
+// each caller (icons include the renderer, thumbs do not); the mkdir ensure
+// also stays per-module (memoized vs logged-per-call).
+export const diskCacheDir = (name: string): string =>
+  path.join(process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), ".cache"), "tfm", name);
+export const diskCachePath = (name: string, salt: string, key: string): string =>
+  path.join(diskCacheDir(name), `${createHash("sha1").update(`${salt}:${key}`).digest("hex").slice(0, 20)}.png`);
 
 // --- embedded icon set ------------------------------------------------------
 

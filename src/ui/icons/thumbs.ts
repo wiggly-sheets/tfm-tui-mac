@@ -1,9 +1,6 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { createHash } from "node:crypto";
 import { atomicWriteFile } from "../../fs/fsutil";
 import { isDarwin } from "../../fs/darwin";
 import { resetVideoBin, videoBin } from "../../fs/videobin";
@@ -12,15 +9,13 @@ import { swallow } from "../../app/log";
 import { lruGet, lruSet, failedThumbs, FAILED_THUMBS_MAX, thumbCache } from "./raster-cache";
 import { renderRasterPng, renderQlmanagePng, hasQlmanage, pngFromProc, rasterLaneFor } from "./decoders";
 import { renderVectorPng } from "./svg-raster";
-import { svgRenderer } from "./registry";
+import { diskCacheDir, diskCachePath, svgRenderer } from "./registry";
 
 const THUMB_DISK_VER = "v4";
 const THUMB_CACHE_MAX = 200;
-const home = os.homedir();
 
-const thumbDiskDir = (): string => path.join(process.env.XDG_CACHE_HOME ?? path.join(home, ".cache"), "tfm", "thumbs");
-const thumbDiskPath = (key: string): string =>
-  path.join(thumbDiskDir(), `${createHash("sha1").update(`${THUMB_DISK_VER}:${key}`).digest("hex").slice(0, 20)}.png`);
+const thumbDiskDir = (): string => diskCacheDir("thumbs");
+const thumbDiskPath = (key: string): string => diskCachePath("thumbs", THUMB_DISK_VER, key);
 
 const ensureThumbDir = async (): Promise<void> => {
   try {

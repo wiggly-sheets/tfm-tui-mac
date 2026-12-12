@@ -243,7 +243,14 @@ describe("bulk rename widget", () => {
       await t.renderOnce();
       bulk.setValue("vacation");
       await t.renderOnce();
-      live = { ...colors, sidebarBg: "#101020", accentBg: "#303040", accent: "#ff0000", white: "#f0f0f0" };
+      live = {
+        ...colors,
+        sidebarBg: "#101020",
+        accentBg: "#303040",
+        accent: "#ff0000",
+        white: "#f0f0f0",
+        ansi1: "#b00020",
+      };
       bulk.repaint();
       await t.renderOnce();
       const hexInts = (hex: string): [number, number, number, number] => {
@@ -256,10 +263,30 @@ describe("bulk rename widget", () => {
       expect([...input.backgroundColor.toInts()]).toEqual(hexInts("#303040"));
       const title = t.renderer.root.findDescendantById("tfm-bulkrename-title") as any;
       expect([...title.fg.toInts()]).toEqual(hexInts("#ff0000"));
+      const esc = t.renderer.root.findDescendantById("tfm-bulkrename-esc") as any;
+      // the fake esc hint is a bare Text node, whose bg assignment passes
+      // through unparsed; a real Box parses it (toInts) like the panel above
+      expect(esc.backgroundColor?.toInts ? [...esc.backgroundColor.toInts()] : esc.backgroundColor).toEqual(
+        esc.backgroundColor?.toInts ? hexInts("#101020") : "#101020",
+      );
+      const cancelLabel = (t.renderer.root.findDescendantById("tfm-bulkrename-cancel") as any).getChildren()[0];
+      expect([...cancelLabel.fg.toInts()]).toEqual(hexInts("#f0f0f0"));
+      const okLabel = (t.renderer.root.findDescendantById("tfm-bulkrename-ok") as any).getChildren()[0];
+      expect([...okLabel.fg.toInts()]).toEqual(hexInts("#ff0000"));
       // value + preview survive (no rebuild of the input)
       const frame = t.captureCharFrame();
       expect(frame).toContain("vacation 1.jpg");
       expect(frame).toContain("Rename 2 items");
+      // the error is empty at flip time, yet its fg must still take the
+      // new ansi1 — otherwise the next invalid submit shows the message
+      // in the previous palette
+      const err = t.renderer.root.findDescendantById("tfm-bulkrename-error") as any;
+      expect([...err.fg.toInts()]).toEqual(hexInts("#b00020"));
+      bulk.setValue("");
+      bulk.handleKey({ name: "return" });
+      await t.renderOnce();
+      expect([...err.fg.toInts()]).toEqual(hexInts("#b00020"));
+      expect(t.captureCharFrame()).toContain("Name can't be empty");
     } finally {
       t.renderer.destroy();
     }

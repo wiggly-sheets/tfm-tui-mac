@@ -6,6 +6,7 @@ import { Box } from "@opentui/core";
 import { createTestRenderer } from "@opentui/core/testing";
 import { makeRetheme } from "./ui-retheme";
 import { makePick } from "./ui-pick";
+import { makePrompt } from "./ui-prompt";
 import { makeFloats } from "./floats";
 import { bumpHex } from "../config/color";
 import { ANSI16, TTY_DARK_THEME, TTY_LIGHT_THEME } from "./tty";
@@ -614,6 +615,16 @@ describe("rethemeChrome", () => {
     expect(node.backgroundColor).toBeTruthy();
   });
 
+  test("does not paint the prompt panel/input itself (the prompt owns its repaint)", () => {
+    const ctx = mkCtx();
+    const retheme = makeRetheme(ctx as any);
+    ctx.calls.setOnId.length = 0;
+    retheme.rethemeChrome();
+    const painted = new Map(ctx.calls.setOnId);
+    expect(painted.has("tfm-prompt-panel")).toBe(false);
+    expect(painted.has("tfm-prompt-input")).toBe(false);
+  });
+
   test("outline-partial repaints floats solid (fill, no border ring)", () => {
     // outline-partial = outline chrome + SOLID floats; pure outline keeps its
     // border-only floats. The repaint path must match the build path or a
@@ -734,6 +745,57 @@ describe("open-float repaints", () => {
       const ints = [...panel.backgroundColor.toInts()];
       expect(ints).toEqual([0x10, 0x10, 0x20, 255]);
       expect(floats.isOpen("pick")).toBe(true);
+    } finally {
+      t.renderer.destroy();
+    }
+  });
+
+  test("end-to-end: an open prompt still repaints via its own repaint after the duplicate chrome paint was removed", async () => {
+    const hexInts = (hex: string): [number, number, number, number] => {
+      const n = Number.parseInt(hex.slice(1), 16);
+      return [(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff, 255];
+    };
+    const t = await createTestRenderer({ width: 90, height: 24 });
+    try {
+      const floats = makeFloats();
+      const live: Record<string, string> = { ...defaultConfig.theme };
+      const prompt = makePrompt({
+        renderer: () => t.renderer,
+        byId: (id) => t.renderer.root.findDescendantById(id),
+        rootAdd: (n) => t.renderer.root.add(n as never),
+        stripSelectable: () => {},
+        escHintBtn: (id) => Box({ id, width: 3, height: 1 }),
+        drainIconQueue: () => {},
+        colors: () => live as any,
+        uiStyle: () => "solid",
+        floats,
+        setPointer: () => {},
+      });
+      const pending = prompt.open({ title: "Add plugin", okLabel: "Clone" });
+      await t.renderOnce();
+      expect(floats.isOpen("prompt")).toBe(true);
+      const ctx = mkCtx();
+      (ctx as any).colors = live;
+      (ctx as any).floatRepaints = [{ isOpen: () => prompt.isOpen(), repaint: () => prompt.repaint() }];
+      const retheme = makeRetheme(ctx as any);
+      const fresh = clone(defaultConfig);
+      fresh.theme.sidebarBg = "#101020";
+      fresh.theme.accentBg = "#303040";
+      fresh.theme.accent = "#123456";
+      fresh.theme.white = "#abcdef";
+      Object.assign(live, fresh.theme);
+      retheme.applyConfig(fresh);
+      await t.renderOnce();
+      const panel = t.renderer.root.findDescendantById("tfm-prompt-panel") as any;
+      expect([...panel.backgroundColor.toInts()]).toEqual(hexInts("#101020"));
+      const input = t.renderer.root.findDescendantById("tfm-prompt-input") as any;
+      expect([...input.backgroundColor.toInts()]).toEqual(hexInts("#303040"));
+      expect([...input.textColor.toInts()]).toEqual(hexInts("#abcdef"));
+      const title = t.renderer.root.findDescendantById("tfm-prompt-title") as any;
+      expect([...title.fg.toInts()]).toEqual(hexInts("#123456"));
+      expect(floats.isOpen("prompt")).toBe(true);
+      prompt.handleKey({ name: "escape" });
+      await expect(pending).resolves.toBeNull();
     } finally {
       t.renderer.destroy();
     }

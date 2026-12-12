@@ -7,6 +7,7 @@ import {
   floatSurface,
   iconTransparent,
   islandSurface,
+  repaintEscHint,
   rowSurface,
   sideInnerWidth,
   slotBg,
@@ -211,6 +212,85 @@ describe("applySurface", () => {
       },
     });
     expect(() => applySurface(hostile, { backgroundColor: "#000", border: true })).not.toThrow();
+  });
+});
+
+describe("repaintEscHint", () => {
+  const escTheme = { ...theme, sidebarBg: "#101020", sidebarFgMuted: "#a1a2a3" };
+  const kid = (id: string, extra: Record<string, unknown> = {}): any => ({ id, ...extra });
+
+  test("solid: rest surface + rest icon state (glyph fg, s0 visible, s1 hidden)", () => {
+    const glyph = kid("tfm-icon-0-g", { fg: "#oldold", visible: false });
+    const s0 = kid("tfm-icon-0-s0", { visible: false });
+    const s1 = kid("tfm-icon-0-s1", { visible: true });
+    const slot = kid("tfm-icon-0", { getChildren: () => [glyph, s0, s1] });
+    const esc = kid("tfm-pick-close", { backgroundColor: "#oldold", getChildren: () => [slot] });
+    repaintEscHint(
+      (id) => (id === "tfm-pick-close" ? (esc as unknown as MaybeNode) : null),
+      () => "solid",
+      escTheme,
+      "tfm-pick-close",
+    );
+    expect(esc.backgroundColor).toBe("#101020");
+    expect(glyph.fg).toBe("#a1a2a3");
+    expect(glyph.visible).toBe(false);
+    expect(s0.visible).toBe(true);
+    expect(s1.visible).toBe(false);
+  });
+
+  test("outline clears the rest fill; glyph-only slot shows the glyph in rest fg", () => {
+    const glyph = kid("tfm-icon-1-g", { fg: "#oldold", visible: false });
+    const slot = kid("tfm-icon-1", { getChildren: () => [glyph] });
+    const esc = kid("tfm-goto-esc", { backgroundColor: "#oldold", getChildren: () => [slot] });
+    repaintEscHint(
+      (id) => (id === "tfm-goto-esc" ? (esc as unknown as MaybeNode) : undefined),
+      "outline",
+      escTheme,
+      "tfm-goto-esc",
+    );
+    expect(esc.backgroundColor).toBe("transparent");
+    expect(esc.border).toBe(false);
+    expect(glyph.fg).toBe("#a1a2a3");
+    expect(glyph.visible).toBe(true);
+  });
+
+  test("chrome opts: solid fills sidebarBg, transparent force and outline clear it", () => {
+    const mk = () => {
+      const glyph = kid("tfm-icon-2-g", { fg: "#oldold", visible: false });
+      const slot = kid("tfm-icon-2", { getChildren: () => [glyph] });
+      return { glyph, esc: kid("tfm-esc-term", { backgroundColor: "#oldold", getChildren: () => [slot] }) };
+    };
+    const lookup = (esc: any) => () => esc as unknown as MaybeNode;
+
+    const solid = mk();
+    repaintEscHint(lookup(solid.esc), "solid", escTheme, "tfm-esc-term", { chrome: true });
+    expect(solid.esc.backgroundColor).toBe("#101020");
+    expect(solid.glyph.fg).toBe("#a1a2a3");
+    expect(solid.glyph.visible).toBe(true);
+
+    const forced = mk();
+    repaintEscHint(lookup(forced.esc), "solid", escTheme, "tfm-esc-term", {
+      chrome: true,
+      transparentForce: true,
+    });
+    expect(forced.esc.backgroundColor).toBe("transparent");
+    expect(forced.glyph.fg).toBe("#a1a2a3");
+
+    const outline = mk();
+    repaintEscHint(lookup(outline.esc), "outline-partial", escTheme, "tfm-esc-term", { chrome: true });
+    expect(outline.esc.backgroundColor).toBe("transparent");
+  });
+
+  test("missing esc node is a no-op", () => {
+    expect(() => repaintEscHint(() => null, "solid", escTheme, "tfm-nope-esc")).not.toThrow();
+    expect(() =>
+      repaintEscHint(
+        () => undefined,
+        () => "solid",
+        escTheme,
+        "tfm-nope-esc",
+      ),
+    ).not.toThrow();
   });
 });
 

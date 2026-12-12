@@ -14,7 +14,7 @@
 //   - input fields keep their fill in all modes (InputRenderable extends
 //     TextareaRenderable and has no border support)
 import type { IconMode, Theme, TransparentBgMode, UiStyle } from "../config/config-schema";
-import type { MaybeNode } from "../lib/node-like";
+import type { MaybeNode, NodeLike } from "../lib/node-like";
 import { intToHex, shadeHex } from "../config/color";
 
 export type { UiStyle };
@@ -229,4 +229,72 @@ export const applySurface = (node: MaybeNode, opts: SurfaceOpts): void => {
       node.borderColor = opts.borderColor;
     } catch {}
   }
+};
+
+// Theme-switch repaint for an esc-hint (ui-slots escHintBtn): the
+// wrapper's rest surface plus its icon slot's rest state, recomputed from
+// the live palette exactly as mount baked them (btnSurface rest over
+// sidebarBg; icon states [muted-on-sidebarBg rest, white-on-hoverBg]). Raster
+// images re-drain through the slot's statesFactory on a theme reset; this
+// covers the wrapper, the glyph fallback fg, and rest visibility now
+// (buttons back to rest, like the conflict repaint). A missing node is a
+// no-op.
+//
+// opts.chrome selects the terminal header's surface semantics instead of
+// the float one: solid paints sidebarBg, outline variants and
+// transparent-bg force paint nothing (the terminal shows through) — the
+// same rule syncTerminalTheme applies to tfm-esc-term. Float callers pass
+// no opts and keep the legacy btnSurface repaint (no transparentForce),
+// the prompt precedent.
+export type RepaintEscHintOpts = {
+  chrome?: boolean;
+  transparentForce?: boolean;
+};
+
+export const repaintEscHint = (
+  byId: (id: string) => MaybeNode,
+  uiStyle: UiStyle | (() => UiStyle),
+  c: Theme,
+  id: string,
+  opts?: RepaintEscHintOpts,
+): void => {
+  try {
+    const esc = byId(id);
+    if (!esc) return;
+    const style = typeof uiStyle === "function" ? uiStyle() : uiStyle;
+    applySurface(
+      esc,
+      opts?.chrome
+        ? style === "solid" && !opts.transparentForce
+          ? { backgroundColor: c.sidebarBg }
+          : {}
+        : btnSurface(style, c, false, c.sidebarBg, opts?.transparentForce ? "force" : undefined),
+    );
+    const descendants: NodeLike[] = [];
+    const walk = (node: MaybeNode, depth: number): void => {
+      if (!node || depth > 3) return;
+      let kids: NodeLike[] = [];
+      try {
+        kids = node.getChildren?.() ?? [];
+      } catch {
+        return;
+      }
+      for (const kid of kids) {
+        descendants.push(kid);
+        walk(kid, depth + 1);
+      }
+    };
+    walk(esc, 0);
+    const stateImgs = descendants.filter((k) => typeof k.id === "string" && /-s\d+$/.test(k.id));
+    for (const kid of descendants) {
+      try {
+        if (typeof kid.id === "string" && kid.id.endsWith("-g")) {
+          kid.fg = c.sidebarFgMuted;
+          kid.visible = stateImgs.length === 0;
+        } else if (typeof kid.id === "string" && /-s\d+$/.test(kid.id)) {
+          kid.visible = kid.id.endsWith("-s0");
+        }
+      } catch {}
+    }
+  } catch {}
 };

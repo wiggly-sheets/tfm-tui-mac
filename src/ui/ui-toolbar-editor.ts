@@ -83,6 +83,10 @@ export type ToolbarEditor = {
   /** palette index under the keyboard cursor, -1 when the cursor is on the strip */
   paletteIndex(): number;
   handleKey(ev: KeyLike): boolean;
+  /** palette drawer open? (theme-switch repaint gate in wiring/settings) */
+  isOpen(): boolean;
+  /** theme-switch repaint of the open palette (surface + header + chips) */
+  repaint(): void;
   // --- mouse surface (called by the strip) ---
   itemDragStart(index: number): void;
   dragMove(x: number, y: number): void;
@@ -210,6 +214,7 @@ export const makeToolbarEditor = (ctx: ToolbarEditorCtx): ToolbarEditor => {
           },
           Box(
             {
+              id: `${PALETTE_ID}-header`,
               width: "100%",
               height: 1,
               flexDirection: "row",
@@ -217,7 +222,7 @@ export const makeToolbarEditor = (ctx: ToolbarEditorCtx): ToolbarEditor => {
               paddingRight: 1,
               backgroundColor: c.sidebarBg,
             },
-            Text({ content: "Toolbar items", fg: c.accent }),
+            Text({ id: `${PALETTE_ID}-title`, content: "Toolbar items", fg: c.accent }),
           ),
           Box(
             { id: PALETTE_LIST_ID, width: "100%", flexDirection: "column" },
@@ -240,6 +245,24 @@ export const makeToolbarEditor = (ctx: ToolbarEditorCtx): ToolbarEditor => {
   const openPalette = (): void => {
     if (paletteOpen) return;
     panel.open();
+  };
+
+  // theme-switch repaint while the palette is open: panel surface via the
+  // factory, then header + chips from the live palette. Chips rebuild only
+  // outside a drag (a rebuild mid-gesture would destroy the drag capture).
+  const repaintPalette = (): void => {
+    panel.repaint(() => {
+      const c = ctx.colors();
+      try {
+        const header = ctx.byId(`${PALETTE_ID}-header`);
+        if (header) header.backgroundColor = c.sidebarBg;
+      } catch {}
+      try {
+        const title = ctx.byId(`${PALETTE_ID}-title`);
+        if (title) title.fg = c.accent;
+      } catch {}
+      if (!toolbarDrag.active) renderPalette();
+    });
   };
 
   // --- drag helpers ---------------------------------------------------------
@@ -420,6 +443,8 @@ export const makeToolbarEditor = (ctx: ToolbarEditorCtx): ToolbarEditor => {
 
   return {
     isActive: () => active,
+    isOpen: (): boolean => panel.isOpen(),
+    repaint: repaintPalette,
     toggle: () => (active ? exit() : enter()),
     enter,
     exit,

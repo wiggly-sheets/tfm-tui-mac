@@ -389,6 +389,7 @@ export const makeProps = (ctx: PropsCtx) => {
         uiStyle: ctx.uiStyle,
         colors: () => colors,
         makeIconSlot: ctx.makeIconSlot,
+        setPointer: ctx.setPointer,
       },
       { panel, targetPath, st, isDirTarget, row },
     );

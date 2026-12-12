@@ -13,11 +13,11 @@ import type { Theme } from "../config/config";
 import { makeFloatPanel } from "./float-panel";
 import { openModalScrim } from "./ui-dialogs";
 import type { UiStyle } from "../config/config-schema";
-import type { Floats } from "./floats";
+import { FLOAT_Z, type Floats } from "./floats";
 import type { MaybeNode } from "../lib/node-like";
 import type { PointerStyle } from "../lib/pointer";
 import { textButton, type SlotElement } from "./ui-slots";
-import { fit } from "./style";
+import { applySurface, btnSurface, fit } from "./style";
 
 type PromptCtx = {
   renderer(): CliRenderer;
@@ -101,10 +101,11 @@ export const makePrompt = (ctx: PromptCtx) => {
           textButton({ id, label, fg, onPick, setPointer: ctx.setPointer });
         openModalScrim(
           { rootAdd: ctx.rootAdd, stripSelectable: ctx.stripSelectable, uiStyle: ctx.uiStyle, colors: ctx.colors },
-          { id: "tfm-prompt", zIndex: 3750, panelWidth: PANEL_W, onClose: () => cancel() },
+          { id: "tfm-prompt", zIndex: FLOAT_Z.prompt, panelWidth: PANEL_W, onClose: () => cancel() },
           Box(
             { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, paddingRight: 1 },
             Text({
+              id: "tfm-prompt-title",
               content: fit(opts.title, PANEL_W - 8),
               fg: c.accent,
             }),
@@ -211,11 +212,51 @@ export const makePrompt = (ctx: PromptCtx) => {
     return true;
   };
 
+  // theme-switch repaint while open: panel surface via the factory, then
+  // title/input/mask/buttons/esc-hint from the live palette. No rebuild —
+  // the pending promise, typed value and focus survive.
+  const repaint = (): void => {
+    panel.repaint(() => {
+      const c = ctx.colors();
+      try {
+        const title = ctx.byId("tfm-prompt-title");
+        if (title) title.fg = c.accent;
+      } catch {}
+      try {
+        const input = ctx.byId("tfm-prompt-input");
+        if (input) {
+          input.backgroundColor = c.accentBg;
+          input.focusedBackgroundColor = c.accentBg;
+          input.textColor = c.white;
+        }
+      } catch {}
+      // password mask (empty -> muted placeholder, typed secret -> white)
+      paintMask();
+      // button labels carry baked fg (no ids on the inner Text) — repaint
+      // like conflict/yes-no; the buttons are pointer-only (no baked surface)
+      for (const [id, fg] of [
+        ["tfm-prompt-cancel", c.white],
+        ["tfm-prompt-ok", c.accent],
+      ] as const) {
+        try {
+          const label = ctx.byId(id)?.getChildren?.()?.[0];
+          if (label) label.fg = fg;
+        } catch {}
+      }
+      // esc-hint rest surface (its hover paint already reads live colors)
+      try {
+        const esc = ctx.byId("tfm-prompt-esc");
+        if (esc) applySurface(esc, btnSurface(ctx.uiStyle(), c, false, c.sidebarBg));
+      } catch {}
+    });
+  };
+
   return {
     open,
     close,
     handleKey,
     isOpen: (): boolean => panel.isOpen(),
+    repaint,
     // test seam: drive the value without Input events
     setValue: (v: string): void => {
       if (passwordMode) {

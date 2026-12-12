@@ -7,13 +7,13 @@
 // Widget-extraction seam (see ui-dialogs.ts): all live deps arrive via ctx. ---
 
 import { Box, type CliRenderer, Input, Text } from "@opentui/core";
-import { applySurface, floatSurface } from "./style";
+import { applySurface, floatSurface, repaintEscHint } from "./style";
 import { makeFloatPanel } from "./float-panel";
 import { openModalScrim } from "./ui-dialogs";
 import { advanceCursor, invokeIsolated } from "../lib/uiutil";
 import type { Theme } from "../config/config";
 import type { UiStyle } from "../config/config-schema";
-import type { Floats } from "./floats";
+import { FLOAT_Z, type Floats } from "./floats";
 import type { MaybeNode } from "../lib/node-like";
 import type { PointerStyle } from "../lib/pointer";
 import type { SlotElement } from "./ui-slots";
@@ -117,7 +117,7 @@ export const makePick = (ctx: PickCtx) => {
         maxRows = pickRows(ctx.renderer().terminalHeight);
         openModalScrim(
           { rootAdd: ctx.rootAdd, stripSelectable: ctx.stripSelectable, uiStyle: ctx.uiStyle, colors: ctx.colors },
-          { id: "tfm-pick", zIndex: 3700, panelWidth: panelW, onClose: () => close() },
+          { id: "tfm-pick", zIndex: FLOAT_Z.pick, panelWidth: panelW, onClose: () => close() },
           Box(
             { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, paddingRight: 1 },
             Text({ id: "tfm-pick-title", content: title, fg: colors.accent }),
@@ -254,6 +254,9 @@ export const makePick = (ctx: PickCtx) => {
     try {
       const title = ctx.byId("tfm-pick-title");
       if (title) title.fg = c.accent;
+    } catch {}
+    try {
+      repaintEscHint(ctx.byId, ctx.uiStyle, c, "tfm-pick-close");
     } catch {}
     try {
       renderList();

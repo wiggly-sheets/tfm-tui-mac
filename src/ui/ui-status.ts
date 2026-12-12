@@ -10,7 +10,7 @@ type StatusCtx = {
   setText(id: string, s: string): void;
   // node existence probe: setStatusMsg must no-op when the bar node is absent
   // (rebuilds kill it constantly), like every other chrome write
-  node?: (id: string) => unknown;
+  node(id: string): unknown;
   refresh(): void;
   resetDelayMs?: number;
   // injectable clock (tests use a virtual one); defaults to real timers
@@ -43,11 +43,8 @@ export const makeStatus = (ctx: StatusCtx) => {
   const setStatusMsg = (text: string): void => {
     // guard on the node: the bar is rebuilt on every renderAll, so a status
     // write can arrive before it exists (or after a rename) and must no-op
-    // like every other chrome write. Fakes without a node probe fall back to
-    // the unguarded write (they own their own nodes).
-    if (ctx.node) {
-      if (!ctx.node(STATUS_LABEL_ID)) return;
-    }
+    // like every other chrome write.
+    if (!ctx.node(STATUS_LABEL_ID)) return;
     state = { phase: "transient", text };
     ctx.setText(STATUS_LABEL_ID, text);
     clearStatusMsg();

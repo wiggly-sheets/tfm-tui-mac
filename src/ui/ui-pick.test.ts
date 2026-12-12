@@ -286,6 +286,8 @@ describe("pick widget", () => {
       expect([...input.backgroundColor.toInts()]).toEqual(hexInts("#303040"));
       const row = t.renderer.root.findDescendantById("tfm-pick-row-0") as any;
       expect([...row.backgroundColor.toInts()]).toEqual(hexInts("#303040"));
+      const esc = t.renderer.root.findDescendantById("tfm-pick-close") as any;
+      expect([...esc.backgroundColor.toInts()]).toEqual(hexInts("#101020"));
       // filter + content survive the repaint (no rebuild of the input)
       const frame = t.captureCharFrame();
       expect(frame).toContain("quit tfm");

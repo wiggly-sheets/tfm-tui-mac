@@ -240,4 +240,34 @@ describe("makeToolbarEditor", () => {
     h.editor.exit();
     h.t.renderer.destroy();
   });
+
+  test("repaint() repaints the open palette with live colors; closed is a no-op", async () => {
+    const h = await harness({ toolbar: ["back"] });
+    const saved = { accent: COLORS.accent, sidebarBg: COLORS.sidebarBg, sidebarFg: COLORS.sidebarFg };
+    try {
+      expect(h.editor.isOpen()).toBe(false);
+      expect(() => h.editor.repaint()).not.toThrow();
+      h.editor.enter();
+      await h.t.renderOnce();
+      expect(h.editor.isOpen()).toBe(true);
+      COLORS.accent = "#123456";
+      COLORS.sidebarBg = "#101020";
+      COLORS.sidebarFg = "#fedcba";
+      h.editor.repaint();
+      await h.t.renderOnce();
+      const title = h.node(`${PALETTE_ID}-title`);
+      expect([...title.fg.toInts()]).toEqual([0x12, 0x34, 0x56, 255]);
+      const panel = h.node(PALETTE_ID);
+      expect([...panel.backgroundColor.toInts()]).toEqual([0x10, 0x10, 0x20, 255]);
+      // chips rebuilt from the live palette: the "up" chip label follows
+      const chip = h.node(`${PALETTE_ID}-up`);
+      const label = chip.getChildren()[1];
+      expect([...label.fg.toInts()]).toEqual([0xfe, 0xdc, 0xba, 255]);
+      h.editor.exit();
+      expect(h.editor.isOpen()).toBe(false);
+    } finally {
+      Object.assign(COLORS, saved);
+      h.t.renderer.destroy();
+    }
+  });
 });

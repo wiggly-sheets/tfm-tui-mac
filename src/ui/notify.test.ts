@@ -48,6 +48,7 @@ const makeFake = (opts?: { durationMs?: number }) => {
     ansi2: () => "#7fd88f",
     durationMs: () => opts?.durationMs ?? 25,
     now: () => fakeNow,
+    sched: globalThis,
   };
   return {
     ctx,
@@ -257,6 +258,8 @@ describe("notify stacking (real renderer)", () => {
         accentBg: () => "#1a1b26",
         white: () => "#ffffff",
         sidebarFgMuted: () => "#666666",
+        ansi1: () => "#e06c75",
+        ansi2: () => "#7fd88f",
         makeIconSlot: (name: string) =>
           ({
             el: Box({ id: `tfm-icon-test-${name}`, width: 2, height: 1 }, Text({ content: name })),
@@ -266,6 +269,7 @@ describe("notify stacking (real renderer)", () => {
         drainIconQueue: () => {},
         stripSelectable: () => {},
         durationMs: () => 10000,
+        sched: globalThis,
       });
       // the slide-in (180ms) is timer work: run it on the fake clock, then
       // paint the settled frame once
@@ -318,6 +322,8 @@ describe("notify stacking (real renderer)", () => {
         accentBg: () => "#1a1b26",
         white: () => "#ffffff",
         sidebarFgMuted: () => "#666666",
+        ansi1: () => "#e06c75",
+        ansi2: () => "#7fd88f",
         makeIconSlot: (name: string) =>
           ({
             el: Box({ id: `tfm-icon-test-${name}`, width: 2, height: 1 }, Text({ content: name })),
@@ -327,6 +333,7 @@ describe("notify stacking (real renderer)", () => {
         drainIconQueue: () => {},
         stripSelectable: () => {},
         durationMs: () => 10000,
+        sched: globalThis,
       });
       const colors = () => ({ white: "#ffffff", accentBg: "#1a1b26", hoverBg: "#2a2b36" }) as any;
       const progress = makeProgress({

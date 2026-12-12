@@ -6,7 +6,7 @@
 
 import { Box, type CliRenderer, Input, type MouseEvent, Text } from "@opentui/core";
 import path from "node:path";
-import { applySurface, btnSurface, fit, floatSurface } from "./style";
+import { applySurface, btnSurface, fit, floatSurface, repaintEscHint } from "./style";
 import { makeFloatPanel } from "./float-panel";
 import { openModalScrim } from "./ui-dialogs";
 import { bulkRenameNames, planBulkRename, type BulkRenamePair, type BulkRenameStyle } from "../fs/bulk-rename";
@@ -56,7 +56,14 @@ export const makeBulkRename = (ctx: BulkRenameCtx) => {
 
   const setError = (msg: string): void => {
     const el = ctx.byId("tfm-bulkrename-error");
-    if (el) el.content = msg || EMPTY_ERROR;
+    if (el) {
+      el.content = msg || EMPTY_ERROR;
+      // paint the live ansi1 every time: an empty error skipped the theme
+      // repaint's fg, so a later invalid submit showed the old palette
+      try {
+        el.fg = ctx.colors().ansi1;
+      } catch {}
+    }
   };
 
   const renderPreview = (): void => {
@@ -293,8 +300,24 @@ export const makeBulkRename = (ctx: BulkRenameCtx) => {
       } catch {}
     }
     try {
+      // unconditional: an empty error must still pick up the new ansi1, or
+      // the next invalid submit paints its message in the old palette
       const err = ctx.byId("tfm-bulkrename-error");
-      if (err && err.content !== EMPTY_ERROR) err.fg = c.ansi1;
+      if (err) err.fg = c.ansi1;
+    } catch {}
+    // button labels carry baked fg (no ids on the inner Text) — repaint
+    // like prompt; the buttons are pointer-only (no baked surface)
+    for (const [id, fg] of [
+      ["tfm-bulkrename-cancel", c.white],
+      ["tfm-bulkrename-ok", c.accent],
+    ] as const) {
+      try {
+        const label = ctx.byId(id)?.getChildren?.()?.[0];
+        if (label) label.fg = fg;
+      } catch {}
+    }
+    try {
+      repaintEscHint(ctx.byId, ctx.uiStyle, c, "tfm-bulkrename-esc");
     } catch {}
     try {
       repaintStyles();

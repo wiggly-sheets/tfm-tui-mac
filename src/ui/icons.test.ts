@@ -4,6 +4,7 @@ import { inflateSync } from "node:zlib";
 import os from "node:os";
 import path from "node:path";
 import { glyphFor } from "./glyphs";
+import { diskCacheDir, diskCachePath } from "./icons/registry";
 import { resetVideoBin, videoBin } from "../fs/videobin";
 import {
   OUTLINE_ICONS,
@@ -77,6 +78,17 @@ afterAll(() => {
   if (REAL_CACHE_HOME === undefined) delete process.env.XDG_CACHE_HOME;
   else process.env.XDG_CACHE_HOME = REAL_CACHE_HOME;
   rmSync(CACHE_SANDBOX, { recursive: true, force: true });
+});
+
+test("disk cache helpers keep pre-refactor paths byte-identical", () => {
+  expect(diskCacheDir("icons")).toBe(path.join(CACHE_SANDBOX, "tfm", "icons"));
+  expect(diskCacheDir("thumbs")).toBe(path.join(CACHE_SANDBOX, "tfm", "thumbs"));
+  expect(diskCachePath("icons", "v5:inproc", "folder:#fff:#000:32x32|src1")).toBe(
+    path.join(CACHE_SANDBOX, "tfm", "icons", "99591ef3360bb8f81861.png"),
+  );
+  expect(diskCachePath("thumbs", "v4", "thumbkey")).toBe(
+    path.join(CACHE_SANDBOX, "tfm", "thumbs", "509f7fdf4df61cae9749.png"),
+  );
 });
 
 describe("icons", () => {

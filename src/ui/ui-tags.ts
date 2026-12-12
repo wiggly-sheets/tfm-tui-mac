@@ -18,9 +18,32 @@ import type { PointerStyle } from "../lib/pointer";
 
 const execFileP = promisify(execFile);
 
+// reserves the error row's height while empty (same trick as ui-bulk-rename)
+const EMPTY_TAG_ERROR = "\u00A0";
+
+// Mount generation shared across mounts: only the latest Properties
+// dialog's tag section may write UI. A completion captured by an earlier
+// mount (the dialog closed and reopened, e.g. a theme repaint) must not
+// write into the rebuilt dialog's live host, which byId resolves to the
+// NEW mount's nodes.
+let activeTagsMount = 0;
+
 export const TAG_LIST_ID = "tfm-props-tags-list";
 export const TAG_INPUT_ID = "tfm-props-tags-input";
 export const TAG_ADD_ID = "tfm-props-tags-add";
+export const TAG_ERROR_ID = "tfm-props-tags-error";
+
+// injectable seams for the tag write/read + starred registry, so tests pin
+// failure honesty headless (no real `tag` CLI, no real starred.list writes).
+// Production callers pass nothing and get the live defaults.
+export type TagsDeps = {
+  which?: (bin: string) => string | null;
+  exec?: (bin: string, args: string[]) => Promise<unknown>;
+  run?: (bin: string, args: string[]) => Promise<{ stdout?: unknown }>;
+  platform?: string;
+  starredAdd?: (p: string) => void;
+  starredRemove?: (p: string) => void;
+};
 
 export type TagsCtx = {
   byId(id: string): MaybeNode;
@@ -30,31 +53,44 @@ export type TagsCtx = {
   setPointer(style: PointerStyle): void;
 };
 
-const read = (p: string): Promise<string[]> =>
-  readFinderTags({ run: (bin, args) => execFileP(bin, args, { timeout: 10_000 }) }, p);
-
-const write = (argvs: string[][]): boolean =>
-  writeFinderTags(
-    {
-      which: (bin) => Bun.which(bin),
-      exec: (bin, args) => execFileP(bin, args, { timeout: 10_000 }).catch(() => {}),
-    },
-    argvs,
-  );
-
 // one section per open Properties dialog; `paths` is the selection the edits
 // apply to (single file or the whole multi-selection).
-export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[]): void => {
-  if (!isDarwin() || !paths.length) return;
+export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[], deps: TagsDeps = {}): void => {
+  const which = deps.which ?? ((bin: string) => Bun.which(bin));
+  // NO .catch(() => {}) here: a rejected exec must reach writeFinderTags so
+  // a failed write reports failure instead of a false success.
+  const exec = deps.exec ?? ((bin: string, args: string[]) => execFileP(bin, args, { timeout: 10_000 }));
+  const run = deps.run ?? ((bin: string, args: string[]) => execFileP(bin, args, { timeout: 10_000 }));
+  const starredAdd = deps.starredAdd ?? starredRegistryAdd;
+  const starredRemove = deps.starredRemove ?? starredRegistryRemove;
+  if (!isDarwin(deps.platform) || !paths.length) return;
+  const mountGen = ++activeTagsMount;
+  const isLive = (): boolean => mountGen === activeTagsMount;
   const colors = ctx.colors();
+
+  const read = (p: string): Promise<string[]> => readFinderTags({ run, platform: deps.platform }, p);
+  const write = (argvs: string[][]): Promise<boolean> =>
+    writeFinderTags({ which, exec, platform: deps.platform }, argvs);
 
   // union across the selection; a single file is just its own tags
   let tags: string[] = [];
 
+  // Successful intended edits not yet reflected by an applied read, in
+  // order. Async reads merge this (the live array at completion time) so
+  // a tag typed before the initial read resolves keeps its row, and a
+  // removal stays removed.
+  const intended: Array<{ op: "add" | "remove"; tag: string }> = [];
+  // Read generation: each read (initial, post-write syncs) takes the next
+  // number when it STARTS. A completion older than an already-applied
+  // read is stale and drops, so a slow initial read cannot regress a
+  // list a newer sync already corrected.
+  let readSeq = 0;
+  let appliedReadGen = 0;
+
   panel.add(Box({ width: "100%", height: 1, paddingLeft: 1 }, Text({ content: " tags", fg: colors.sidebarFgMuted })));
   // without the CLI the binary-plist attribute can't be written at all (see
   // writeFinderTags) — say so instead of letting edits no-op silently
-  if (!Bun.which("tag")) {
+  if (!which("tag")) {
     panel.add(
       Text({
         content: " tag CLI not installed (brew install tag) — edits are disabled",
@@ -65,14 +101,31 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[])
   const list = Box({ id: TAG_LIST_ID, width: "100%", flexDirection: "column" });
   panel.add(list);
 
+  // write-failure surface: populated only when a `tag` CLI exec fails, so a
+  // diverged edit is visible instead of silently claimed as written
+  const errorNode = Text({ id: TAG_ERROR_ID, content: EMPTY_TAG_ERROR, fg: colors.ansi1 });
+  panel.add(errorNode);
+  const setError = (msg: string): void => {
+    if (!isLive()) return;
+    try {
+      // live node via byId (same unmaterialized-handle trap as renderList)
+      const el = ctx.byId(TAG_ERROR_ID) ?? (errorNode as unknown as NodeLike);
+      if (!el.isDestroyed) el.content = msg || EMPTY_TAG_ERROR;
+    } catch {}
+  };
+
   const renderList = (): void => {
-    // the async mdls read may land after the dialog closed — a reaped node
-    // would throw on add
-    if (list.isDestroyed) return;
-    destroyChildren(list);
+    if (!isLive()) return;
+    // add rows to the LIVE list node (byId), not the creation-time handle:
+    // an unmaterialized handle records adds as pending calls that never
+    // replay, and its isDestroyed reads as a truthy method. The async mdls
+    // read may land after the dialog closed — a reaped node would throw on add
+    const host = ctx.byId(TAG_LIST_ID) ?? list;
+    if (host.isDestroyed) return;
+    destroyChildren(host);
     tags.forEach((tag, i) => {
       const rowId = `tfm-props-tag-${i}`;
-      list.add(
+      host.add(
         Box(
           {
             id: rowId,
@@ -85,7 +138,7 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[])
               try {
                 ev.stopPropagation?.();
               } catch {}
-              removeTag(tag);
+              void removeTag(tag);
             },
             ...hoverEvents(
               (on) =>
@@ -103,48 +156,84 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[])
     });
   };
 
-  // re-read mdls after a write and merge the user's intended change in, so the
-  // displayed list is accurate even when Spotlight lags the index. Optimistic
-  // update stays as the immediate feedback; the re-read only corrects drift.
-  const syncAfterWrite = (changes: Array<{ op: "add" | "remove"; tag: string }>): void => {
+  // One mdls read applying through the generation guard: drops when
+  // this mount was superseded (dialog reopened) or when a newer read
+  // already applied. The fresh disk union merges every intended edit
+  // still pending, so the displayed list is accurate even when Spotlight
+  // lags the index; the optimistic update stays the immediate feedback.
+  const startRead = (): void => {
+    const gen = ++readSeq;
     void Promise.all(paths.map(read)).then((lists) => {
+      if (!isLive() || gen < appliedReadGen) return;
+      appliedReadGen = gen;
       const seen = new Set<string>();
       for (const l of lists) for (const t of l) seen.add(t);
-      tags = mergeTagChange([...seen], changes);
+      // prune intended edits this fresh read already reflects (Spotlight
+      // caught up); lagging ones stay pending for the next read
+      for (let i = intended.length - 1; i >= 0; i--) {
+        const c = intended[i];
+        if (c && (c.op === "add" ? seen.has(c.tag) : !seen.has(c.tag))) intended.splice(i, 1);
+      }
+      tags = mergeTagChange([...seen], intended);
       renderList();
     });
   };
 
-  const removeTag = (tag: string): void => {
-    // CLI absent: the write is a no-op, so neither the optimistic list nor the
-    // mdls merge may claim the removal happened
-    if (!write(paths.map((p) => tagRemoveArgs(tag, p)))) {
+  const syncAfterWrite = (): void => startRead();
+
+  const removeTag = async (tag: string): Promise<void> => {
+    // CLI absent: the static text above already says edits are disabled, so
+    // neither the optimistic list nor the mdls merge may claim the removal
+    if (!which("tag")) {
       renderList();
       return;
     }
+    // only a write that actually landed may move the list/registry: on
+    // failure both stay untouched and the panel says the edit did not land
+    const ok = await write(paths.map((p) => tagRemoveArgs(tag, p)));
+    // a superseded mount must not touch the rebuilt dialog (list, error,
+    // starred registry) — its write already landed on disk, but the new
+    // mount reads disk for itself
+    if (!isLive()) return;
+    if (!ok) {
+      setError(` tag write failed \u2014 "${tag}" unchanged`);
+      renderList();
+      return;
+    }
+    setError("");
+    intended.push({ op: "remove", tag });
     tags = tags.filter((t) => t !== tag);
     renderList();
     // the starred registry IS the Starred Finder tag on macOS (see
     // syncStarTag): removing the tag must also leave the Starred view
-    if (tag === "Starred") for (const p of paths) starredRegistryRemove(p);
-    syncAfterWrite([{ op: "remove", tag }]);
+    if (tag === "Starred") for (const p of paths) starredRemove(p);
+    syncAfterWrite();
   };
 
-  const addTag = (raw: string): void => {
+  const addTag = async (raw: string): Promise<void> => {
     const tag = raw.trim();
     if (!tag) return;
-    if (!write(paths.map((p) => tagAddArgs(tag, p)))) {
+    if (!which("tag")) {
       renderList();
       return;
     }
+    const ok = await write(paths.map((p) => tagAddArgs(tag, p)));
+    if (!isLive()) return;
+    if (!ok) {
+      setError(` tag write failed \u2014 "${tag}" unchanged`);
+      renderList();
+      return;
+    }
+    setError("");
+    intended.push({ op: "add", tag });
     if (!tags.includes(tag)) tags = [...tags, tag].sort((a, b) => a.localeCompare(b));
-    if (tag === "Starred") for (const p of paths) starredRegistryAdd(p);
+    if (tag === "Starred") for (const p of paths) starredAdd(p);
     try {
       const input = ctx.byId(TAG_INPUT_ID);
       if (input) input.value = "";
     } catch {}
     renderList();
-    syncAfterWrite([{ op: "add", tag }]);
+    syncAfterWrite();
   };
 
   const inputEl = Input({
@@ -161,7 +250,7 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[])
   const prevKey = inputNode.handleKeyPress?.bind(inputNode);
   inputNode.handleKeyPress = (key: KeyEvent) => {
     if (key?.name === "return") {
-      addTag(String(ctx.byId(TAG_INPUT_ID)?.value ?? ""));
+      void addTag(String(ctx.byId(TAG_INPUT_ID)?.value ?? ""));
       return true;
     }
     return prevKey ? prevKey(key) : false;
@@ -178,7 +267,7 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[])
         try {
           ev.stopPropagation?.();
         } catch {}
-        addTag(String(ctx.byId(TAG_INPUT_ID)?.value ?? ""));
+        void addTag(String(ctx.byId(TAG_INPUT_ID)?.value ?? ""));
       },
       ...hoverEvents(
         (on) =>
@@ -197,10 +286,5 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[])
   );
 
   renderList();
-  void Promise.all(paths.map(read)).then((lists) => {
-    const seen = new Set<string>();
-    for (const l of lists) for (const t of l) seen.add(t);
-    tags = [...seen].sort((a, b) => a.localeCompare(b));
-    renderList();
-  });
+  startRead();
 };

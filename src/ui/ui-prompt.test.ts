@@ -192,4 +192,61 @@ describe("prompt widget", () => {
       t.renderer.destroy();
     }
   });
+
+  test("repaint() repaints title, input, buttons and mask with live colors; closed repaint is a no-op", async () => {
+    const t: TestRendererSetup = await createTestRenderer({ width: 90, height: 24 });
+    try {
+      const floats = makeFloats();
+      let live: Theme = { ...colors };
+      const p = makePrompt({
+        renderer: () => t.renderer,
+        byId: (id: string) => t.renderer.root.findDescendantById(id),
+        rootAdd: (n: unknown) => t.renderer.root.add(n as never),
+        stripSelectable: () => {},
+        escHintBtn: (id: string) => Box({ id, width: 3, height: 1 }),
+        drainIconQueue: () => {},
+        colors: () => live,
+        uiStyle: () => "solid",
+        floats,
+        setPointer: () => {},
+      });
+      const hexInts = (hex: string): [number, number, number, number] => {
+        const n = Number.parseInt(hex.slice(1), 16);
+        return [(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff, 255];
+      };
+      expect(() => p.repaint()).not.toThrow(); // closed: no-op
+      const pending = p.open({ title: "Add plugin", okLabel: "Clone" });
+      await t.renderOnce();
+      live = { ...live, accent: "#123456", accentBg: "#654321", white: "#abcdef", sidebarBg: "#101020" };
+      p.repaint();
+      await t.renderOnce();
+      const title = t.renderer.root.findDescendantById("tfm-prompt-title") as any;
+      expect([...title.fg.toInts()]).toEqual(hexInts("#123456"));
+      const input = t.renderer.root.findDescendantById("tfm-prompt-input") as any;
+      expect([...input.backgroundColor.toInts()]).toEqual(hexInts("#654321"));
+      expect([...input.textColor.toInts()]).toEqual(hexInts("#abcdef"));
+      const cancelLabel = (t.renderer.root.findDescendantById("tfm-prompt-cancel") as any).getChildren()[0];
+      expect([...cancelLabel.fg.toInts()]).toEqual(hexInts("#abcdef"));
+      const okLabelNode = (t.renderer.root.findDescendantById("tfm-prompt-ok") as any).getChildren()[0];
+      expect([...okLabelNode.fg.toInts()]).toEqual(hexInts("#123456"));
+      const panel = t.renderer.root.findDescendantById("tfm-prompt-panel") as any;
+      expect([...panel.backgroundColor.toInts()]).toEqual(hexInts("#101020"));
+      const esc = t.renderer.root.findDescendantById("tfm-prompt-esc") as any;
+      expect([...esc.backgroundColor.toInts()]).toEqual(hexInts("#101020"));
+      p.handleKey({ name: "escape" });
+      await expect(pending).resolves.toBeNull();
+      // password mask follows the live palette too (typed secret -> white)
+      const pending2 = p.open({ title: "Password", okLabel: "OK", password: true });
+      await t.renderOnce();
+      p.handleKey({ name: "p", sequence: "p" });
+      live = { ...live, white: "#fedcba" };
+      p.repaint();
+      const mask = t.renderer.root.findDescendantById("tfm-prompt-mask") as any;
+      expect([...mask.fg.toInts()]).toEqual(hexInts("#fedcba"));
+      p.handleKey({ name: "return" });
+      await expect(pending2).resolves.toBe("p");
+    } finally {
+      t.renderer.destroy();
+    }
+  });
 });

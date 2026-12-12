@@ -2,6 +2,7 @@ import { Box, ScrollBoxRenderable, Text } from "@opentui/core";
 import { FLOAT_Z, type Floats } from "./floats";
 import { makeFloatPanel } from "./float-panel";
 import { makeModalScrim } from "./ui-dialogs";
+import { repaintEscHint } from "./style";
 import type { Theme } from "../config/config";
 import type { UiStyle } from "../config/config-schema";
 import type { MaybeNode } from "../lib/node-like";
@@ -203,9 +204,13 @@ export const makeQuicklookSession = (): QuicklookSession => {
       // (render() directly, not the debounced refreshFn)
       repaint: () =>
         panel.repaint(() => {
+          const c = ctx.colors();
           try {
             const t = ctx.byId(`${ID}-title`);
-            if (t) t.fg = ctx.colors().accent;
+            if (t) t.fg = c.accent;
+          } catch {}
+          try {
+            repaintEscHint(ctx.byId, ctx.uiStyle, c, `${ID}-esc`);
           } catch {}
           try {
             render();

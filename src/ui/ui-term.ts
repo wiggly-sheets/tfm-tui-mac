@@ -2,7 +2,7 @@ import { Box, type CliRenderer, EmbeddedTerminalRenderable, type MouseEvent, Tex
 import path from "node:path";
 import { destroyChildren } from "../lib/uiutil";
 import { fsErrText } from "../fs/fsutil";
-import { applySurface, type UiStyle } from "./style";
+import { applySurface, repaintEscHint, type UiStyle } from "./style";
 import {
   hexToRgb16,
   pasteDroppedPaths,
@@ -243,12 +243,20 @@ export const makeTerminal = (ctx: TermCtx) => {
       } catch {}
     }
     // the X is a separate node from the header with its own fill — a live
-    // flip that skips it strands one opaque cell in the transparent bar
-    const escBtn = ctx.byId("tfm-esc-term");
-    if (escBtn) {
+    // flip that skips it strands one opaque cell in the transparent bar.
+    // repaintEscHint also repaints the icon slot: in glyph/no-raster mode
+    // the drain never runs, so the glyph fg baked at mount would strand
+    // the old palette (chrome surface semantics + transparent force).
+    try {
+      repaintEscHint(ctx.byId, ctx.uiStyle, ctx.colors(), "tfm-esc-term", {
+        chrome: true,
+        transparentForce: force,
+      });
+    } catch {}
+    const title = ctx.byId("tfm-term-title");
+    if (title) {
       try {
-        const colors = ctx.colors();
-        applySurface(escBtn, ctx.uiStyle() === "solid" && !force ? { backgroundColor: colors.sidebarBg } : {});
+        title.fg = ctx.colors().sidebarFgMuted;
       } catch {}
     }
     if (!term) return;
@@ -411,7 +419,7 @@ export const makeTerminal = (ctx: TermCtx) => {
         // without transparent-bg force keeps the fill, otherwise bare
         ...(ctx.uiStyle() === "solid" && !ctx.transparentForce() ? { backgroundColor: colors.sidebarBg } : {}),
       },
-      Text({ content: ` terminal · ${cwd}`, fg: colors.sidebarFgMuted }),
+      Text({ id: "tfm-term-title", content: ` terminal · ${cwd}`, fg: colors.sidebarFgMuted }),
       Box({ flexGrow: 1 }),
       ctx.escHintBtn("tfm-esc-term", closeTerminalPane, { chrome: true }),
     );

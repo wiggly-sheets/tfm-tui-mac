@@ -245,12 +245,11 @@ export const makeConflict = (dialogs: ReturnType<typeof makeDialogs>, ctx: Confl
         };
         // hard-sliced names used to truncate silently — same-prefix files in
         // one folder were indistinguishable at the exact moment of choice
-        const ellipsize = (s: string, max: number): string => fit(s, max);
         const locationLine = ` an item called "${name}" already exists in ${parentName}`;
         const rows: ReturnType<typeof Box>[] = [
           Box(
             { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
-            Text({ id: "tfm-conflict-title", content: ` Replace "${ellipsize(name, W - 14)}"?`, fg: c.accent }),
+            Text({ id: "tfm-conflict-title", content: ` Replace "${fit(name, W - 14)}"?`, fg: c.accent }),
           ),
           Box(
             { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
@@ -260,7 +259,7 @@ export const makeConflict = (dialogs: ReturnType<typeof makeDialogs>, ctx: Confl
             { width: "100%", height: 1, paddingLeft: 1, paddingRight: 1 },
             Text({
               id: "tfm-conflict-loc",
-              content: ellipsize(locationLine, W - 1),
+              content: fit(locationLine, W - 1),
               fg: c.sidebarFgMuted,
             }),
           ),

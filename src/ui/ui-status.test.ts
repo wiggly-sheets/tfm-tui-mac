@@ -41,6 +41,7 @@ const mkEnv = (resetDelayMs = 30) => {
       const n = nodes[id];
       if (n) n.content = text;
     },
+    node: (id) => nodes[id],
     // the selection's status write goes through the status module's summary
     // writer (the production wiring routes it there)
     refresh: () => {
@@ -63,6 +64,7 @@ describe("makeStatus", () => {
   test("a missing node is tolerated (rebuilds kill nodes constantly)", () => {
     const { setStatusMsg } = makeStatus({
       setText: () => {},
+      node: () => undefined,
       refresh: () => {},
       resetDelayMs: 5,
       sched: makeClock(),
@@ -101,6 +103,7 @@ describe("makeStatus", () => {
           const n = nodes[id];
           if (n) n.content = text;
         },
+        node: (id) => nodes[id],
         refresh: () => {
           refreshes++;
         },

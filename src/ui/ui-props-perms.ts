@@ -35,9 +35,8 @@ type PermsCtx = {
     heightCells?: number,
     initialState?: number,
   ): IconSlotHandle;
-  // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
-  // Absent = no pointer changes (old fakes keep working).
-  setPointer?(style: PointerStyle): void;
+  // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter)
+  setPointer(style: PointerStyle): void;
 };
 
 type PermsDeps = {

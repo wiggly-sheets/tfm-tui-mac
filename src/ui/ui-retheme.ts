@@ -67,9 +67,10 @@ type RethemeCtx = {
   escMenu: { isOpen(): boolean; renderMenuContent(): void };
   fileMenuIsOpen(): boolean;
   renderFileMenu(): void;
-  // open floats that persist across a theme switch (pick, conflict/yes-no
-  // confirms, bulk-rename, props, progress toast): each repaints itself by
-  // id — no rebuild, focus-safe.
+  // open floats that persist across a theme switch: each repaints itself
+  // by id — no rebuild, focus-safe. The list itself lives in
+  // wiring/settings.ts (floatRepaints), the source of truth; do not
+  // enumerate it here, where a copy would go stale.
   floatRepaints: Array<{ isOpen(): boolean; repaint(): void }>;
   // live pane leaf ids (N-pane tree): each leaf owns search/path inputs, so
   // the chrome repaint iterates every leaf instead of a baked p0/p1 pair.
@@ -161,7 +162,6 @@ export const makeRetheme = (ctx: RethemeCtx) => {
     setOnId("tfm-status-label", (n) => {
       n.fg = colors.sidebarFgMuted;
     });
-    setOnId("tfm-prompt-panel", (n) => applySurface(n, floatSurface(st, colors, colors.sidebarBg)));
     // 1-row header can't carry a border ring — just drop the fill in outline variants (or under force)
     setOnId("tfm-term-header", (n) =>
       applySurface(n, st === "solid" && !tForce ? { backgroundColor: colors.sidebarBg } : {}),
@@ -181,11 +181,6 @@ export const makeRetheme = (ctx: RethemeCtx) => {
         });
       }
     }
-    setOnId("tfm-prompt-input", (n) => {
-      n.backgroundColor = colors.accentBg;
-      n.focusedBackgroundColor = colors.accentBg;
-      n.textColor = colors.white;
-    });
     if (ctx.escMenu.isOpen()) {
       setOnId("tfm-menu-panel", (n) => applySurface(n, floatSurface(st, colors, colors.sidebarBg)));
       ctx.escMenu.renderMenuContent();

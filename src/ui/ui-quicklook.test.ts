@@ -55,6 +55,7 @@ describe("quicklook repaint", () => {
     const t = await createTestRenderer({ width: 100, height: 40 });
     try {
       let liveAccent = "#ff0000";
+      let liveSidebarBg = defaultConfig.theme.sidebarBg;
       let renderCalls = 0;
       const session = makeQuicklookSession();
       session.setRenderer(() => {
@@ -64,7 +65,7 @@ describe("quicklook repaint", () => {
         byId: (id: string) => t.renderer.root.findDescendantById(id) as any,
         rootAdd: (n: unknown) => t.renderer.root.add(n as any),
         stripSelectable: () => {},
-        colors: () => ({ ...defaultConfig.theme, accent: liveAccent }),
+        colors: () => ({ ...defaultConfig.theme, accent: liveAccent, sidebarBg: liveSidebarBg }),
         uiStyle: () => "solid",
         floats: makeFloats(),
         termW: () => 100,
@@ -84,9 +85,12 @@ describe("quicklook repaint", () => {
       expect(fgInts()).toEqual([255, 0, 0, 255]);
       const before = renderCalls;
       liveAccent = "#00ff00";
+      liveSidebarBg = "#101020";
       ql.repaint();
       await t.renderOnce();
       expect(fgInts()).toEqual([0, 255, 0, 255]);
+      const esc: any = t.renderer.root.findDescendantById("tfm-quicklook-esc");
+      expect([...esc.backgroundColor.toInts()]).toEqual([16, 16, 32, 255]);
       expect(renderCalls).toBeGreaterThan(before);
       ql.close();
       // closed: repaint is a panel-level no-op and must not throw

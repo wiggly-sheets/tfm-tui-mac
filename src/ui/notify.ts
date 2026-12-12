@@ -21,23 +21,22 @@ export type NotifyCtx = {
   accentBg(): string;
   white(): string;
   sidebarFgMuted(): string;
-  // level tints — optional with a white fallback; the icon plumbing below
-  // (slot/drain/selectable) is required
-  ansi1?(): string;
-  ansi2?(): string;
+  // level tints (required: production supplies the theme ansi colors)
+  ansi1(): string;
+  ansi2(): string;
   // raster level icon: single-state slot (fg = level color on the toast bg);
   // the async drain swaps the fallback glyph for the tinted raster
   makeIconSlot(name: string, states: { fg: string; bg: string }[], heightCells?: number): IconSlotHandle;
   drainIconQueue(): unknown;
   stripSelectable(): void;
-  // config knob [ui] toast-duration-ms (default 3000)
-  durationMs?(): number;
+  // config knob [ui] toast-duration-ms
+  durationMs(): number;
   // injectable clock (tests drive a virtual one) for the duplicate-suppression
   // window; defaults to wall time
   now?(): number;
-  // injectable scheduler for the toast animations and dismiss timers; defaults
-  // to the global clock (jest.useFakeTimers patches it in tests)
-  sched?: Scheduler;
+  // injectable scheduler for the toast animations and dismiss timers;
+  // production supplies the global clock
+  sched: Scheduler;
 };
 
 // error toasts linger so the failure is actually read; a longer configured
@@ -148,14 +147,13 @@ export const makeNotify = (
   let toastSeq = 0;
   const now = (): number => ctx.now?.() ?? Date.now();
 
-  const sched: Scheduler = ctx.sched ?? globalThis;
+  const sched: Scheduler = ctx.sched;
 
   // stepped tween on the injected clock: a toast owns no renderer, so it
   // cannot ride createTimeline; the sched seam keeps tests on the same clock
   // as every other timer. `ms / steps` is the per-step delay (clamped 16ms
   // like the original slide-in). The dismiss timers below ride this same
-  // sched: the wiring supplies the real clock, tests a virtual one, and the
-  // fallback above keeps bare fakes on the global clock.
+  // sched: the wiring supplies the real clock, tests a virtual one.
   const tween = (
     from: number,
     to: number,
@@ -345,7 +343,7 @@ export const makeNotify = (
       };
       toasts.push(entry);
       if (!sticky) {
-        entry.timer = sched.setTimeout(() => fadeOut(id), duration ?? ctx.durationMs?.() ?? 3000);
+        entry.timer = sched.setTimeout(() => fadeOut(id), duration ?? ctx.durationMs());
       }
       return {
         id,
@@ -371,10 +369,10 @@ export const makeNotify = (
           {
             white: ctx.white(),
             muted: ctx.sidebarFgMuted(),
-            red: ctx.ansi1?.() ?? ctx.white(),
-            green: ctx.ansi2?.() ?? ctx.white(),
+            red: ctx.ansi1(),
+            green: ctx.ansi2(),
           },
-          ctx.durationMs?.() ?? 3000,
+          ctx.durationMs(),
         );
         // the same notice fired twice within a second (a retrying fs op, a
         // keybind spam) refreshes the live toast: re-arm its dismiss timer

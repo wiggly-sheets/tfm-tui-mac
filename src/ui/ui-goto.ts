@@ -12,8 +12,9 @@ import type { Theme } from "../config/config";
 import { makeFloatPanel } from "./float-panel";
 import { openModalScrim } from "./ui-dialogs";
 import { isNavigableTarget } from "./ui-toolbar";
+import { repaintEscHint } from "./style";
 import type { UiStyle } from "../config/config-schema";
-import type { Floats } from "./floats";
+import { FLOAT_Z, type Floats } from "./floats";
 import type { MaybeNode } from "../lib/node-like";
 import type { NotifyLevel } from "../lib/notify-level";
 import type { PointerStyle } from "../lib/pointer";
@@ -125,7 +126,7 @@ export const makeGoToFolder = (ctx: GoToCtx) => {
         maxRows = gotoRows(ctx.renderer().terminalHeight);
         openModalScrim(
           { rootAdd: ctx.rootAdd, stripSelectable: ctx.stripSelectable, uiStyle: ctx.uiStyle, colors: ctx.colors },
-          { id: "tfm-goto", zIndex: 3750, panelWidth: panelW, onClose: () => close() },
+          { id: "tfm-goto", zIndex: FLOAT_Z.gotofolder, panelWidth: panelW, onClose: () => close() },
           Box(
             { width: "100%", height: 1, flexDirection: "row", alignItems: "center", paddingLeft: 2, paddingRight: 1 },
             Text({ id: "tfm-goto-title", content: "Go to Folder", fg: c.accent }),
@@ -263,6 +264,9 @@ export const makeGoToFolder = (ctx: GoToCtx) => {
       try {
         const t = ctx.byId("tfm-goto-title");
         if (t) t.fg = c.accent;
+      } catch {}
+      try {
+        repaintEscHint(ctx.byId, ctx.uiStyle, c, "tfm-goto-esc");
       } catch {}
       try {
         const i = ctx.byId("tfm-goto-input");

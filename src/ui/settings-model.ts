@@ -92,8 +92,10 @@ export const makeSettingModel = (ctx: SettingsModelCtx) => {
   // plugin rows are boot-loaded once (restart-to-reload)
   const loadedPlugins = (): LoadedPlugin[] => ctx.plugins();
 
-  // fresh-object commit: applyConfig diffs vs its LAST-APPLIED state, but
-  // building a fresh Config keeps renderer-flipping rows correct regardless
+  // fresh-object commit: makeCommit spreads the live config into a fresh
+  // Config and applies the patch (`update` preserved from the live config);
+  // applyConfig then diffs renderer-flipping values (theme/raster sig)
+  // against its last-applied state.
   // ONE boundary for [ui] prop access. UiSchemaRow props are already
   // `keyof UiConfig` (UiRow<K> in config-types), so schemaRow reads row.prop
   // directly — no string->key cast. Reads go through uiValue's single

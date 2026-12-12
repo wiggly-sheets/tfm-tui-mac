@@ -221,7 +221,7 @@ describe("go-to-folder widget", () => {
         const n = Number.parseInt(hex.slice(1), 16);
         return [(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff, 255];
       };
-      colors = { ...prev, accent: "#123456", accentBg: "#654321", white: "#abcdef" };
+      colors = { ...prev, accent: "#123456", accentBg: "#654321", white: "#abcdef", sidebarBg: "#101020" };
       goto.repaint();
       const title = t.renderer.root.findDescendantById("tfm-goto-title") as any;
       expect([...title.fg.toInts()]).toEqual(hexInts("#123456"));
@@ -231,6 +231,8 @@ describe("go-to-folder widget", () => {
       // the list was re-rendered from the live palette: the active row's bg changed
       const row = t.renderer.root.findDescendantById("tfm-goto-row-0") as any;
       expect([...row.backgroundColor.toInts()]).toEqual(hexInts("#654321"));
+      const esc = t.renderer.root.findDescendantById("tfm-goto-esc") as any;
+      expect([...esc.backgroundColor.toInts()]).toEqual(hexInts("#101020"));
       goto.close();
       expect(() => goto.repaint()).not.toThrow();
     } finally {
