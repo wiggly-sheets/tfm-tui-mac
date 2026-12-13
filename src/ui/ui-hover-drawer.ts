@@ -481,13 +481,17 @@ export const makeHoverDrawer = (ctx: HoverDrawerCtx) => {
   }
 
   // attach the shared timeline engine once; a torn-down renderer may throw
-  // here and that must never break drawer construction
+  // here and that must never break drawer construction. A renderer without
+  // a frame loop (unit-test fakes) must never reach engine.attach: attach
+  // overwrites the singleton's renderer BEFORE calling setFrameCallback, so
+  // a fake wedges the shared engine — every later attach throws out of
+  // detach and no timeline ever advances again.
   let attached = false;
   const attach = (): void => {
     if (attached) return;
     attached = true;
     try {
-      engine.attach(ctx.renderer);
+      if (typeof ctx.renderer.setFrameCallback === "function") engine.attach(ctx.renderer);
     } catch {}
   };
   attach();

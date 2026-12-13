@@ -2,7 +2,7 @@
 // (timelines driven by mockMouse over a real test renderer, no fixed sleeps
 // beyond the poll tick).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { Box } from "@opentui/core";
+import { Box, engine, type CliRenderer } from "@opentui/core";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 import { collapsedHeight, collapsedSize, drawerWantsOpen, makeHoverDrawer } from "./ui-hover-drawer";
 import { defaultConfig, type UiConfig } from "../config/config-schema";
@@ -458,5 +458,50 @@ describe("terminal auto-hide follows ui().terminalHeight (headless)", () => {
     focused = false; // blur: the next move away may collapse again
     await t2.mockMouse.moveTo(41, 4);
     await settleUntil(() => host().height <= 1);
+  });
+});
+
+describe("makeHoverDrawer attach guard", () => {
+  test("renderer without setFrameCallback never reaches engine.attach (would wedge shared engine)", () => {
+    // engine.attach overwrites the singleton renderer BEFORE calling
+    // setFrameCallback, so attaching a fake without one wedges the shared
+    // engine for every later attach. The drawer must skip attach entirely.
+    const fakeRoot: { onMouseMove?: unknown } = {};
+    const fakeRenderer = { root: fakeRoot, terminalWidth: 80, terminalHeight: 24 };
+    const before = (engine as unknown as { renderer: unknown }).renderer;
+    let drawer: ReturnType<typeof makeHoverDrawer> | undefined;
+    try {
+      const ui = {
+        ...defaultConfig.ui,
+        sidebarAutoHide: false,
+        previewAutoHide: false,
+        terminalAutoHide: false,
+      };
+      drawer = makeHoverDrawer({
+        renderer: fakeRenderer as unknown as CliRenderer,
+        byId: () => null,
+        ui: () => ui,
+        terminalOpen: () => false,
+        terminalFocused: () => false,
+        blocked: () => false,
+        setEffectiveSidebar: () => {},
+        setEffectivePreview: () => {},
+        onSettle: () => {},
+        log: () => {},
+      });
+      expect((engine as unknown as { renderer: unknown }).renderer).toBe(before);
+      expect((engine as unknown as { renderer: unknown }).renderer).not.toBe(fakeRenderer);
+      expect(typeof fakeRoot.onMouseMove).toBe("function");
+    } finally {
+      drawer?.destroy();
+      // unwedge the singleton if the guard is missing (red state only), so
+      // later tests in this process are not poisoned by this test
+      const e = engine as unknown as { renderer: unknown; frameCallback: unknown; isLive: boolean };
+      if (e.renderer === fakeRenderer) {
+        e.renderer = null;
+        e.frameCallback = null;
+        e.isLive = false;
+      }
+    }
   });
 });
