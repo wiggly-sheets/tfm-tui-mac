@@ -1,7 +1,7 @@
 // --- User themes: the loader is fault-tolerant and the shipped sample must
 // parse, so a first-run user gets a working file instead of a silent skip. ---
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { defaultConfig } from "./config-schema";
@@ -16,6 +16,40 @@ describe("loadUserThemes", () => {
     const r = loadUserThemes("/nonexistent/tfm-themes");
     expect(r.presets).toHaveLength(0);
     expect(r.failed).toHaveLength(0);
+  });
+
+  test("a regular file at the themes path does not throw", () => {
+    const d = mk();
+    try {
+      const file = path.join(d, "themes");
+      writeFileSync(file, "not a directory");
+      const r = loadUserThemes(file);
+      expect(r.presets).toHaveLength(0);
+      expect(r.failed).toHaveLength(1);
+      expect(r.failed[0]!).toContain(file);
+    } finally {
+      rmSync(d, { recursive: true });
+    }
+  });
+
+  test("an unreadable themes dir does not throw", () => {
+    const d = mk();
+    try {
+      chmodSync(d, 0o000);
+      try {
+        readdirSync(d);
+        return; // perms ignored (e.g. root) — file-as-dir test above is the pin
+      } catch {}
+      const r = loadUserThemes(d);
+      expect(r.presets).toHaveLength(0);
+      expect(r.failed).toHaveLength(1);
+      expect(r.failed[0]!).toContain(d);
+    } finally {
+      try {
+        chmodSync(d, 0o755);
+      } catch {}
+      rmSync(d, { recursive: true });
+    }
   });
 
   test("non-toml files are ignored", () => {

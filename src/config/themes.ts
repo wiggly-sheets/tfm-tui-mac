@@ -84,7 +84,13 @@ export const loadUserThemes = (dir: string = THEMES_DIR()): ThemeLoadResult => {
   if (!existsSync(dir)) return { presets: [], failed: [] };
   const out: ThemePreset[] = [];
   const failed: string[] = [];
-  for (const file of readdirSync(dir).sort()) {
+  let files: string[];
+  try {
+    files = readdirSync(dir).sort();
+  } catch (err) {
+    return { presets: [], failed: [`${dir}: ${errMessage(err)}`] };
+  }
+  for (const file of files) {
     if (!file.endsWith(".toml")) continue;
     const name = file.replace(/\.toml$/, "");
     let doc: unknown;
