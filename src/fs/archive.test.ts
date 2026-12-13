@@ -437,6 +437,21 @@ describe("uniqueArchiveTarget", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  // existsSync follows links: a dangling symlink at the first copy name read
+  // as free, so compress "keep both" offered a name the landing loop then
+  // had to bump past. Occupancy is by lstat.
+  test("a dangling symlink at the first copy name counts as occupied", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-archive-"));
+    try {
+      const dangling = path.join(dir, "foo (copy).tar.gz");
+      symlinkSync("nowhere-target", dangling);
+      expect(uniqueArchiveTarget(dir, "foo", ".tar.gz")).toBe(path.join(dir, "foo (copy 2).tar.gz"));
+      expect(readlinkSync(dangling)).toBe("nowhere-target");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("runArchiveTool", () => {

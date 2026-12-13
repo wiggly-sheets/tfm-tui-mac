@@ -3,10 +3,10 @@
 // exec seam stays injected (`sudoExec`); tests fake it exactly as they did
 // through FileOpsCtx. ---
 import path from "node:path";
-import { existsSync } from "node:fs";
 import {
   fileIdMatches,
   fileIdOf,
+  pathOccupied,
   fsErrText,
   rmTrashInfoForPath,
   safeRestoreMove,
@@ -102,7 +102,7 @@ export const makeSudoMove = (deps: SudoMoveDeps) => {
       const trashLoc = await xdgTrashMoveToRoot(victimDest, trashDir(platform), sudoMove);
       const tid = fileIdOf(trashLoc);
       units.push(async () => {
-        if (!existsSync(trashLoc)) return;
+        if (!pathOccupied(trashLoc)) return;
         if (tid && !fileIdMatches(tid, trashLoc)) {
           deps.log(`undo replace ${victimDest}: trashed copy changed, skipped`);
           return;
@@ -120,7 +120,7 @@ export const makeSudoMove = (deps: SudoMoveDeps) => {
         const infoPath = trashInfoPathForTrashFile(trashLoc, platform);
         // cosmetic cleanup only: never prompt for a password just for a
         // sidecar — escalate only when the gate already passed above
-        if (infoPath && existsSync(infoPath) && gated) {
+        if (infoPath && pathOccupied(infoPath) && gated) {
           try {
             await sudoRemove(infoPath);
           } catch (infoErr) {

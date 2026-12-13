@@ -1,5 +1,5 @@
 import { chmod, cp, link, mkdir, rename as fsRename, rm, writeFile, open } from "node:fs/promises";
-import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { accessSync, constants, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToUri } from "./uri";
@@ -233,7 +233,7 @@ export const pruneTrashMeta = (filesDir: string, platform: string = process.plat
   for (const name of names) {
     if (!name.endsWith(".trashinfo")) continue;
     const landing = path.join(filesDir, name.slice(0, -".trashinfo".length));
-    if (existsSync(landing)) continue;
+    if (pathOccupied(landing)) continue;
     try {
       rmSync(path.join(metaDir, name), { force: true });
     } catch {}
@@ -901,7 +901,7 @@ export const writeDarwinTrashInfo = async (
   orig: string,
   platform: string = process.platform,
 ): Promise<void> => {
-  if (!existsSync(landing)) return;
+  if (!pathOccupied(landing)) return;
   const infoPath = trashInfoPathForTrashFile(landing, platform);
   if (!infoPath) return;
   const stamp = new Date().toISOString().replace(/\.\d+Z$/, "Z");
@@ -930,7 +930,7 @@ const darwinTrashSpawn = async (bin: string, args: string[]): Promise<{ code: nu
 const darwinTrashRun = (absSrc: string): Promise<string> =>
   darwinTrashMove(absSrc, darwinTrashSpawn, {
     trashRoots: trashRootsFor(absSrc, "darwin"),
-    exists: existsSync,
+    exists: pathOccupied,
     readdir: (d) => readdirSync(d),
     mtimeMs: (p) => {
       try {
@@ -966,9 +966,10 @@ export const xdgTrashMoveToRoot = async (
   for (let i = 2; ; i++) {
     // never claim a name whose landing already exists without a sidecar (a
     // hand-placed entry, or one from another trasher): the wx claim below only
-    // protects the info file, so a bare existsSync BEFORE the claim is what
-    // keeps the move from overwriting it
-    if (existsSync(path.join(filesDir, name))) {
+    // protects the info file, so a bare lstat probe BEFORE the claim is what
+    // keeps the move from overwriting it (a dangling symlink occupies its name
+    // too — rename() would replace the link itself)
+    if (pathOccupied(path.join(filesDir, name))) {
       name = `${base}.${i}`;
       continue;
     }
@@ -1123,7 +1124,7 @@ export const trashIfSameFile = async (
   log?: (msg: string) => void,
   platform: string = process.platform,
 ): Promise<void> => {
-  if (!existsSync(p)) return;
+  if (!pathOccupied(p)) return;
   if (id && !fileIdMatches(id, p)) {
     // skip, never trash: a stranger reoccupying the path since the op is not
     // ours (dev+ino+born mismatch). Explicit so the skip is diagnosable in

@@ -10,6 +10,7 @@ import {
   writeFileSync,
   chmodSync,
   linkSync,
+  lstatSync,
   readlinkSync,
   symlinkSync,
 } from "node:fs";
@@ -420,6 +421,25 @@ describe("xdgTrashMoveToRoot collision guard", () => {
     }
   });
 
+  // a dangling symlink at the claimed name occupies it: rename() would
+  // replace the link itself, so the pre-claim probe must bump past it
+  test("a dangling symlink at files/<name> is never overwritten (bumps to .2)", async () => {
+    const root = mktmp("tfm-trash-guard-dangling-");
+    const src = mktmp("tfm-trash-guard-dangling-src-");
+    try {
+      mkdirSync(path.join(root, "files"), { recursive: true });
+      symlinkSync("nowhere-target", path.join(root, "files", "clash.txt"));
+      W(path.join(src, "clash.txt"), "incoming");
+      const loc = await xdgTrashMoveToRoot(path.join(src, "clash.txt"), root, undefined, "linux");
+      expect(loc).toBe(path.join(root, "files", "clash.txt.2"));
+      expect(readlinkSync(path.join(root, "files", "clash.txt"))).toBe("nowhere-target");
+      expect(readFileSync(loc, "utf8")).toBe("incoming");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(src, { recursive: true, force: true });
+    }
+  });
+
   test("darwin native root keeps Finder's flat layout: entry at root, origin sidecar in .tfm-info", async () => {
     const root = mktmp("tfm-trash-native-");
     const src = mktmp("tfm-trash-native-src-");
@@ -475,14 +495,34 @@ describe("xdgTrashMoveToRoot collision guard", () => {
     }
   });
 
+  // a dangling-symlink landing is still THERE (lstat): its sidecar must
+  // survive or the entry loses its restore origin
+  test("writeDarwinTrashInfo records the origin next to a dangling-symlink landing", async () => {
+    const root = mktmp("tfm-trash-origin-dangling-");
+    try {
+      const trashRoot = path.join(root, ".Trash");
+      mkdirSync(trashRoot, { recursive: true });
+      const landing = path.join(trashRoot, "dangling.txt");
+      symlinkSync("nowhere-target", landing);
+      await writeDarwinTrashInfo(landing, "/orig/dangling.txt", "darwin");
+      const info = readFileSync(path.join(trashRoot, ".tfm-info", "dangling.txt.trashinfo"), "utf8");
+      expect(info).toContain(`Path=${encodeTrashPath("/orig/dangling.txt")}`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("pruneTrashMeta drops sidecars whose landing vanished, keeps live ones", () => {
     const root = mktmp("tfm-trash-prune-");
     try {
       W(path.join(root, "live.txt"), "x");
       W(path.join(root, ".tfm-info", "live.txt.trashinfo"), "[Trash Info]\nPath=/x/live.txt\n");
       W(path.join(root, ".tfm-info", "gone.txt.trashinfo"), "[Trash Info]\nPath=/x/gone.txt\n");
+      symlinkSync("nowhere-target", path.join(root, "dangling.txt"));
+      W(path.join(root, ".tfm-info", "dangling.txt.trashinfo"), "[Trash Info]\nPath=/x/dangling.txt\n");
       pruneTrashMeta(root, "darwin");
       expect(existsSync(path.join(root, ".tfm-info", "live.txt.trashinfo"))).toBe(true);
+      expect(existsSync(path.join(root, ".tfm-info", "dangling.txt.trashinfo"))).toBe(true);
       expect(existsSync(path.join(root, ".tfm-info", "gone.txt.trashinfo"))).toBe(false);
       // Linux has no .tfm-info dir: pruning is a no-op there
       W(path.join(root, ".tfm-info", "gone2.txt.trashinfo"), "[Trash Info]\nPath=/x/gone2.txt\n");
@@ -754,6 +794,18 @@ describe("fileIdOf / fileIdMatches / trashIfSameFile", () => {
     // gone path: silent success
     rmSync(p);
     await trashIfSameFile(p, id, log, "linux");
+  });
+
+  // existsSync follows links, so a dangling copy read as absent and undo
+  // silently left it in place. Presence is lstat: the recorded link (id from
+  // lstat) still matches and gets trashed like any other copy.
+  test("trashes a dangling symlink copy instead of treating it as gone", async () => {
+    const p = path.join(SANDBOX, "dangling-copy.txt");
+    symlinkSync("nowhere-target", p);
+    const id = fileIdOf(p);
+    expect(id).not.toBeNull();
+    await trashIfSameFile(p, id, undefined, "linux");
+    expect(() => lstatSync(p)).toThrow();
   });
 
   test("null id falls back to path semantics", async () => {

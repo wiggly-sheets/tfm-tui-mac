@@ -1,9 +1,10 @@
 import type { ChildProcess } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { errMessage } from "../lib/uiutil";
 import path from "node:path";
 import { spawnSafe } from "./spawn-safe";
 import { isDarwin } from "./darwin";
+import { pathOccupied } from "./fsutil";
 import { JS_ARCHIVE_MEMORY_LIMIT, readZipEntries, runJsArchive } from "./archive-js";
 import type {
   ArchiveFormat,
@@ -566,7 +567,7 @@ export const readZipEntryInfos = (bytes: Uint8Array, maxEntries?: number): Archi
 export const uniqueArchiveTarget = (dir: string, base: string, ext: string): string => {
   for (let i = 2; ; i++) {
     const cand = path.join(dir, i === 2 ? `${base} (copy)${ext}` : `${base} (copy ${i - 1})${ext}`);
-    if (!existsSync(cand)) return cand;
+    if (!pathOccupied(cand)) return cand;
   }
 };
 
