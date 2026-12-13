@@ -159,17 +159,17 @@ const walkKids = (node: any): any[] => {
 };
 type MkLiveOpts = {
   batEnabled?: () => boolean;
-  batTheme?: () => string | null;
+  batPreset?: () => string | null;
   isTtyMode?: () => boolean;
   quicklookSession?: ReturnType<typeof makeQuicklookSession>;
 };
 const mkLivePreview = (
   file: string,
   wrap: WrapMode = "none",
-  batPreview?: (path: string, width: number, wrap: WrapMode, themeName?: string | null) => Promise<string | null>,
+  batPreview?: (path: string, width: number, wrap: WrapMode, batTheme?: string | null) => Promise<string | null>,
   opts: MkLiveOpts = {},
 ) => {
-  const { batEnabled, batTheme, isTtyMode, quicklookSession } = opts;
+  const { batEnabled, batPreset, isTtyMode, quicklookSession } = opts;
   const live: Theme = { ...defaultConfig.theme };
   const clock = mkClock();
   const id = `tfm-preview-${paneSeq++}`;
@@ -200,7 +200,7 @@ const mkLivePreview = (
     sudoCat: async () => null,
     batPreview,
     batEnabled,
-    batTheme,
+    batPreset,
   });
   const realPane = () => t.renderer.root.findDescendantById(id) as any;
   // bodies nest inside gutter/clip wrappers — walk the whole subtree
@@ -441,16 +441,16 @@ describe("bat preview seam", () => {
   test("bat theme flip forces a rebuild (cache records the mapped bat theme)", async () => {
     const file = path.join(tmpDir, "battheme.ts");
     writeFileSync(file, "let th = 1;\n");
-    let theme: string | null = "Aura";
+    let preset: string | null = "Tokyo Night";
     const seenThemes: (string | null | undefined)[] = [];
     const { clock, p, realPane } = mkLivePreview(
       file,
       "none",
-      async (_p, _w, _wrap, themeName) => {
-        seenThemes.push(themeName);
+      async (_p, _w, _wrap, batTheme) => {
+        seenThemes.push(batTheme);
         return "\x1b[38;5;111mlet\x1b[0m th = 1;\n";
       },
-      { batTheme: () => theme },
+      { batPreset: () => preset },
     );
     const texts = () => walkKids(realPane()).filter((c: any) => c instanceof TextRenderable) as any[];
     const batBody = () =>
@@ -463,24 +463,32 @@ describe("bat preview seam", () => {
     p.renderPreview();
     clock.flush();
     expect(await settleUntil(t, () => batBody())).toBe(true);
-    expect(seenThemes).toEqual(["Aura"]);
+    // preview resolves the preset to the MAPPED bat theme once and passes
+    // that value through the seam (preset "Tokyo Night" -> "tokyonight_night")
+    expect(seenThemes).toEqual(["tokyonight_night"]);
+    // -> Aura: mapped theme changes to null, node rebuilds with null forwarded
+    preset = "Aura";
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => seenThemes.length === 2)).toBe(true);
+    expect(seenThemes).toEqual(["tokyonight_night", null]);
     // Aura -> GitHub: both unmapped (mapped theme null), identical bat
     // argv — no rebuild, no respawn (round-4 N5)
     const scrollerBefore = walkKids(realPane()).find((c: any) => c.constructor.name === "ScrollBoxRenderable");
-    theme = "GitHub";
+    preset = "GitHub";
     p.renderPreview();
     clock.flush();
     // completion marker, not a fixed sleep (round-5 N1): the cache-hit
     // render finishes by re-adding the SAME scroller it detached
     expect(await settleUntil(t, () => walkKids(realPane()).includes(scrollerBefore))).toBe(true);
-    expect(seenThemes).toEqual(["Aura"]);
+    expect(seenThemes).toEqual(["tokyonight_night", null]);
     // -> Dracula: mapped theme changes, node rebuilds with the new theme
     // forwarded through the seam's 4th arg (round-4 N3)
-    theme = "Dracula";
+    preset = "Dracula";
     p.renderPreview();
     clock.flush();
-    expect(await settleUntil(t, () => seenThemes.length === 2)).toBe(true);
-    expect(seenThemes).toEqual(["Aura", "Dracula"]);
+    expect(await settleUntil(t, () => seenThemes.length === 3)).toBe(true);
+    expect(seenThemes).toEqual(["tokyonight_night", null, "Dracula"]);
   });
 
   test("markdown cache survives a bat toggle flip (node identity kept)", async () => {

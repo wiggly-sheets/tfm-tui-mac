@@ -18,7 +18,8 @@ import { dividerRow, slotBg, type UiStyle } from "./style";
 import { extOf, fileIconFor, fileIsAudio, fileIsGif, fileIsImage, fileIsVideo, gifFrameCount } from "../fs/filetype";
 import { isPrivilegeError } from "../fs/elevate";
 import { errCode } from "../fs/fsutil";
-import { ansiToStyledText, batThemeFor } from "../fs/bat";
+import { batThemeFor } from "../fs/bat";
+import { ansiToStyledText } from "./bat-ansi";
 import { detectArchiveFormat } from "../fs/archive";
 import { type ArchiveListEntry, readArchiveEntries } from "../fs/archive-read";
 import { fmtBytes } from "../fs/propsinfo";
@@ -95,16 +96,18 @@ type PreviewCtx = {
   // ANSI-styled output at the given body width/wrap, or null to fall back
   // to the tree-sitter CodeRenderable below. Optional — absent means no
   // bat, byte-identical to the old pane.
-  batPreview?: (path: string, width: number, wrap: WrapMode, themeName?: string | null) => Promise<string | null>;
+  batPreview?: (path: string, width: number, wrap: WrapMode, batTheme?: string | null) => Promise<string | null>;
   // [ui] bat-preview, live-read per render. Absent = on (old behavior).
   // Read BEFORE the cache check so toggling off evicts the bat node for
   // the focused file on the next render instead of serving it stale.
   batEnabled?: () => boolean;
-  // live bat theme name for the cache record (null = unmapped, bat keeps
-  // its own theme). A preset->unmapped flip that leaves the tree-sitter
-  // signature untouched must still rebuild the bat node with the new
-  // --theme decision instead of serving the stale node.
-  batTheme?: () => string | null;
+  // live app theme PRESET name (null = no preset / custom theme). Preview
+  // maps it once per render via batThemeFor: the mapped bat theme (null =
+  // unmapped, bat keeps its own theme) is both the cache discriminator
+  // and the value forwarded to batPreview. A preset->unmapped flip that
+  // leaves the tree-sitter signature untouched must still rebuild the
+  // bat node with the new --theme decision instead of serving it stale.
+  batPreset?: () => string | null;
 };
 
 // which container the shared render paints into: one gen counter and one
@@ -481,11 +484,12 @@ export const makePreview = (ctx: PreviewCtx) => {
       // would drain until timeout; the tree-sitter path reads a bounded
       // slice instead.
       const useBat = !!ctx.batPreview && ctx.batEnabled?.() !== false && !ctx.isTtyMode() && st.isFile();
-      const batTheme = ctx.batTheme?.() ?? null;
-      // cache discriminator is the MAPPED bat theme (or null): two unmapped
-      // presets (Aura -> GitHub) produce identical bat argv, so flipping
-      // between them must not rebuild the node or respawn bat
-      const batThemeKey = batThemeFor(batTheme);
+      // resolve the preset to the MAPPED bat theme ONCE per render: it is
+      // both the cache discriminator and the value forwarded to batPreview.
+      // Two unmapped presets (Aura -> GitHub) produce identical bat argv
+      // (mapped theme null both times), so flipping between them must not
+      // rebuild the node or respawn bat.
+      const batTheme = batThemeFor(ctx.batPreset?.() ?? null);
       const cache = s.code;
       if (
         cache &&
@@ -497,7 +501,7 @@ export const makePreview = (ctx: PreviewCtx) => {
         // markdown never uses bat, so its cache entry ignores the toggle
         // and the bat theme (its node carries neither decision)
         (cache.bat === useBat || isMd) &&
-        (cache.theme === batThemeKey || isMd)
+        (cache.theme === batTheme || isMd)
       ) {
         target.add(cache.node);
         return;
@@ -530,7 +534,7 @@ export const makePreview = (ctx: PreviewCtx) => {
           scrollbarOptions: { trackOptions: scrollbarTrackColors(colors) },
         });
         scroller.add(mdNode);
-        s.code = { key, mtimeMs, size, wrap, width: bodyW, bat: useBat, theme: batThemeKey, node: scroller };
+        s.code = { key, mtimeMs, size, wrap, width: bodyW, bat: useBat, theme: batTheme, node: scroller };
         target.add(scroller);
         void ctx.drainIconQueue();
         return;
@@ -562,7 +566,7 @@ export const makePreview = (ctx: PreviewCtx) => {
               wrapMode: "none",
             }),
           );
-          s.code = { key, mtimeMs, size, wrap, width: bodyW, bat: useBat, theme: batThemeKey, node: scroller };
+          s.code = { key, mtimeMs, size, wrap, width: bodyW, bat: useBat, theme: batTheme, node: scroller };
           target.add(scroller);
           void ctx.drainIconQueue();
           return;
@@ -610,7 +614,7 @@ export const makePreview = (ctx: PreviewCtx) => {
       // constraints): in a scrollbox it scrolls in sync with the body
       // instead of running past short content — its designed use.
       scroller.add(gutter);
-      s.code = { key, mtimeMs, size, wrap, width: bodyW, bat: useBat, theme: batThemeKey, node: scroller };
+      s.code = { key, mtimeMs, size, wrap, width: bodyW, bat: useBat, theme: batTheme, node: scroller };
       target.add(scroller);
       void ctx.drainIconQueue();
     } catch {}

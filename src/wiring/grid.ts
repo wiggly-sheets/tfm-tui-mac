@@ -113,7 +113,7 @@ export const wireGrid = (deps: {
   // match no preset -> null -> bat keeps its own theme). Read per preview
   // so a theme flip re-highlights via bat --theme on the next render (the
   // preview's theme-sig cache eviction already forces the rebuild).
-  const batThemeName = (): string | null => {
+  const batPresetName = (): string | null => {
     // System (followTerminal) paints terminal colors; no preset to map
     if (core.config.ui.followTerminal) return null;
     const idx = themePresetIdx(THEME_PRESETS, core.config.theme);
@@ -159,8 +159,8 @@ export const wireGrid = (deps: {
     // float (one shared renderInto). Null (no binary/failure) keeps the
     // tree-sitter path — see ui-preview.
     batEnabled: () => core.config.ui.batPreview,
-    batTheme: batThemeName,
-    batPreview: (p2, w, wrap, themeName) => runBat(p2, w, wrap, undefined, themeName ?? batThemeName()),
+    batPreset: batPresetName,
+    batPreview: (p2, w, wrap, batTheme) => runBat(p2, w, wrap, undefined, batTheme ?? null),
     pluginPreview: async (filePath) => {
       // path.extname, not split(".").pop(): dotfiles (".bashrc") have no ext,
       // "foo." has none either — the naive split claims "bashrc"/"".
