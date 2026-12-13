@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { readFileSync, statSync, unlinkSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -138,14 +138,13 @@ const renderRasterBunImage = async (p: string, pxW: number, pxH: number): Promis
 
 const renderSipsPng = async (p: string, pxW: number, pxH: number): Promise<Uint8Array> => {
   if (!isDarwin()) throw new Error(`sips fallback is macOS-only: ${p}`);
-  const tmp = path.join(os.tmpdir(), `tfm-sips-${process.pid}-${Math.random().toString(36).slice(2)}.png`);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "tfm-sips-"));
+  const tmp = path.join(dir, "thumb.png");
   try {
     await runToFile("/usr/bin/sips", sipsThumbArgs(p, tmp, Math.max(pxW, pxH) * 2));
     return bunResizeBytes(new Uint8Array(readFileSync(tmp)), pxW, pxH);
   } finally {
-    try {
-      unlinkSync(tmp);
-    } catch {}
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 };
 
