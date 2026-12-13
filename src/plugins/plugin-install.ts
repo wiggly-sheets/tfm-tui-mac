@@ -73,8 +73,13 @@ export const parseGitUrl = (raw: string): ParsedGitUrl => {
   // host leading with `-` = ssh option injection (git forwards the host to
   // ssh as an argv element without `--`)
   const host = ((): string | null => {
-    const uri = url.match(/^(?:https?|ssh|git):\/\/([^/?#@]+)/);
-    if (uri) return uri[1] ?? null;
+    const uri = url.match(/^(?:https?|ssh|git):\/\/([^/?#]+)/);
+    // authority is [userinfo@]host[:port] — the host follows the LAST `@`, so
+    // ssh://git@-oProxyCommand=… is checked on `-oProxyCommand=…`, not `git`
+    if (uri) {
+      const authority = uri[1] ?? "";
+      return authority.slice(authority.lastIndexOf("@") + 1);
+    }
     const scp = url.match(/^[\w.-]+@([^/]+):/);
     return scp ? (scp[1] ?? null) : null;
   })();

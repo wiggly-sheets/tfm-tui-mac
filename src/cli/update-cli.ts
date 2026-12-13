@@ -4,11 +4,11 @@
 // published checksum, smoke-tests the staged binary and only then swaps it in.
 // Exit code: 0 = updated or already current, 1 = refused/failed. ---
 
-import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import pkg from "../../package.json";
+import { pathOccupied } from "../fs/fsutil";
 import { errMessage } from "../lib/uiutil";
 import {
   fetchLatestRelease,
@@ -97,7 +97,9 @@ export const runUpdateCli = async (deps: UpdateCliDeps = {}): Promise<number> =>
     // the release ships it, and a failure must not fail the main update.
     const ffAsset = `tfm-ffmpeg-${arch}.gz`;
     const ffDest = path.join(installDir, "tfm-ffmpeg");
-    if (existsSync(ffDest) && release.assets.includes(ffAsset)) {
+    // pathOccupied (lstat), not existsSync: a dangling tfm-ffmpeg link still
+    // means this install has a sidecar slot to refresh
+    if (pathOccupied(ffDest) && release.assets.includes(ffAsset)) {
       try {
         const ff = await downloadVerifiedBinary({ base, asset: ffAsset, dir: tmp, ...fetchDeps });
         const ffSmoke = await smokeRun(ff, ["-hide_banner", "-version"]);

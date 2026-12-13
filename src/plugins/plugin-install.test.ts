@@ -53,6 +53,7 @@ describe("parseGitUrl", () => {
   test("accepts ssh scp-like, ssh:// and git://", () => {
     expect(parseGitUrl("git@github.com:u/repo.git")).toEqual({ url: "git@github.com:u/repo.git" });
     expect(parseGitUrl("ssh://git@github.com/u/repo")).toEqual({ url: "ssh://git@github.com/u/repo" });
+    expect(parseGitUrl("ssh://git@github.com/owner/repo")).toEqual({ url: "ssh://git@github.com/owner/repo" });
     expect(parseGitUrl("git://github.com/u/repo")).toEqual({ url: "git://github.com/u/repo" });
   });
 
@@ -66,6 +67,9 @@ describe("parseGitUrl", () => {
     // git forwards the host as an argv element, so ssh://-oProxyCommand=…
     // is an option-injection vector, not a URL
     expect(() => parseGitUrl("ssh://-oProxyCommand=x/u/repo")).toThrow("starts with '-'");
+    // userinfo must not shield the host: the dash check runs on the segment
+    // after the last `@`, so git@-oProxyCommand=… is rejected, not read as host `git`
+    expect(() => parseGitUrl("ssh://git@-oProxyCommand=x/repo")).toThrow("starts with '-'");
     expect(() => parseGitUrl("git@-evil.com:u/repo")).toThrow("starts with '-'");
     // a single space is the URL/subdir separator by design (not a rejection):
     // "…/re po" means repo "re" + subdir "po"
