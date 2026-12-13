@@ -7,6 +7,7 @@ import {
   isElfHead,
   isShebangHead,
 } from "./executable";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, chmodSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -49,6 +50,26 @@ describe("classifyPath", () => {
   });
   test("missing path falls through to not-executable", () => {
     expect(classifyPath("/definitely/not/here-tfm-xyz").executable).toBe(false);
+  });
+  // opening a FIFO for read blocks until a writer appears, so the sniff must
+  // never run on non-regular files; the probe runs in a child with a timeout
+  // so a regression fails fast instead of wedging the test runner
+  test.skipIf(!Bun.which("mkfifo"))("FIFO without exec bit settles as non-executable", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-exec-fifo-"));
+    const fifo = path.join(dir, "pipe");
+    expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+    const script = path.join(dir, "probe.ts");
+    writeFileSync(
+      script,
+      `import { classifyPath } from ${JSON.stringify(path.join(import.meta.dir, "executable.ts"))};\nconsole.log(JSON.stringify(classifyPath(process.argv[2])));\n`,
+    );
+    const res = spawnSync(process.execPath, [script, fifo], { encoding: "utf8", timeout: 2000 });
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    expect(JSON.parse(res.stdout.trim())).toEqual({ executable: false, needsChmod: false });
+  });
+  test("/dev/null classifies as non-executable without hanging", () => {
+    expect(classifyPath("/dev/null")).toEqual({ executable: false, needsChmod: false });
   });
 });
 

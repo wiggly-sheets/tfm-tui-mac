@@ -40,11 +40,12 @@ const readHead = (p: string): Uint8Array | undefined => {
 
 // sync path wrapper: stat first (no bit → sniff content, like the props
 // checkbox did); anything unreadable/missing is not executable and falls
-// through to the plain xdg-open path.
+// through to the plain xdg-open path. Sniff regular files only: openSync
+// on a FIFO/device blocks forever waiting for a writer/peer.
 export const classifyPath = (p: string): ExecutableInfo => {
   try {
     const st = statSync(p);
-    const head = st.isDirectory() || (st.mode & 0o111) !== 0 ? undefined : readHead(p);
+    const head = st.isFile() && (st.mode & 0o111) === 0 ? readHead(p) : undefined;
     return classifyExecutable(st.mode, st.isDirectory(), head);
   } catch {
     return { executable: false, needsChmod: false };
