@@ -183,15 +183,13 @@ describe("mountTagsSection write honesty", () => {
       await settle(t, () => listTags(byId).join(",") === "Red");
       addViaButton(byId, "Starred");
       await settle(t, () => errorText(byId).includes("tag write failed"));
-      // failure resyncs the registry from the re-read: disk has no Starred
-      // for this path, so the registry is asserted absent (a no-op remove)
-      await settle(t, () => starredRemoved.length === 1);
       await flush(t);
       expect(execCalls.length).toBe(1);
       expect(listTags(byId)).toEqual(["Red"]);
       expect(errorText(byId)).not.toContain("unchanged");
+      // no path landed: registry untouched (never asserted from a re-read)
       expect(starredAdded).toEqual([]);
-      expect(starredRemoved).toEqual(["/x/a.txt"]);
+      expect(starredRemoved).toEqual([]);
       // input clears only on success: the failed submit text survives
       expect(byId(TAG_INPUT_ID).value).toBe("Starred");
     } finally {
@@ -210,20 +208,18 @@ describe("mountTagsSection write honesty", () => {
       await settle(t, () => listTags(byId).join(",") === "Red,Starred");
       removeRow(byId, "Starred");
       await settle(t, () => errorText(byId).includes("tag write failed"));
-      // failure resyncs the registry from the re-read: disk still carries
-      // Starred for this path, so the registry re-asserts it (a no-op add)
-      await settle(t, () => starredAdded.length === 1);
       await flush(t);
       expect(listTags(byId)).toEqual(["Red", "Starred"]);
       expect(errorText(byId)).not.toContain("unchanged");
-      expect(starredAdded).toEqual(["/x/a.txt"]);
+      // no path landed: registry untouched (never asserted from a re-read)
+      expect(starredAdded).toEqual([]);
       expect(starredRemoved).toEqual([]);
     } finally {
       t.renderer.destroy();
     }
   });
 
-  test("one failing target of several leaves tags + starred registry unchanged", async () => {
+  test("one failing target of several: landed path registers, failed path stays untouched", async () => {
     const t = await createTestRenderer({ width: 60, height: 20 });
     try {
       const { deps, starredAdded, starredRemoved, execCalls } = mkDeps({ mdls: "(Red)", failFor: "/x/b.txt" });
@@ -231,15 +227,16 @@ describe("mountTagsSection write honesty", () => {
       await settle(t, () => listTags(byId).join(",") === "Red");
       addViaButton(byId, "Starred");
       await settle(t, () => errorText(byId).includes("tag write failed"));
-      // neither path landed Starred on disk (the fake read stays "(Red)"), so
-      // the resync asserts the registry absent for BOTH paths
-      await settle(t, () => starredRemoved.length === 2);
+      // a.txt's exec landed (per-path result true), b.txt's threw: only the
+      // landed path registers; the failed path's entry is left untouched,
+      // regardless of what the lagging re-read says
+      await settle(t, () => starredAdded.length === 1);
       await flush(t);
       expect(execCalls.length).toBe(2);
       expect(listTags(byId)).toEqual(["Red"]);
       expect(errorText(byId)).not.toContain("unchanged");
-      expect(starredAdded).toEqual([]);
-      expect(starredRemoved).toEqual(["/x/a.txt", "/x/b.txt"]);
+      expect(starredAdded).toEqual(["/x/a.txt"]);
+      expect(starredRemoved).toEqual([]);
     } finally {
       t.renderer.destroy();
     }
@@ -293,7 +290,7 @@ describe("mountTagsSection write honesty", () => {
     }
   });
 
-  test("partial Starred add failure resyncs the registry per path from the re-read", async () => {
+  test("partial Starred add failure registers only the landed path", async () => {
     const t = await createTestRenderer({ width: 60, height: 20 });
     try {
       const { deps, starredAdded, starredRemoved } = mkDeps({ mdls: "(Red)" });
@@ -302,14 +299,13 @@ describe("mountTagsSection write honesty", () => {
       await settle(t, () => listTags(byId).join(",") === "Red");
       addViaButton(byId, "Starred");
       await settle(t, () => errorText(byId).includes("tag write failed"));
-      // a.txt landed Starred (registry add), b.txt threw (registry remove):
-      // the registry must match the partially-landed disk state, not the
-      // pre-write state
-      await settle(t, () => starredAdded.length === 1 && starredRemoved.length === 1);
+      // a.txt landed Starred (per-path result true -> registry add); b.txt
+      // threw (false -> registry entry untouched, never removed from a read)
+      await settle(t, () => starredAdded.length === 1);
       await settle(t, () => listTags(byId).join(",") === "Red,Starred");
       await flush(t);
       expect(starredAdded).toEqual(["/x/a.txt"]);
-      expect(starredRemoved).toEqual(["/x/b.txt"]);
+      expect(starredRemoved).toEqual([]);
       expect(listTags(byId)).toEqual(["Red", "Starred"]);
       expect(errorText(byId)).not.toContain("unchanged");
     } finally {
@@ -317,6 +313,45 @@ describe("mountTagsSection write honesty", () => {
     }
   });
 
+  test("partial Starred add: landed path registers even when mdls lags (no resync unregister)", async () => {
+    const t = await createTestRenderer({ width: 60, height: 20 });
+    try {
+      const { deps, starredAdded, starredRemoved } = mkDeps({ mdls: "(Red)" });
+      (deps as any).write = async () => [true, false];
+      const { byId } = await mountEnv(t, deps, ["/x/a.txt", "/x/b.txt"]);
+      await settle(t, () => listTags(byId).join(",") === "Red");
+      addViaButton(byId, "Starred");
+      await settle(t, () => errorText(byId).includes("tag write failed"));
+      await settle(t, () => starredAdded.length === 1);
+      await flush(t);
+      expect(starredAdded).toEqual(["/x/a.txt"]);
+      expect(starredRemoved).toEqual([]);
+      expect(errorText(byId)).not.toContain("unchanged");
+      expect(listTags(byId)).toEqual(["Red"]);
+    } finally {
+      t.renderer.destroy();
+    }
+  });
+
+  test("partial Starred remove: landed path unregisters even when mdls lags (no resync re-add)", async () => {
+    const t = await createTestRenderer({ width: 60, height: 20 });
+    try {
+      const { deps, starredAdded, starredRemoved } = mkDeps({ mdls: "(Red, Starred)" });
+      (deps as any).write = async () => [true, false];
+      const { byId } = await mountEnv(t, deps, ["/x/a.txt", "/x/b.txt"]);
+      await settle(t, () => listTags(byId).join(",") === "Red,Starred");
+      removeRow(byId, "Starred");
+      await settle(t, () => errorText(byId).includes("tag write failed"));
+      await settle(t, () => starredRemoved.length === 1);
+      await flush(t);
+      expect(starredRemoved).toEqual(["/x/a.txt"]);
+      expect(starredAdded).toEqual([]);
+      expect(errorText(byId)).not.toContain("unchanged");
+      expect(listTags(byId)).toEqual(["Red", "Starred"]);
+    } finally {
+      t.renderer.destroy();
+    }
+  });
   test("successful Starred add updates tags + starred registry and clears the error", async () => {
     const t = await createTestRenderer({ width: 60, height: 20 });
     try {
@@ -484,8 +519,8 @@ describe("mountTagsSection write honesty", () => {
       failReads = true;
       addViaButton(byId, "Starred");
       await settle(t, () => errorText(byId).includes("tag write failed"));
-      // both failure re-reads (registry resync + list sync) have run and failed
-      await settle(t, () => reads >= 3);
+      // the failure list re-read has run and failed (no registry resync read)
+      await settle(t, () => reads >= 2);
       await new Promise((r) => setTimeout(r, 50));
       await flush(t);
       // a failed read is not empty truth: the registry keeps its state and
@@ -498,7 +533,7 @@ describe("mountTagsSection write honesty", () => {
     }
   });
 
-  test("partially failed re-read resyncs only the paths that read, and unions the successes", async () => {
+  test("failed Starred write never moves the registry from a re-read; list still unions successes", async () => {
     const t = await createTestRenderer({ width: 60, height: 20 });
     try {
       const { deps, starredAdded, starredRemoved } = mkDeps({ mdls: "(Red)", failFor: "Starred" });
@@ -515,12 +550,13 @@ describe("mountTagsSection write honesty", () => {
       phase2 = true;
       addViaButton(byId, "Starred");
       await settle(t, () => errorText(byId).includes("tag write failed"));
-      // a.txt read back Starred (landed despite the failure): re-added.
-      await settle(t, () => starredAdded.length === 1);
+      // both execs failed (per-path [false, false]): the registry stays
+      // untouched even though a.txt's re-read shows Starred — registry
+      // truth comes from landed results, never from mdls
+      await settle(t, () => listTags(byId).join(",") === "Red,Starred");
       await new Promise((r) => setTimeout(r, 50));
       await flush(t);
-      // b.txt's read failed: its registry entry is left alone, never removed
-      expect(starredAdded).toEqual(["/x/a.txt"]);
+      expect(starredAdded).toEqual([]);
       expect(starredRemoved).toEqual([]);
       expect(listTags(byId)).toEqual(["Red", "Starred"]);
     } finally {

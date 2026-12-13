@@ -411,17 +411,20 @@ export type TagWriteDeps = StarTagDeps & { platform?: string };
 // only when all of them land. False (never throws) off darwin, when the CLI
 // is absent, or when any exec throws/rejects — a success claim with a failed
 // write would diverge the UI from the Finder tags on disk.
-export const writeFinderTags = async (deps: TagWriteDeps, argvs: string[][]): Promise<boolean> => {
-  if (!isDarwin(deps.platform ?? process.platform)) return false;
+export const writeFinderTagsPerPath = async (deps: TagWriteDeps, argvs: string[][]): Promise<boolean[]> => {
+  if (!isDarwin(deps.platform ?? process.platform)) return argvs.map(() => false);
   const tagBin = deps.which("tag");
-  if (!tagBin) return false;
+  if (!tagBin) return argvs.map(() => false);
   const results = await Promise.allSettled(
     argvs.map(async (args) => {
       await deps.exec(tagBin, args);
     }),
   );
-  return results.every((r) => r.status === "fulfilled");
+  return results.map((r) => r.status === "fulfilled");
 };
+
+export const writeFinderTags = async (deps: TagWriteDeps, argvs: string[][]): Promise<boolean> =>
+  (await writeFinderTagsPerPath(deps, argvs)).every(Boolean);
 
 export type TagMergeOp = {
   op: "add" | "remove";

@@ -4,7 +4,14 @@ import { promisify } from "node:util";
 import { destroyChildren } from "../lib/uiutil";
 import { applySurface, btnSurface, rowSurface, type UiStyle } from "./style";
 import type { Theme } from "../config/config";
-import { isDarwin, mergeTagChange, readFinderTags, tagAddArgs, tagRemoveArgs, writeFinderTags } from "../fs/darwin";
+import {
+  isDarwin,
+  mergeTagChange,
+  readFinderTags,
+  tagAddArgs,
+  tagRemoveArgs,
+  writeFinderTagsPerPath,
+} from "../fs/darwin";
 import { starredRegistryAdd, starredRegistryRemove } from "../fs/recent";
 import { hoverEvents } from "./ui-slots";
 import type { MaybeNode, NodeLike } from "../lib/node-like";
@@ -43,6 +50,9 @@ export type TagsDeps = {
   platform?: string;
   starredAdd?: (p: string) => void;
   starredRemove?: (p: string) => void;
+  // per-path write seam: one landed flag per argv, aligned with paths.
+  // Absent = writeFinderTagsPerPath over which/exec above.
+  write?: (argvs: string[][]) => Promise<boolean[]>;
 };
 
 export type TagsCtx = {
@@ -57,7 +67,7 @@ export type TagsCtx = {
 // apply to (single file or the whole multi-selection).
 export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[], deps: TagsDeps = {}): void => {
   const which = deps.which ?? ((bin: string) => Bun.which(bin));
-  // NO .catch(() => {}) here: a rejected exec must reach writeFinderTags so
+  // NO .catch(() => {}) here: a rejected exec must reach the per-path write so
   // a failed write reports failure instead of a false success.
   const exec = deps.exec ?? ((bin: string, args: string[]) => execFileP(bin, args, { timeout: 10_000 }));
   const run = deps.run ?? ((bin: string, args: string[]) => execFileP(bin, args, { timeout: 10_000 }));
@@ -69,8 +79,8 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[],
   const colors = ctx.colors();
 
   const read = (p: string): Promise<string[] | null> => readFinderTags({ run, platform: deps.platform }, p);
-  const write = (argvs: string[][]): Promise<boolean> =>
-    writeFinderTags({ which, exec, platform: deps.platform }, argvs);
+  const write = (argvs: string[][]): Promise<boolean[]> =>
+    deps.write ? deps.write(argvs) : writeFinderTagsPerPath({ which, exec, platform: deps.platform }, argvs);
 
   // union across the selection; a single file is just its own tags
   let tags: string[] = [];
@@ -185,27 +195,6 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[],
 
   const syncAfterWrite = (): void => startRead();
 
-  // Starred registry resync after a FAILED write: writeFinderTags settles
-  // every path, so some paths may have landed the Starred change while
-  // others threw. Re-read each path and assert the registry from disk truth
-  // (Starred present → add, absent → remove) instead of moving every path
-  // from the pre-write state. Suppressed on a superseded mount, like every
-  // other settle here (the new mount reads disk/registry itself).
-  const resyncStarredFromDisk = (): void => {
-    void Promise.all(paths.map(read)).then((lists) => {
-      if (!isLive()) return;
-      lists.forEach((l, i) => {
-        const p = paths[i];
-        if (!p) return;
-        // a failed read says nothing about this path: leave its registry
-        // entry exactly as it was (never unregister a landed Starred)
-        if (l === null) return;
-        if (l.includes("Starred")) starredAdd(p);
-        else starredRemove(p);
-      });
-    });
-  };
-
   const removeTag = async (tag: string): Promise<void> => {
     // CLI absent: the static text above already says edits are disabled, so
     // neither the optimistic list nor the mdls merge may claim the removal
@@ -214,18 +203,26 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[],
       return;
     }
     // a fully landed write moves the list/registry optimistically below.
-    // A FAILED write may still have partially landed (writeFinderTags
-    // settles every path), so on failure: no intended push, no pre-write
-    // registry move — re-read disk truth (syncAfterWrite, plus the Starred
-    // registry resync) and say the list was refreshed, never "unchanged".
-    const ok = await write(paths.map((p) => tagRemoveArgs(tag, p)));
+    // A FAILED write may still have partially landed (the write settles
+    // every path), so on failure: no intended push — the Starred registry
+    // moves only for landed paths (below) — re-read disk truth
+    // (syncAfterWrite) and say the list was refreshed, never "unchanged".
+    const results = await write(paths.map((p) => tagRemoveArgs(tag, p)));
     // a superseded mount must not touch the rebuilt dialog (list, error,
     // starred registry) — its write already landed on disk, but the new
     // mount reads disk for itself
     if (!isLive()) return;
-    if (!ok) {
+    if (!results.every(Boolean)) {
       setError(` tag write failed \u2014 see refreshed list`);
-      if (tag === "Starred") resyncStarredFromDisk();
+      // Registry moves ONLY from per-path landed results: mdls lags the
+      // index after a tag write, so a re-read can miss a landed Starred
+      // change and must never unregister/re-add from it. Failed paths
+      // keep their registry entry untouched.
+      if (tag === "Starred")
+        results.forEach((landed, i) => {
+          const p = paths[i];
+          if (landed && p) void starredRemove(p);
+        });
       syncAfterWrite();
       return;
     }
@@ -235,7 +232,7 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[],
     renderList();
     // the starred registry IS the Starred Finder tag on macOS (see
     // syncStarTag): removing the tag must also leave the Starred view
-    if (tag === "Starred") for (const p of paths) starredRemove(p);
+    if (tag === "Starred") for (const p of paths) void starredRemove(p);
     syncAfterWrite();
   };
 
@@ -246,20 +243,24 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[],
       renderList();
       return;
     }
-    const ok = await write(paths.map((p) => tagAddArgs(tag, p)));
+    const results = await write(paths.map((p) => tagAddArgs(tag, p)));
     if (!isLive()) return;
-    if (!ok) {
+    if (!results.every(Boolean)) {
       // partial landing possible (see removeTag): refresh from disk truth,
       // never claim the tag is unchanged
       setError(` tag write failed \u2014 see refreshed list`);
-      if (tag === "Starred") resyncStarredFromDisk();
+      if (tag === "Starred")
+        results.forEach((landed, i) => {
+          const p = paths[i];
+          if (landed && p) void starredAdd(p);
+        });
       syncAfterWrite();
       return;
     }
     setError("");
     intended.push({ op: "add", tag });
     if (!tags.includes(tag)) tags = [...tags, tag].sort((a, b) => a.localeCompare(b));
-    if (tag === "Starred") for (const p of paths) starredAdd(p);
+    if (tag === "Starred") for (const p of paths) void starredAdd(p);
     try {
       const input = ctx.byId(TAG_INPUT_ID);
       // clear only the submitted text: a draft typed while the tag CLI write
