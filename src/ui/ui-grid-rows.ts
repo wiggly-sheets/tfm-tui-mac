@@ -11,7 +11,7 @@
 
 import { Box, Text } from "@opentui/core";
 import { errMessage } from "../lib/uiutil";
-import { readlinkSync } from "node:fs";
+import { readlinkSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileIconFor, fileIsImage, fileIsVideo } from "../fs/filetype";
 import type { Entry } from "../fs/listing";
@@ -58,6 +58,53 @@ export const thumbStatsChanged = (prev: Entry[] | null, next: Entry[]): boolean 
   }
   return false;
 };
+
+// Per-entry signature parts for the grid repaint gate (ui-grid entryParts):
+// name + link-own size/mtime first, then — for links only (rare, so the
+// extra syscalls stay bounded) — the readlink target, and for
+// thumb-eligible links the FOLLOW stat's size/mtime. Entry stats are
+// lstat link-own, so a retarget or a target edit changes neither: without
+// these suffixes the sig early-out in ui-grid fires before the
+// thumbStatsChanged gate below ever runs, and the stale label/thumbnail
+// survive. try/catch keeps a vanished link at the plain format.
+export const entrySigParts = (list: Entry[], keyFor: (e: Entry) => string): string[] =>
+  list.map((e) => {
+    let part = `${e.name}\u0000${e.size ?? ""}\u0000${e.mtimeMs ?? ""}`;
+    if (e.isLink) {
+      const key = keyFor(e);
+      let target = "";
+      try {
+        target = readlinkSync(key);
+      } catch {}
+      part += `\u0000${target}`;
+      if (thumbEligible(e)) {
+        let follow = "";
+        try {
+          const st = statSync(key);
+          follow = `${st.size}\u0000${st.mtimeMs}`;
+        } catch {}
+        part += `\u0000${follow}`;
+      }
+    }
+    return part;
+  });
+
+// Structural sig parts (ui-grid structParts): name+isDir, plus the readlink
+// target for links — the row label shows the target basename, so a retarget
+// is structural even when name/isDir/stats all match; without it a retarget
+// lands in the stats-only fast path and the stale label survives.
+export const entryStructParts = (list: Entry[], keyFor: (e: Entry) => string): string[] =>
+  list.map((e) => {
+    let part = `${e.name}\u0000${e.isDir ? 1 : 0}`;
+    if (e.isLink) {
+      let target = "";
+      try {
+        target = readlinkSync(keyFor(e));
+      } catch {}
+      part += `\u0000${target}`;
+    }
+    return part;
+  });
 
 // --- thumbnail plan: image/video entries get an empty slot until the
 // async raster lands (no icon->photo swap). Videos need ffmpeg for the

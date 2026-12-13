@@ -18,7 +18,14 @@ import { destroyChildren, destroyNode, errMessage } from "../lib/uiutil";
 import { TileVisual } from "../input/grid-input";
 import { fit } from "./style";
 import type { FileAnimMode } from "./ui-grid-anim";
-import { fmtDateShort, loadingNodeId, makeGridBuilders, thumbStatsChanged } from "./ui-grid-rows";
+import {
+  entrySigParts,
+  entryStructParts,
+  fmtDateShort,
+  loadingNodeId,
+  makeGridBuilders,
+  thumbStatsChanged,
+} from "./ui-grid-rows";
 import type { ScrollerLike } from "../lib/node-like";
 import type { GridCtx, GridState } from "./ui-grid-types";
 
@@ -548,9 +555,9 @@ export const makeGridRenderer = (ctx: GridCtx) => {
     // share (they run on the same pass: signature check, then the claim/anim
     // signature); structOf wants name+isDir and keeps its own map.
     const entryParts = (list: Entry[] | string): string[] =>
-      typeof list === "string" ? [list] : list.map((e) => `${e.name}\u0000${e.size ?? ""}\u0000${e.mtimeMs ?? ""}`);
+      typeof list === "string" ? [list] : entrySigParts(list, entryKey);
     const structParts = (list: Entry[] | string): string[] =>
-      typeof list === "string" ? [list] : list.map((e) => `${e.name}\u0000${e.isDir ? 1 : 0}`);
+      typeof list === "string" ? [list] : entryStructParts(list, entryKey);
     const sigOf = (parts: string[]): string => JSON.stringify([...baseParts, ...parts]);
     // The pane is showing THIS listing now — claim it. NEVER call before the
     // paint (see dropPaintClaim) and never from the placeholder: a claim for a
