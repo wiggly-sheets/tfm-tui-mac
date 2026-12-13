@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { makeUrlOpener } from "./open-url";
-import { writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 describe("makeUrlOpener", () => {
   test("opens the URL through xdg-open, silently on success", () => {
@@ -75,6 +77,53 @@ describe("makeUrlOpener", () => {
     fails[0]?.(new Error("spawn open ENOENT"));
     expect(spawns[2]?.cmd).toBe("/usr/bin/osascript");
     expect(notifies).toEqual([]);
+  });
+
+  test("darwin reveal accepts a dangling symlink (Finder reveals the link)", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tfm-reveal-dangle-"));
+    const link = path.join(dir, "dangling");
+    symlinkSync(path.join(dir, "gone.txt"), link);
+    const spawns: Array<{ cmd: string; args: string[] }> = [];
+    const notifies: unknown[][] = [];
+    try {
+      const { revealPath } = makeUrlOpener({
+        spawn: ((cmd: string, args: string[]) => {
+          spawns.push({ cmd, args });
+          return { unref: () => {} };
+        }) as never,
+        notify: ((...a: unknown[]) => void notifies.push(a)) as never,
+        platform: "darwin",
+      });
+      revealPath(link);
+      expect(spawns).toEqual([{ cmd: "open", args: ["-R", link] }]);
+      expect(notifies).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("plain open of a dangling symlink still fails honestly on darwin", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "tfm-open-dangle-"));
+    const link = path.join(dir, "dangling");
+    symlinkSync(path.join(dir, "gone.txt"), link);
+    const spawns: string[] = [];
+    const notifies: Array<[string, string?, string?]> = [];
+    try {
+      const { openUrl } = makeUrlOpener({
+        spawn: ((cmd: string) => {
+          spawns.push(cmd);
+          return { unref: () => {} };
+        }) as never,
+        notify: ((msg: string, title?: string, level?: string) => void notifies.push([msg, title, level])) as never,
+        platform: "darwin",
+      });
+      openUrl(link);
+      expect(spawns).toEqual([]);
+      expect(notifies[0]?.[0]).toContain("no such file or directory");
+      expect(notifies[0]?.[2]).toBe("error");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("darwin refuses a vanished file before spawning open (honest toast)", () => {

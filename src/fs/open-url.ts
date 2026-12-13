@@ -6,7 +6,7 @@
 // child, so a wedged helper holds no queue. `spawn` is injectable for tests.
 import { spawnSafe } from "./spawn-safe";
 import { finderOpenArgs, finderRevealArgs, isDarwin, openerBin } from "./darwin";
-import { statSync } from "node:fs";
+import { lstatSync, statSync } from "node:fs";
 import path from "node:path";
 import type { NotifyLevel } from "../lib/notify-level";
 
@@ -37,10 +37,13 @@ export const spawnOpenTarget = (
   // check existence before spawning — on darwin `open` exits 0 even for missing
   // files, which would silently swallow the error. Skip for URLs (have scheme).
   const isUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(target);
+  // darwin reveal targets the link itself (open -R can reveal a dangling
+  // symlink Finder shows), so lstat it; every other path follows the link
+  const darwinReveal = reveal && darwin;
   if (!isUrl) {
     try {
-      const st = statSync(finalTarget);
-      if (!st.isFile() && !st.isDirectory()) {
+      const st = darwinReveal ? lstatSync(finalTarget) : statSync(finalTarget);
+      if (!st.isFile() && !st.isDirectory() && !(darwinReveal && st.isSymbolicLink())) {
         onFail(new Error(`not a file or directory: ${finalTarget}`));
         return;
       }
