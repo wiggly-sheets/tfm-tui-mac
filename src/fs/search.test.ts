@@ -1,5 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fdArgs, parseSearchPaths, searchTree } from "./search";
@@ -146,6 +156,45 @@ describe("searchTree", () => {
     });
     expect(entries).toEqual([]);
     expect(calls).toBe(0);
+  });
+
+  test("default fd runner reads a real shim's stdout", async () => {
+    W(path.join(dir, "bar.txt"));
+    const shim = path.join(dir, "fd-ok.sh");
+    writeFileSync(shim, `#!/bin/sh\nprintf '%s\\n' '${path.join(dir, "bar.txt")}'\n`);
+    chmodSync(shim, 0o755);
+    const entries = await searchTree(dir, "bar", { fdBin: shim });
+    expect(entries.map((e) => e.name)).toEqual(["bar.txt"]);
+  });
+
+  test("abort settles when a descendant holds fd stdout open", async () => {
+    const pidfile = path.join(dir, "sleep.pid");
+    const shim = path.join(dir, "fd-shim.sh");
+    writeFileSync(shim, `#!/bin/sh\nsleep 10 &\necho $! > '${pidfile}'\nwait\n`);
+    chmodSync(shim, 0o755);
+    const ac = new AbortController();
+    const pending = searchTree(dir, "bar", { fdBin: shim, signal: ac.signal });
+    for (let i = 0; i < 200 && !existsSync(pidfile); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    ac.abort();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const raced = await Promise.race([
+      pending,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), 3000);
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    try {
+      expect(raced).toEqual([]);
+    } finally {
+      try {
+        const pid = Number(readFileSync(pidfile, "utf8").trim());
+        if (pid) process.kill(pid, "SIGKILL");
+      } catch {}
+      await Promise.race([pending.catch(() => []), new Promise((r) => setTimeout(r, 1000))]);
+    }
   });
 
   test("abort during fd yields no results and never throws", async () => {

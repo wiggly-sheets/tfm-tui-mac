@@ -49,32 +49,49 @@ export const parseSearchPaths = (stdout: string): string[] =>
 const defaultRunFd = async (bin: string, args: string[], cwd: string, signal?: AbortSignal): Promise<string | null> => {
   try {
     const proc = Bun.spawn([bin, ...args], { cwd, stdout: "pipe", stderr: "ignore", stdin: "ignore" });
+    // manual reader drain (mirrors src/fs/bat.ts): a Response.text() drain
+    // cannot be cancelled, so a descendant inheriting stdout (a script shim
+    // spawning the real fd, a wedged FUSE cwd) would strand the await after
+    // fd itself dies; cancelling the reader settles the drain, keeping the
+    // partial text drained so far
+    const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+    const drain = async (): Promise<string> => {
+      const decoder = new TextDecoder();
+      let text = "";
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) text += decoder.decode(value, { stream: true });
+        }
+      } catch {
+        // a cancelled reader settles the loop here: keep what drained so far
+      }
+      return text + decoder.decode(new Uint8Array(0));
+    };
     let escalateTimer: ReturnType<typeof setTimeout> | null = null;
     const onAbort = (): void => {
       try {
         proc.kill("SIGTERM");
       } catch {}
+      void reader.cancel().catch(() => {});
       // a SIGTERM-immune child (wedged FUSE) would hold proc.exited past every
-      // timer: escalate once, cleared on exit below
+      // timer: escalate once, cleared in the finally below
       if (escalateTimer === null) {
         escalateTimer = setTimeout(() => {
           try {
             proc.kill("SIGKILL");
           } catch {}
+          void reader.cancel().catch(() => {});
         }, 2000);
       }
     };
-    void proc.exited.then(() => {
-      if (escalateTimer !== null) clearTimeout(escalateTimer);
-    });
     // a wedged fd (stale NFS/FUSE cwd) must not burn until the next keystroke:
     // time out like every other helper read (10s) and let the walk take over
     const timer = setTimeout(onAbort, 10_000);
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      const out = new Response(proc.stdout).text();
-      const code = await proc.exited;
-      const text = await out;
+      const [text, code] = await Promise.all([drain(), proc.exited]);
       // aborted = empty result, NOT a failure — null would trigger the walk
       if (signal?.aborted) return "";
       // fd exits 1 on "no matches" — that's still a valid answer (no fallback);
@@ -83,7 +100,11 @@ const defaultRunFd = async (bin: string, args: string[], cwd: string, signal?: A
       return text;
     } finally {
       clearTimeout(timer);
+      if (escalateTimer !== null) clearTimeout(escalateTimer);
       signal?.removeEventListener("abort", onAbort);
+      try {
+        reader.releaseLock();
+      } catch {}
     }
   } catch {
     return null;
