@@ -436,7 +436,7 @@ export const makePreview = (ctx: PreviewCtx) => {
       return;
     }
 
-    if (!isTextLike(key) || st.size > TEXT_PREVIEW_MAX) return;
+    if (!isTextLike(key) || !st.isFile() || st.size > TEXT_PREVIEW_MAX) return;
 
     // Lazy plain-text read: only the first 64 KiB is rendered, read exactly
     // that much instead of buffering the whole file just to slice it.

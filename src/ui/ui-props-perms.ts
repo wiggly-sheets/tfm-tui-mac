@@ -134,6 +134,7 @@ export const mountPermsEditor = (ctx: PermsCtx, deps: PermsDeps): void => {
   // (content sniff shared with the open-path leaf in fs/executable)
   const execCapable = ((): boolean => {
     if (isDirTarget) return false;
+    if (!st.isFile()) return false;
     if (st.mode & 0o111) return true;
     const ext = path.extname(targetPath).slice(1).toLowerCase();
     if (["sh", "bash", "zsh", "py", "pl", "rb", "run"].includes(ext)) return true;

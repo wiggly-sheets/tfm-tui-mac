@@ -10,6 +10,7 @@ import {
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 import type { MaybeNode } from "../lib/node-like";
 import { mkdtempSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { defaultConfig, type Theme } from "../config/config";
@@ -939,5 +940,39 @@ describe("preview rich rendering", () => {
       expect(body).toBeTruthy();
       expect(body.wrapMode).toBe(mode);
     }
+  });
+});
+
+describe("preview FIFO gate", () => {
+  test("a FIFO named .txt returns without reading (no hanging slice read)", async () => {
+    const fifo = path.join(tmpDir, "pipe.txt");
+    const mk = spawnSync("mkfifo", [fifo]);
+    expect(mk.status).toBe(0);
+    const { clock, p, codeNodes, realPane } = mkLivePreview(fifo);
+    const origFile = (Bun as any).file;
+    let fileReads = 0;
+    (Bun as any).file = (target: unknown, ...rest: unknown[]) => {
+      if (String(target) === fifo) {
+        fileReads++;
+        return { slice: () => ({ text: () => new Promise<string>(() => {}) }) };
+      }
+      return origFile(target as never, ...(rest as never[]));
+    };
+    const started = Date.now();
+    try {
+      p.renderPreview();
+      clock.flush();
+      expect(await settleUntil(t, () => (realPane() as any).getChildrenCount() >= 2)).toBe(true);
+      const deadline = Date.now() + 500;
+      while (Date.now() < deadline) {
+        await t.renderOnce();
+        await Bun.sleep(10);
+      }
+    } finally {
+      (Bun as any).file = origFile;
+    }
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(fileReads).toBe(0);
+    expect(codeNodes()).toHaveLength(0);
   });
 });
