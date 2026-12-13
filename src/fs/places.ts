@@ -81,7 +81,9 @@ export const loadSystemPlaces = async (): Promise<SystemPlaces> => {
   // a FAILED mount probe is UNKNOWN, not "no devices": keep the last list so
   // one wedged diskutil/lsblk does not empty the Devices section
   sysMounts = mounts ?? sysMounts;
-  sysNetwork = network;
+  // a FAILED network probe is UNKNOWN, not "none mounted": keep the last
+  // group so one wedged mount probe does not blank the Network section
+  sysNetwork = network ?? sysNetwork;
   // copied one level deep: fresh arrays AND fresh elements (every entry is a
   // flat plain object), so a caller mutating its snapshot must never corrupt
   // the module globals the no-arg readers (loadedSystemPlaces/isBookmarked) use

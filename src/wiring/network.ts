@@ -198,7 +198,7 @@ export const wireNetwork = (deps: {
         .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/]*@/i, "$1")
         .replace(/\/+$/, "")
         .toLowerCase();
-      const mounts = await darwinNetworkMounts();
+      const mounts = (await darwinNetworkMounts()) ?? [];
       const hit =
         mounts.find((m) => m.uri.replace(/\/+$/, "").toLowerCase() === norm) ??
         (mountPath ? mounts.find((m) => m.path === mountPath) : undefined);
@@ -227,7 +227,7 @@ export const wireNetwork = (deps: {
       readdir: readdir,
       // darwin's registry is the mount table (already-mounted shares resolve
       // by URI); Linux keeps gvfs dir names, so the hook is absent there
-      ...(isDarwin() ? { listMounts: () => darwinNetworkMounts() } : {}),
+      ...(isDarwin() ? { listMounts: async () => (await darwinNetworkMounts()) ?? [] } : {}),
       notify: (m, t, l) => {
         try {
           notify(m, t, l);

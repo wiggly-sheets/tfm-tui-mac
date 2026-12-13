@@ -40,17 +40,24 @@ const makeSink = (opts: {
 };
 
 describe("listNetworkMounts", () => {
-  test("parses gvfs dirs, skips unparseable names, tolerates a missing root", async () => {
+  test("parses gvfs dirs, skips unparseable names", async () => {
     const mounts = await listNetworkMounts(
       async () => ["sftp:host=example.com,user=bob", "junk", "smb-share:server=nas,share=pub"],
       "linux",
     );
-    expect(mounts.map((m) => m.path)).toEqual([
+    expect(mounts!.map((m) => m.path)).toEqual([
       "/run/user/4242/gvfs/sftp:host=example.com,user=bob",
       "/run/user/4242/gvfs/smb-share:server=nas,share=pub",
     ]);
-    expect(mounts[0]!.uri).toBe("sftp://bob@example.com/");
-    await expect(listNetworkMounts(async () => Promise.reject(new Error("ENOENT")), "linux")).resolves.toEqual([]);
+    expect(mounts![0]!.uri).toBe("sftp://bob@example.com/");
+  });
+
+  // three-state channel (mirrors listMounts): a thrown readdir is a FAILED
+  // probe = unknown (null), not "none mounted"; an empty dir is a successful
+  // probe with no mounts ([]). Callers keep last-good on null.
+  test("failed readdir resolves null (unknown); empty dir resolves [] (none mounted)", async () => {
+    await expect(listNetworkMounts(async () => Promise.reject(new Error("ENOENT")), "linux")).resolves.toBeNull();
+    await expect(listNetworkMounts(async () => [], "linux")).resolves.toEqual([]);
   });
 });
 

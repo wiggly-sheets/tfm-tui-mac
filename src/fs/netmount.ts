@@ -42,8 +42,10 @@ const lastLine = (s: string): string =>
 
 // active network mounts. Linux: gvfs FUSE dirs under the runtime dir.
 // Darwin: smbfs rows of the mount table (Finder mounts under /Volumes;
-// mountText injectable so tests never shell out). Unreadable/missing = none.
-export const darwinNetworkMounts = async (mountText?: string): Promise<NetworkMount[]> => {
+// mountText injectable so tests never shell out). Three-state channel
+// (mirrors listMounts): [] = probe succeeded, none mounted; null = probe
+// FAILED (unknown — callers keep last-good). A successful empty parse stays [].
+export const darwinNetworkMounts = async (mountText?: string): Promise<NetworkMount[] | null> => {
   try {
     const text = mountText ?? String((await promisify(execFile)("mount", [], { timeout: 10_000 })).stdout ?? "");
     return parseSmbMounts(parseMountTable(text ?? "")).map((m) => ({
@@ -53,7 +55,7 @@ export const darwinNetworkMounts = async (mountText?: string): Promise<NetworkMo
       scheme: m.uri.slice(0, m.uri.indexOf(":")),
     }));
   } catch {
-    return [];
+    return null;
   }
 };
 
@@ -61,7 +63,7 @@ export const listNetworkMounts = async (
   readdirImpl: (dir: string) => Promise<string[]> = (d) => readdir(d),
   platform: string = process.platform,
   mountText?: string,
-): Promise<NetworkMount[]> => {
+): Promise<NetworkMount[] | null> => {
   if (isDarwin(platform)) return darwinNetworkMounts(mountText);
   try {
     const dir = gvfsRoot(platform);
@@ -74,7 +76,10 @@ export const listNetworkMounts = async (
     }
     return out;
   } catch {
-    return [];
+    // failed probe = unknown (null), not "none mounted" — ENOENT when gvfs
+    // is absent also lands here and preserves last-good, which is harmless:
+    // the next successful readdir replaces it. Mirrors mounts semantics.
+    return null;
   }
 };
 

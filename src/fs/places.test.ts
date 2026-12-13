@@ -206,6 +206,36 @@ describe("overlapping loads (generation guard)", () => {
   });
 });
 
+describe("network probe failure preservation", () => {
+  test("a failed network probe (null) keeps the last network group instead of blanking it", async () => {
+    const mount = {
+      path: "/run/user/4242/gvfs/smb-share:server=nas,share=pub",
+      uri: "smb://nas/pub",
+      label: "nas/pub",
+      scheme: "smb",
+    };
+    let calls = 0;
+    const spy = spyOn(netmount, "listNetworkMounts").mockImplementation(async () => {
+      calls++;
+      // first load: one active mount; second load: probe FAILED (null = unknown)
+      return calls === 1 ? [mount] : null;
+    });
+    const tmp = mkdtempAndDirs();
+    try {
+      process.env.XDG_CONFIG_HOME = tmp.configHome;
+      await loadSystemPlaces();
+      expect(loadedSystemPlaces().network).toEqual([mount]);
+      await loadSystemPlaces();
+      // null must preserve last-good, exactly like the mounts three-state
+      // channel; pre-fix the blind assign (+ [] on failure) blanked the group
+      expect(loadedSystemPlaces().network).toEqual([mount]);
+    } finally {
+      spy.mockRestore();
+      rmSync(tmp.root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("virtual place uris used by places", () => {
   test("recent/starred are virtual", () => {
     expect(isVirtualUri("recent://")).toBe(true);
