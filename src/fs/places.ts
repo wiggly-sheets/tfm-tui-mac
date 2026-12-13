@@ -237,7 +237,17 @@ const writeBookmarked = async (dir: string, on: boolean): Promise<void> => {
     lines = (await readFile(file, "utf8")).split("\n");
   } catch {}
   const uri = pathToUri(dir);
-  const kept = lines.filter((l) => l.trim() && l.split(" ")[0] !== uri);
+  const target = path.resolve(dir);
+  // drop by DECODED path, not raw token: a hand-written line may encode the
+  // same dir differently (literal "+" vs "%2B") and must still toggle off /
+  // dedupe; non-file or undecodable tokens keep their line
+  const kept = lines.filter((l) => {
+    if (!l.trim()) return false;
+    const tok = l.split(" ")[0] ?? "";
+    if (tok === uri) return false;
+    const decoded = fileUriToPath(tok);
+    return !(decoded !== null && path.resolve(decoded) === target);
+  });
   if (on) kept.push(uri);
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, kept.join("\n") + (kept.length ? "\n" : ""), "utf8");

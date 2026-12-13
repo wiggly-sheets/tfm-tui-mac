@@ -391,6 +391,51 @@ describe("setBookmarked write lane", () => {
     }
   });
 
+  test("toggle-off removes a hand-written literal-+ bookmark line (equivalent encoding)", async () => {
+    const root = path.join(os.tmpdir(), `tfm-bm-lit-${process.pid}-${Math.random().toString(36).slice(2)}`);
+    const configHome = path.join(root, "config");
+    const bmFile = path.join(configHome, "gtk-3.0", "bookmarks");
+    const dirPlus = path.join(root, "a+bnd");
+    const dirOther = path.join(root, "other");
+    mkdirSync(path.join(configHome, "gtk-3.0"), { recursive: true });
+    mkdirSync(dirPlus, { recursive: true });
+    mkdirSync(dirOther, { recursive: true });
+    // hand-written line: literal "+" where pathToUri writes %2B; it decodes
+    // to dirPlus but never string-matches the canonical URI
+    writeFileSync(bmFile, `file://${dirOther} Other\nfile://${dirPlus} Label\n`);
+    process.env.XDG_CONFIG_HOME = configHome;
+    try {
+      await setBookmarked(dirPlus, false);
+      const text = readFileSync(bmFile, "utf8");
+      expect(text).toContain(`file://${dirOther} Other`);
+      expect(text).not.toContain("a+bnd");
+      expect(text).not.toContain("Label");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("toggle-on does not duplicate when an equivalent-encoding line is present", async () => {
+    const root = path.join(os.tmpdir(), `tfm-bm-lit-${process.pid}-${Math.random().toString(36).slice(2)}`);
+    const configHome = path.join(root, "config");
+    const bmFile = path.join(configHome, "gtk-3.0", "bookmarks");
+    const dirPlus = path.join(root, "a+bnd");
+    mkdirSync(path.join(configHome, "gtk-3.0"), { recursive: true });
+    mkdirSync(dirPlus, { recursive: true });
+    writeFileSync(bmFile, `file://${dirPlus} Label\n`);
+    process.env.XDG_CONFIG_HOME = configHome;
+    try {
+      await setBookmarked(dirPlus, true);
+      const lines = readFileSync(bmFile, "utf8")
+        .split("\n")
+        .filter((l) => l.trim());
+      expect(lines.filter((l) => l.includes("bnd"))).toHaveLength(1);
+      expect(lines).toHaveLength(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("a rejected write rejects (not swallowed) and does not wedge the lane", async () => {
     const root = path.join(os.tmpdir(), `tfm-bm-lane-${process.pid}-${Math.random().toString(36).slice(2)}`);
     const configHome = path.join(root, "config");
