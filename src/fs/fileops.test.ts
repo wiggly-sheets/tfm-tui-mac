@@ -1191,6 +1191,169 @@ describe("rename undo / replace-stash guards", () => {
   });
 });
 
+describe("dangling symlinks at transfer/rename gates", () => {
+  // existsSync follows links, so a dangling symlink read as absent at every
+  // gate: sources were skipped as "gone" and targets were silently replaced
+  // (or the copy engine failed) instead of taking the collision path.
+  // pathOccupied (lstat) counts the link itself as present/occupied.
+
+  test("a dangling source symlink paste-copies as a link, not 'source gone'", async () => {
+    const h = makeHarness();
+    const srcDir = path.join(ROOT, "dangle-src-dir");
+    const destDir = path.join(ROOT, "dangle-src-dest");
+    mkdirSync(srcDir, { recursive: true });
+    mkdirSync(destDir, { recursive: true });
+    const src = path.join(srcDir, "dangling.txt");
+    symlinkSync("nowhere-target", src);
+
+    await h.ops.runTransfer("copy", destDir, [src], "paste dangling");
+
+    const landed = path.join(destDir, "dangling.txt");
+    expect(lstatSync(landed).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(landed)).toBe("nowhere-target");
+    expect(h.calls.some((c) => c.includes("source gone"))).toBe(false);
+    expect(h.calls.some((c) => c.startsWith("notify:copy:success:"))).toBe(true);
+  });
+
+  test("a dangling target copy takes the collision prompt path (skip keeps the link)", async () => {
+    const h = makeHarness(); // default prompt records "conflict:prompt" and skips
+    const src = path.join(ROOT, "dangle-copy-src.txt");
+    W(src, "NEW");
+    const destDir = path.join(ROOT, "dangle-copy-dest");
+    mkdirSync(destDir, { recursive: true });
+    const target = path.join(destDir, "dangle-copy-src.txt");
+    symlinkSync("nowhere-victim", target);
+
+    await h.ops.runTransfer("copy", destDir, [src], "paste dangling target");
+
+    expect(h.calls).toContain("conflict:prompt");
+    expect(lstatSync(target).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(target)).toBe("nowhere-victim");
+    expect(readFileSync(src, "utf8")).toBe("NEW");
+    expect(h.calls.some((c) => c.includes("1 skipped"))).toBe(true);
+    expect(h.calls.some((c) => c.includes("already exists"))).toBe(false);
+  });
+
+  test("replace-stash of a dangling victim succeeds (no 'unknown error') and undo restores the link", async () => {
+    const h = makeHarness({
+      conflict: { resetPolicy: () => {}, policy: () => null, promptConflict: async () => "replace" as const },
+    });
+    const src = path.join(ROOT, "dangle-replace-src.txt");
+    W(src, "NEW");
+    const destDir = path.join(ROOT, "dangle-replace-dest");
+    mkdirSync(destDir, { recursive: true });
+    const target = path.join(destDir, "dangle-replace-src.txt");
+    symlinkSync("nowhere-victim-copy", target);
+
+    await h.ops.runTransfer("copy", destDir, [src], "paste dangling replace");
+
+    expect(lstatSync(target).isSymbolicLink()).toBe(false);
+    expect(readFileSync(target, "utf8")).toBe("NEW");
+    expect(h.calls.some((c) => c.includes("1 replaced"))).toBe(true);
+    expect(h.calls.some((c) => c.includes("unknown error"))).toBe(false);
+
+    for (const u of [...h.undoUnits()].reverse()) await u();
+    expect(lstatSync(target).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(target)).toBe("nowhere-victim-copy");
+  });
+
+  test("a dangling target rename prompts, replace stashes the victim link, undo restores it", async () => {
+    const prompted: string[] = [];
+    const h = makeHarness({
+      conflict: {
+        resetPolicy: () => {},
+        policy: () => null,
+        promptConflict: async (destPath: string) => {
+          prompted.push(destPath);
+          return "replace" as const;
+        },
+      },
+    });
+    const a = path.join(ROOT, "dangle-ren-a.txt");
+    W(a, "A");
+    const b = path.join(ROOT, "dangle-ren-b.txt");
+    symlinkSync("nowhere-victim-ren", b);
+
+    await h.ops.performRename(a, "dangle-ren-b.txt");
+
+    expect(prompted).toEqual([b]);
+    expect(readFileSync(b, "utf8")).toBe("A");
+    expect(existsSync(a)).toBe(false);
+    expect(h.calls.some((c) => c.includes("unknown error"))).toBe(false);
+    expect(h.calls.some((c) => c.startsWith("notify:rename:success:"))).toBe(true);
+
+    for (const u of [...h.undoUnits()].reverse()) await u();
+    expect(lstatSync(b).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(b)).toBe("nowhere-victim-ren");
+    expect(readFileSync(a, "utf8")).toBe("A");
+  });
+
+  test("bulk rename onto a dangling target refuses instead of silently replacing the link", async () => {
+    const h = makeHarness();
+    const from = path.join(ROOT, "dangle-bulk-a.txt");
+    W(from, "A");
+    const to = path.join(ROOT, "dangle-bulk-b.txt");
+    symlinkSync("nowhere-bulk-victim", to);
+
+    await h.ops.performBulkRename([{ from, to }]);
+
+    expect(lstatSync(to).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(to)).toBe("nowhere-bulk-victim");
+    expect(readFileSync(from, "utf8")).toBe("A");
+    expect(h.calls.some((c) => c.includes("already exists"))).toBe(true);
+    expect(h.calls.some((c) => c.startsWith("notify:rename failed:error:"))).toBe(true);
+  });
+
+  test("bulk rename of a dangling source lands (not 'source gone')", async () => {
+    const h = makeHarness();
+    const from = path.join(ROOT, "dangle-bulk-src.txt");
+    symlinkSync("nowhere-bulk-src", from);
+    const to = path.join(ROOT, "dangle-bulk-src2.txt");
+
+    await h.ops.performBulkRename([{ from, to }]);
+
+    expect(lstatSync(to).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(to)).toBe("nowhere-bulk-src");
+    expect(h.calls.some((c) => c.includes("source gone"))).toBe(false);
+    expect(h.calls).toContain("notify:rename:success:Renamed 1 item · ctrl+z to undo");
+  });
+
+  test("compress keeps a dangling source instead of filtering it out as absent", async () => {
+    const { runArchive, runs } = fakeArchive();
+    const h = makeHarness({ runArchive });
+    const destDir = path.join(ROOT, "dangle-compress-dest");
+    mkdirSync(destDir, { recursive: true });
+    const srcDir = path.join(ROOT, "dangle-compress-src");
+    mkdirSync(srcDir, { recursive: true });
+    const link = path.join(srcDir, "dangling.txt");
+    symlinkSync("nowhere-compress", link);
+
+    await h.ops.compressPaths([link], "tar.gz", destDir);
+
+    expect(h.calls.some((c) => c.includes("Nothing to compress"))).toBe(false);
+    expect(runs.some((r) => r.args.includes("-c"))).toBe(true);
+    expect(readFileSync(path.join(destDir, "dangling.txt.tar.gz"), "utf8")).toBe("archive-bytes");
+  });
+
+  test("a dangling archive output takes the collision path (skip keeps the link, tool not run)", async () => {
+    const { runArchive, runs } = fakeArchive();
+    const h = makeHarness({ runArchive }); // default prompt skips
+    const destDir = path.join(ROOT, "dangle-out-dest");
+    mkdirSync(destDir, { recursive: true });
+    const a = path.join(ROOT, "dangle-out-src", "only.txt");
+    W(a, "x");
+    const out = path.join(destDir, "only.txt.tar.gz");
+    symlinkSync("nowhere-out", out);
+
+    await h.ops.compressPaths([a], "tar.gz", destDir);
+
+    expect(h.calls).toContain("conflict:prompt");
+    expect(lstatSync(out).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(out)).toBe("nowhere-out");
+    expect(runs.some((r) => r.args.includes("-c"))).toBe(false);
+  });
+});
+
 describe("rename: target resolves to the source (case-insensitive FS model)", () => {
   // On APFS `Foo` exists because it IS `foo`; a hardlink is the portable
   // stand-in for that inode alias on case-sensitive CI. On a case-insensitive

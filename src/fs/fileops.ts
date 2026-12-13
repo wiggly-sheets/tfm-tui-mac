@@ -6,7 +6,6 @@
 // seam as grid-input.ts: no renderer imports. ---
 
 import path from "node:path";
-import { existsSync } from "node:fs";
 import { lstat, readdir, rm, rename as fsRename } from "node:fs/promises";
 import { swallow } from "../app/log";
 import {
@@ -21,6 +20,7 @@ import {
   isCrashedExtractStage,
   isReallyWithinOrEqual,
   isWithinOrEqual,
+  pathOccupied,
   rmTrashInfoForPath,
   safeRestoreMove,
   sameFile,
@@ -196,7 +196,7 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
     ctx.stashVictim ??
     (async (victimDest, units, dUnits, onStashFailed) => {
       try {
-        if (!existsSync(victimDest)) return false;
+        if (!pathOccupied(victimDest)) return false;
         const trashLoc = await xdgTrashMove(victimDest, platform);
         units.push(async () => {
           await safeRestoreMove(trashLoc, victimDest);
@@ -470,7 +470,7 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
         // land between check and act) — so this is only a fast-path hint for
         // a clear message; every op below still catches ENOENT and reports
         // "source gone" / "FAILED" instead of crashing
-        if (!existsSync(src)) {
+        if (!pathOccupied(src)) {
           gone++;
           skipped++;
           continue;
@@ -490,14 +490,14 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
         // the source itself. resolve is LEXICAL, so an existing target also
         // gets the real-identity check: a symlinked dest dir (/tmp ->
         // /private/tmp) names the same file with a different spelling.
-        const sameSpot = path.resolve(target) === path.resolve(src) || (existsSync(target) && sameEntry(target, src));
+        const sameSpot = path.resolve(target) === path.resolve(src) || (pathOccupied(target) && sameEntry(target, src));
         // nautilus semantics: paste-in-place never asks, it just makes "name (copy)"
         if (sameSpot && op === "copy") {
           target = uniqueTarget(destDir, base);
         } else if (sameSpot) {
           skipped++;
           continue;
-        } else if (existsSync(target)) {
+        } else if (pathOccupied(target)) {
           const done = ok + skipped;
           const c = await collision({
             target,
@@ -534,12 +534,12 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
             redos.push(async () => {
               // target already there = the redo's end-state; anything else is
               // a real failure and must throw so app/undo tallies it
-              if (existsSync(t)) return;
+              if (pathOccupied(t)) return;
               try {
                 await copyTreeProgressWired(s, t);
               } catch (err) {
                 // a raced occupant is the same desired end-state: silent no-op
-                if (existsSync(t)) return;
+                if (pathOccupied(t)) return;
                 throw err;
               }
             });
@@ -550,7 +550,7 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
             redos.push(async () => {
               // source gone or target occupied = intentional no-op; a real
               // move failure must throw so the redo summary reports it
-              if (!existsSync(s) || existsSync(t)) return;
+              if (!pathOccupied(s) || pathOccupied(t)) return;
               await fsMove(s, t);
             });
             dRedos.push({ op: "rename-if", from: s, to: t });
@@ -585,7 +585,7 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
             // re-check immediately before the rename: a create can land
             // between the conflict decision and here, and rename() silently
             // overwrites on POSIX. Fail loudly instead of clobbering it.
-            if (existsSync(a.target)) throw new AlreadyExistsError(path.basename(a.target));
+            if (pathOccupied(a.target)) throw new AlreadyExistsError(path.basename(a.target));
             await fsMove(a.src, a.target);
           }
           recordSuccess();
@@ -681,10 +681,10 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
     const needRenameSudo = sudoGate(`rename ${path.basename(p)}`);
     let renameUsedSudo = false;
     // case-only rename on a case-insensitive FS: `Foo` resolves to `foo`, so
-    // existsSync(finalDest) is true but the target IS the source. The
+    // pathOccupied(finalDest) is true but the target IS the source. The
     // conflict/stash path would prompt a bogus collision, and "replace" would
     // trash the source — rename straight through instead.
-    if (existsSync(finalDest) && !sameFile(p, finalDest)) {
+    if (pathOccupied(finalDest) && !sameFile(p, finalDest)) {
       // single target: the bulk policy row never shows (promptConflict only
       // offers "…all" when remaining > 0), so there is no policy to reset —
       // and a lingering batch policy must not decide a rename
@@ -713,7 +713,7 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
       redos.push(async () => {
         // missing source / occupied target = intentional no-op; a real rename
         // failure must throw so the redo summary reports it
-        if (!existsSync(p) || existsSync(finalDest)) return;
+        if (!pathOccupied(p) || pathOccupied(finalDest)) return;
         await fsRename(p, finalDest);
       });
       dRedos.push({ op: "rename-if", from: p, to: finalDest });
@@ -729,7 +729,7 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
         // the gate prompts (a concurrent create can land meanwhile) and
         // sudo mv has no no-clobber flag — re-check so a raced occupant is
         // never silently overwritten
-        if (existsSync(finalDest) && !sameFile(p, finalDest)) {
+        if (pathOccupied(finalDest) && !sameFile(p, finalDest)) {
           failure = new AlreadyExistsError(path.basename(finalDest));
         } else {
           try {
@@ -808,14 +808,14 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
         redos.push(async () => {
           // missing source / occupied target = intentional no-op; a real
           // rename failure must throw so the redo summary reports it
-          if (!existsSync(from) || existsSync(to)) return;
+          if (!pathOccupied(from) || pathOccupied(to)) return;
           await fsRename(from, to);
         });
         dRedos.push({ op: "rename-if", from, to });
         ok++;
       };
       try {
-        if (!existsSync(from)) {
+        if (!pathOccupied(from)) {
           failed++;
           failWhy.add("source gone");
           continue;
@@ -825,7 +825,7 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
         // apply) — re-check here so fsRename never silently overwrites
         // a target that resolves to the SOURCE is not a collision (case-only
         // rename on a case-insensitive FS: exists(to) is true because it IS from)
-        if (existsSync(to) && !sameFile(from, to)) {
+        if (pathOccupied(to) && !sameFile(from, to)) {
           failed++;
           failWhy.add(`already exists: ${to}`);
           continue;
@@ -839,7 +839,7 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
           // sudo mv has no no-clobber flag and the gate prompts (a concurrent
           // create can land meanwhile) — re-check so a raced occupant is
           // never silently overwritten
-          if (sudoOk && existsSync(to) && !sameFile(from, to)) {
+          if (sudoOk && pathOccupied(to) && !sameFile(from, to)) {
             failure = new AlreadyExistsError(path.basename(to));
           } else if (sudoOk) {
             try {

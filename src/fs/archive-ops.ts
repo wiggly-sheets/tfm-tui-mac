@@ -476,7 +476,7 @@ export const makeArchiveOps = (deps: ArchiveOpsDeps) => {
       ctx.notify("Can't compress here", "compress", "error");
       return;
     }
-    const srcs = paths.filter((p) => !p.includes("://") && existsSync(p));
+    const srcs = paths.filter((p) => !p.includes("://") && pathOccupied(p));
     if (!srcs.length) {
       ctx.notify("Nothing to compress", "compress", "info");
       return;
@@ -501,7 +501,7 @@ export const makeArchiveOps = (deps: ArchiveOpsDeps) => {
     const onlySrc = srcs[0];
     const base = srcs.length === 1 && onlySrc !== undefined ? path.basename(onlySrc) : "archive";
     let out = path.join(destDir, `${base}${ext}`);
-    if (existsSync(out)) {
+    if (pathOccupied(out)) {
       const c = await collision({
         target: out,
         dir: destDir,
