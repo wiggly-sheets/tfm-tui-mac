@@ -11,6 +11,9 @@ import { classifyPath } from "../fs/executable";
 import { registerSyntaxParsers } from "../ui/syntax";
 import { availableCompressionFormats, canExtract, compressionExt, compressionHint } from "../fs/archive";
 import { appsForFile, launchApp } from "../fs/apps";
+import { runBat } from "../fs/bat";
+import { THEME_PRESETS } from "../config/themes";
+import { themePresetIdx } from "../ui/settings";
 import { runSudo, sudoCatArgv } from "../fs/elevate";
 import { searchTree } from "../fs/search";
 import type { makePick } from "../ui/ui-pick";
@@ -106,6 +109,16 @@ export const wireGrid = (deps: {
     if (idx < 0) return null;
     return selection.focusKeys()[idx] ?? null;
   };
+  // app preset name for the live theme (builtins only; custom/user themes
+  // match no preset -> null -> bat keeps its own theme). Read per preview
+  // so a theme flip re-highlights via bat --theme on the next render (the
+  // preview's theme-sig cache eviction already forces the rebuild).
+  const batThemeName = (): string | null => {
+    // System (followTerminal) paints terminal colors; no preset to map
+    if (core.config.ui.followTerminal) return null;
+    const idx = themePresetIdx(THEME_PRESETS, core.config.theme);
+    return idx >= 0 ? (THEME_PRESETS[idx]?.name ?? null) : null;
+  };
   const { renderPreview: renderPreviewPane } = makePreview({
     renderer: chrome.renderer,
     byId,
@@ -141,6 +154,13 @@ export const wireGrid = (deps: {
         return null;
       }
     },
+    // bat highlight when a system bat/batcat exists (../fs/bat): bat's
+    // theme + line numbers in both the sidebar pane and the quicklook
+    // float (one shared renderInto). Null (no binary/failure) keeps the
+    // tree-sitter path — see ui-preview.
+    batEnabled: () => core.config.ui.batPreview,
+    batTheme: batThemeName,
+    batPreview: (p2, w, wrap, themeName) => runBat(p2, w, wrap, undefined, themeName ?? batThemeName()),
     pluginPreview: async (filePath) => {
       // path.extname, not split(".").pop(): dotfiles (".bashrc") have no ext,
       // "foo." has none either — the naive split claims "bashrc"/"".
