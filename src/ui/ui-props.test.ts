@@ -10,6 +10,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { chmod as fsChmod } from "node:fs/promises";
@@ -716,6 +717,69 @@ describe("image hero centering", () => {
     props.closeProps();
     expect(() => props.repaint()).not.toThrow();
     expect(byId("tfm-props")).toBeFalsy();
+  });
+});
+
+describe("hero thumbnail for symlink-to-image targets", () => {
+  test("pushes a probe job (probe=link, 0/0 placeholders), never link-own size/mtime", async () => {
+    const target = path.join(sandbox, "hero-link-target.png");
+    writeFileSync(target, "x");
+    const link = path.join(sandbox, "hero-link.png");
+    try {
+      symlinkSync(target, link);
+    } catch {
+      return;
+    }
+    thumbJobs = [];
+    props.openProperties(link);
+    await settle(() => thumbJobs.length > 0);
+    const job: any = thumbJobs.at(-1)!;
+    expect(job.path).toBe(link);
+    // grid convention for links: probe follows the link in the drain, so the
+    // raster keys on the TARGET's stat (a target edit re-rasters instead of
+    // serving the link-stat-keyed raster forever)
+    expect(job.probe).toBe(link);
+    expect(job.size).toBe(0);
+    expect(job.mtimeMs).toBe(0);
+    const { probeThumbStat } = await import("./ui-slots");
+    const before = await probeThumbStat(link);
+    expect(before?.size).toBe(lstatSync(target).size);
+    writeFileSync(target, "xxxxx");
+    const after = await probeThumbStat(link);
+    expect(after?.size).toBe(5);
+    expect(after?.size).not.toBe(before?.size);
+    props.closeProps();
+    await t.renderOnce();
+  });
+
+  test("oversize target still queues a probe job; oversize regular file queues none", async () => {
+    const bigTarget = path.join(sandbox, "hero-big-target.png");
+    writeFileSync(bigTarget, "");
+    truncateSync(bigTarget, 26214400 + 1);
+    const bigLink = path.join(sandbox, "hero-big-link.png");
+    try {
+      symlinkSync(bigTarget, bigLink);
+    } catch {
+      return;
+    }
+    thumbJobs = [];
+    props.openProperties(bigLink);
+    await settle(() => thumbJobs.length > 0);
+    // the 25 MiB gate must NOT run on the link's own (small) size: the probe
+    // decides in the drain, where an oversize target keeps its icon
+    expect((thumbJobs.at(-1) as any).probe).toBe(bigLink);
+    props.closeProps();
+    await t.renderOnce();
+
+    const bigFile = path.join(sandbox, "hero-big-regular.png");
+    writeFileSync(bigFile, "");
+    truncateSync(bigFile, 26214400 + 1);
+    thumbJobs = [];
+    props.openProperties(bigFile);
+    await t.renderOnce();
+    expect(thumbJobs).toEqual([]);
+    props.closeProps();
+    await t.renderOnce();
   });
 });
 

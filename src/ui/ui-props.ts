@@ -291,13 +291,17 @@ export const makeProps = (ctx: PropsCtx) => {
     const { aspect } = ctx.cellMetrics();
     const heroW = Math.max(1, Math.round(aspect * ICON_H));
     const isVideo = !isDirTarget && fileIsVideo(targetPath);
+    // links probe-held like the grid: st is lstat, so its size/mtime are the
+    // LINK's own — gating or keying on them let an oversize target slip the
+    // cap and served a link-stat-keyed raster after the target was edited.
+    // The drain's probeThumbStat follows the link and decides size/identity.
+    const probeLink = st.isSymbolicLink();
     const wantsThumb =
       !ctx.isTtyMode() &&
       !ctx.forceGlyph() &&
       !isDirTarget &&
       (fileIsImage(targetPath) || (isVideo && canThumbVideo())) &&
-      st.size > 0 &&
-      st.size <= 26214400;
+      (probeLink || (st.size > 0 && st.size <= 26214400));
     let heroEl: SlotElement;
     if (wantsThumb) {
       const slotId = ctx.nextIconId();
@@ -308,8 +312,11 @@ export const makeProps = (ctx: PropsCtx) => {
       ctx.pushThumbJob({
         slotId,
         path: targetPath,
-        mtimeMs: st.mtimeMs ?? 0,
-        size: st.size,
+        // grid probe placeholders (0/0): the drain replaces both from the
+        // follow-stat before rasterizing, so the raster keys on the target
+        ...(probeLink ? { probe: targetPath } : {}),
+        mtimeMs: probeLink ? 0 : (st.mtimeMs ?? 0),
+        size: probeLink ? 0 : st.size,
         wCells: heroW,
         hCells: ICON_H,
         bg: slotBg(ctx.uiStyle(), colors, colors.sidebarBg, "float"),
