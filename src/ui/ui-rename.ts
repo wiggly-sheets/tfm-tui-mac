@@ -148,16 +148,18 @@ export const makeRename = (ctx: RenameCtx) => {
             try {
               if (createKind === "folder") {
                 await mkdir(target);
-                // rmdir(k) is allowed to fail on its own: if it throws, the
-                // just-created target stays in place (orphaned but recoverable)
-                // instead of being rolled back here — the EEXIST retry below
-                // would then fail again too, and deleting the target as well
-                // would lose the user's new entry with only a toast. Net loss
-                // of both entries is worse than one leftover empty folder.
-                await rmdir(k); // placeholder is empty and ours
+                // placeholder cleanup is best-effort: it may have gained
+                // contents (ENOTEMPTY) or been removed externally (ENOENT)
+                // since creation -- the landed target stands either way, so
+                // a cleanup failure must not report the create as failed
+                try {
+                  await rmdir(k);
+                } catch {}
               } else {
                 await link(k, target); // same inode, placeholder consumed
-                await rm(k);
+                try {
+                  await rm(k);
+                } catch {}
               }
               return target;
             } catch (err) {

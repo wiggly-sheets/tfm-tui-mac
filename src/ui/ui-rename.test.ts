@@ -254,6 +254,7 @@ describe("makeRename inline-create claim race", () => {
   let t: TestRendererSetup;
   let cwdDir: string;
   let calls: string[];
+  let undoBatches: Array<{ label: string; undos: any[]; redos: any[] }>;
   let ctx: RenameCtx;
   let rename: ReturnType<typeof makeRename>;
   let rowSeq = 0;
@@ -290,6 +291,7 @@ describe("makeRename inline-create claim race", () => {
     t = await createTestRenderer({ width: 80, height: 12 });
     cwdDir = mkdtempSync(path.join(os.tmpdir(), "tfm-rename-race-"));
     calls = [];
+    undoBatches = [];
     ctx = {
       prefix: () => "tfm-",
       renderer: () => t.renderer,
@@ -309,7 +311,10 @@ describe("makeRename inline-create claim race", () => {
         calls.push(`rename:${path.basename(p)}->${name}`);
         return Promise.resolve();
       },
-      pushUndoBatch: (label) => calls.push(`undo:${label}`),
+      pushUndoBatch: (label, undos, redos) => {
+        calls.push(`undo:${label}`);
+        undoBatches.push({ label, undos, redos });
+      },
       notify: (msg, title, level) => calls.push(`notify:${title}:${level}:${msg}`),
       isVirtualCwd: () => false,
       inTrashView: () => false,
@@ -379,6 +384,32 @@ describe("makeRename inline-create claim race", () => {
       spy.mockRestore();
       rename.finishInlineRename(false);
     }
+  });
+  test("folder create commit tolerates placeholder gaining contents (rmdir ENOTEMPTY)", async () => {
+    calls.length = 0;
+    const batchIdx = undoBatches.length;
+    rename.startInlineCreate("folder");
+    await waitFor(() => rename.isRenaming(), "rename editor opens");
+    const editing = rename.renameEditKey()!;
+    // placeholder gains a file before commit: rmdir(k) will ENOTEMPTY
+    writeFileSync(path.join(editing, "kept.txt"), "keep-me");
+    await t.renderOnce();
+    const input = t.renderer.root.findDescendantById("tfm-rename-input") as any;
+    expect(input).toBeTruthy();
+    input.value = "landed-folder";
+    rename.finishInlineRename(true);
+    await waitFor(() => undoBatches.length > batchIdx, "undo batch pushed");
+    await waitFor(
+      () => calls.some((c) => c === "notify:create:success:Created landed-folder \u00b7 ctrl+z to undo"),
+      "success notify",
+    );
+    expect(calls.some((c) => c.startsWith("notify:create failed"))).toBe(false);
+    expect(existsSync(path.join(cwdDir, "landed-folder"))).toBe(true);
+    // placeholder and its contents survive: rmdir failure tolerated, not forced
+    expect(readFileSync(path.join(editing, "kept.txt"), "utf8")).toBe("keep-me");
+    // undo removes the landed folder
+    await undoBatches[batchIdx]!.undos[0]();
+    expect(existsSync(path.join(cwdDir, "landed-folder"))).toBe(false);
   });
 });
 
