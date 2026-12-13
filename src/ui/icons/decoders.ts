@@ -33,11 +33,19 @@ export const pngFromProc = (
       settle(() => reject(new Error(`${tool} timed out`)));
     }, timeoutMs);
     proc.stdout.on("data", (c: Buffer) => {
-      if (retained >= MAX_PROC_CAPTURE) return;
+      if (settled) return;
       const room = MAX_PROC_CAPTURE - retained;
-      const take = c.length > room ? c.subarray(0, room) : c;
-      chunks.push(take);
-      retained += take.length;
+      if (c.length > room) {
+        // Over the cap: the retained prefix is a truncated PNG, and callers
+        // cache resolved bytes — fail loudly instead of poisoning both caches.
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+        settle(() => reject(new Error(`${tool} output exceeded ${MAX_PROC_CAPTURE} bytes`)));
+        return;
+      }
+      chunks.push(c);
+      retained += c.length;
     });
     proc.stderr.resume();
     proc.on("error", (err) => settle(() => reject(err)));

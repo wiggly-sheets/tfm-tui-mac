@@ -44,6 +44,94 @@ export type RethemeWiring = ReturnType<typeof wireRetheme>;
 // "custom". Computed once at boot — rescanning needs a restart.
 const allPresets = [...THEME_PRESETS, ...loadUserThemes().presets];
 
+// Shared in-flight guard for plugin git operations: add, update and remove
+// all mutate a plugin dir (update and remove race on the same dir), so a
+// second activation while one is running is a no-op instead of a parallel
+// git operation colliding on the index lock.
+export type BusyGuard = {
+  tryEnter(): boolean;
+  exit(): void;
+};
+
+export const makeBusyGuard = (): BusyGuard => {
+  let busy = false;
+  return {
+    tryEnter: () => {
+      if (busy) return false;
+      busy = true;
+      return true;
+    },
+    exit: () => {
+      busy = false;
+    },
+  };
+};
+
+// Update/remove rows for one plugin, serialized through the shared guard.
+// Extracted from wireSettings so the double-activation guard is testable
+// with a gated update stub (no renderer, no real git).
+export const makePluginLifecycleOps = (deps: {
+  guard: BusyGuard;
+  dir: () => string;
+  update: (args: { dir: string; name: string }) => Promise<string>;
+  remove: (dir: string, name: string) => void;
+  confirm: (opts: { title: string; danger?: boolean }) => Promise<boolean>;
+  notify: (message: string, title?: string) => void;
+  stickyProgress(title: string, message: string): () => void;
+  refresh(): void;
+  log(message: string): void;
+}) => {
+  const updateOne = (name: string): void => {
+    if (!deps.guard.tryEnter()) return;
+    void (async () => {
+      try {
+        const doneUpdating = deps.stickyProgress("plugins", `Updating ${name}…`);
+        try {
+          const out = await deps.update({ dir: deps.dir(), name });
+          deps.log(`plugin updated: ${name}: ${out}`);
+          deps.notify(`${name}: ${out}`, "plugins");
+        } catch (err) {
+          deps.notify(errMessage(err), "plugins");
+          return;
+        } finally {
+          doneUpdating();
+        }
+        deps.refresh();
+      } finally {
+        deps.guard.exit();
+      }
+    })().catch(() => {});
+  };
+
+  const removeOne = (name: string): void => {
+    if (!deps.guard.tryEnter()) return;
+    void (async () => {
+      try {
+        // title-only (same rule as addFromUrl in wireSettings: bodies are
+        // sliced mid-sentence by the dialog)
+        const ok = await deps.confirm({
+          title: `Remove "${name}"?`,
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          deps.remove(deps.dir(), name);
+        } catch (err) {
+          deps.notify(errMessage(err), "plugins");
+          return;
+        }
+        deps.log(`plugin removed: ${name}`);
+        deps.notify(`Removed ${name}`, "plugins");
+        deps.refresh();
+      } finally {
+        deps.guard.exit();
+      }
+    })().catch(() => {});
+  };
+
+  return { updateOne, removeOne };
+};
+
 export const wireSettings = (deps: {
   core: CoreWiring;
   nav: NavWiring;
@@ -76,8 +164,9 @@ export const wireSettings = (deps: {
   // --- Plugin git installer orchestration: prompt -> validate -> danger
   // confirm -> clone/pull/rm -> rescan + live panel rebuild. Fire-and-forget
   // rows (never throws — every failure is a toast + dlog). Serialized with
-  // an in-flight guard so double-activation can't double-clone. ---
-  let installBusy = false;
+  // the shared in-flight guard (add/update/remove) so double-activation
+  // can't double-clone, double-pull or race a remove against an update. ---
+  const pluginGuard = makeBusyGuard();
   // progress lives in the toast stack (sticky, closed on settle) — never on
   // the status bar, which the selection summary reclaims mid-operation.
   // Same shape as notify(): theme fg (bare Text inherits the wrong color on
@@ -115,8 +204,7 @@ export const wireSettings = (deps: {
   };
 
   const addFromUrl = (): void => {
-    if (installBusy) return;
-    installBusy = true;
+    if (!pluginGuard.tryEnter()) return;
     void (async () => {
       try {
         if (!Bun.which("git")) {
@@ -185,47 +273,22 @@ export const wireSettings = (deps: {
         }
         refreshPluginsView();
       } finally {
-        installBusy = false;
+        pluginGuard.exit();
       }
     })().catch(() => {});
   };
 
-  const updateOne = (name: string): void => {
-    void (async () => {
-      const doneUpdating = stickyProgress("plugins", `Updating ${name}…`);
-      try {
-        const out = await updatePlugin({ dir: pluginsDir(), name });
-        dlog(`plugin updated: ${name}: ${out}`);
-        chrome.notify(`${name}: ${out}`, "plugins");
-      } catch (err) {
-        chrome.notify(errMessage(err), "plugins");
-        return;
-      } finally {
-        doneUpdating();
-      }
-      refreshPluginsView();
-    })().catch(() => {});
-  };
-
-  const removeOne = (name: string): void => {
-    void (async () => {
-      // title-only (see above — bodies are sliced mid-sentence by the dialog)
-      const ok = await plugins.confirm({
-        title: `Remove "${name}"?`,
-        danger: true,
-      });
-      if (!ok) return;
-      try {
-        removePluginDir(pluginsDir(), name);
-      } catch (err) {
-        chrome.notify(errMessage(err), "plugins");
-        return;
-      }
-      dlog(`plugin removed: ${name}`);
-      chrome.notify(`Removed ${name}`, "plugins");
-      refreshPluginsView();
-    })().catch(() => {});
-  };
+  const { updateOne, removeOne } = makePluginLifecycleOps({
+    guard: pluginGuard,
+    dir: pluginsDir,
+    update: updatePlugin,
+    remove: removePluginDir,
+    confirm: (opts) => plugins.confirm(opts),
+    notify: chrome.notify,
+    stickyProgress,
+    refresh: refreshPluginsView,
+    log: dlog,
+  });
 
   // opens inside tfm (navigate), not the OS file manager — the user stays
   // in the app and gets the grid, previews and file ops over the folder.

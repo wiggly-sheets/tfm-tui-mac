@@ -1,10 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { truncateSync, writeFileSync, existsSync, mkdtempSync, readdirSync, rmSync, chmodSync } from "node:fs";
+import { EventEmitter } from "node:events";
 import { inflateSync } from "node:zlib";
 import os from "node:os";
 import path from "node:path";
 import { glyphFor } from "./glyphs";
 import { diskCacheDir, diskCachePath } from "./icons/registry";
+import { thumbCache } from "./icons/raster-cache";
 import { resetVideoBin, videoBin } from "../fs/videobin";
 import {
   OUTLINE_ICONS,
@@ -883,7 +886,95 @@ const countBluePixels = (bytes: Uint8Array): number => {
   return n;
 };
 
-describe("pngFromProc timeout", () => {
+describe("pngFromProc", () => {
+  // mirrors MAX_PROC_CAPTURE in decoders.ts — a literal pin: raising the cap
+  // past the fake payloads must fail here, not silently pass
+  const PROC_CAP = 256 * 1024;
+
+  const fakeProc = () => {
+    const stdout = new EventEmitter();
+    const events = new EventEmitter() as EventEmitter & {
+      stdout: EventEmitter;
+      stderr: { resume: () => void };
+      kill: (signal: string) => boolean;
+    };
+    events.stdout = stdout;
+    events.stderr = { resume: () => {} };
+    const killSignals: string[] = [];
+    events.kill = (signal: string) => {
+      killSignals.push(signal);
+      return true;
+    };
+    return {
+      proc: events as unknown as ChildProcessWithoutNullStreams,
+      stdout,
+      close: (code: number) => events.emit("close", code),
+      killSignals,
+    };
+  };
+
+  test("under-cap output resolves the exact bytes", async () => {
+    const fake = fakeProc();
+    const promise = pngFromProc(fake.proc, "fake-tool", 5000);
+    fake.stdout.emit("data", Buffer.from("abc"));
+    fake.stdout.emit("data", Buffer.from("def"));
+    fake.close(0);
+    await expect(promise).resolves.toEqual(new Uint8Array(Buffer.from("abcdef")));
+    expect(fake.killSignals).toEqual([]);
+  });
+
+  test("output exactly at the cap resolves (no byte dropped)", async () => {
+    const fake = fakeProc();
+    const promise = pngFromProc(fake.proc, "fake-tool", 5000);
+    fake.stdout.emit("data", Buffer.alloc(PROC_CAP, 9));
+    fake.close(0);
+    const bytes = await promise;
+    expect(bytes.length).toBe(PROC_CAP);
+  });
+
+  test("oversized output rejects and kills the proc instead of resolving a prefix", async () => {
+    const fake = fakeProc();
+    const promise = pngFromProc(fake.proc, "fake-tool", 5000);
+    fake.stdout.emit("data", Buffer.alloc(PROC_CAP - 100, 7));
+    fake.stdout.emit("data", Buffer.alloc(200, 8)); // crosses the cap mid-stream
+    fake.close(0); // a clean exit must not resurrect the truncated prefix
+    await expect(promise).rejects.toThrow(`fake-tool output exceeded ${PROC_CAP} bytes`);
+    expect(fake.killSignals).toEqual(["SIGKILL"]);
+  });
+
+  test("oversized video output rejects and never reaches the thumb caches", async () => {
+    clearIconCaches();
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-thumb-oversize-"));
+    const prevEnv = process.env.TFM_FFMPEG;
+    resetVideoBin();
+    try {
+      // fake ffmpeg: ignores the extract args, floods stdout past the cap,
+      // exits 0 — the old code resolved the 256 KiB prefix as a good PNG
+      const fakeFfmpeg = path.join(dir, "ffmpeg");
+      writeFileSync(fakeFfmpeg, "#!/bin/sh\nhead -c 300000 /dev/zero\nexit 0\n", { mode: 0o755 });
+      chmodSync(fakeFfmpeg, 0o755);
+      process.env.TFM_FFMPEG = fakeFfmpeg;
+      resetVideoBin();
+      expect(videoBin()?.source).toBe("override");
+      const videoPath = path.join(dir, "clip.mp4");
+      writeFileSync(videoPath, Buffer.from([0x00, 0x01, 0x02, 0x03]));
+      const key = thumbCacheKey(videoPath, 4, 4, 48, 64, "#1a1b26", "video:override");
+      await expect(thumbPng(videoPath, 4, 4, 48, 64, "#1a1b26", false, true)).rejects.toThrow(/output exceeded/);
+      // memory cache: the rejected promise is dropped, never held as bytes
+      expect(thumbCache.get(key)).toBeUndefined();
+      await expect(thumbPng(videoPath, 4, 4, 48, 64, "#1a1b26", false, true)).rejects.toThrow("previously failed");
+      // disk cache: no truncated prefix persisted under the thumb key
+      expect(existsSync(diskCachePath("thumbs", "v4", key))).toBe(false);
+    } finally {
+      if (prevEnv === undefined) delete process.env.TFM_FFMPEG;
+      else process.env.TFM_FFMPEG = prevEnv;
+      resetVideoBin();
+      rmSync(dir, { recursive: true, force: true });
+      clearIconCaches();
+    }
+    // spawns a fake ffmpeg twice (the ss=1 attempt, then the ss=0 retry)
+  }, 20000);
+
   test("a hung renderer rejects instead of holding its slot forever", async () => {
     const { spawn } = await import("node:child_process");
     const proc = spawn("sleep", ["30"], { stdio: ["pipe", "pipe", "pipe"] });

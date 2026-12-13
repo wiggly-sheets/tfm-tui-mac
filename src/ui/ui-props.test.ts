@@ -11,6 +11,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { chmod as fsChmod } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Box, Yoga } from "@opentui/core";
@@ -60,6 +61,10 @@ let dirD: string;
 // walk can be HELD OPEN — the generation guard is only observable when the
 // walk resolves AFTER the dialog moved on.
 let dirStatsImpl: typeof dirWalkStats = dirWalkStats;
+// the chmod seam for the permissions editor: swapped per test so a chmod can
+// be HELD OPEN (same reason dirStatsImpl exists — the generation guard is
+// only observable when the settle lands after the dialog moved on)
+let chmodImpl: ((path: string, mode: number) => Promise<void>) | null = null;
 
 const byId = (id: string) => t.renderer.root.findDescendantById(id);
 const text = (id: string): string => {
@@ -209,6 +214,7 @@ beforeAll(async () => {
     forceGlyph: () => false,
     cellMetrics: () => ({ aspect: 0.5 }),
     dirStats: (root) => dirStatsImpl(root),
+    chmodFn: (p, m) => (chmodImpl ? chmodImpl(p, m) : fsChmod(p, m)),
     setPointer: (s) => void pointers.push(s),
   });
 });
@@ -718,6 +724,56 @@ describe("the properties dialog's generation guard", () => {
       expect(text("tfm-props-size")).toContain("4.0 KB");
     } finally {
       walk.restore();
+      props.closeProps();
+      await t.renderOnce();
+    }
+  });
+
+  test("a stale chmod settle does not paint the old file's words into a reopened dialog", async () => {
+    // fileA2: owner read+write (0o644, like fileA); fileB2: also 0o644, so
+    // A's owner "none" settle ("no access") is visibly distinct from B's
+    // untouched owner words ("read, write") if it ever paints into B.
+    const a = path.join(sandbox, "perm-stale-a.txt");
+    writeFileSync(a, "a");
+    chmodSync(a, 0o644);
+    const b = path.join(sandbox, "perm-stale-b.txt");
+    writeFileSync(b, "b");
+    chmodSync(b, 0o644);
+    let release: (() => void) | null = null;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const doRelease = (): void => release?.();
+    chmodImpl = async (p, m) => {
+      await gate;
+      await fsChmod(p, m);
+    };
+    try {
+      props.openProperties(a);
+      await t.renderOnce();
+      expect(text("tfm-props-perm-owner-words")).toBe("read, write");
+      contextMenus.length = 0;
+      down("tfm-props-perm-owner");
+      contextMenus[0]!.entries.find((e) => e.label!.includes("none"))!.action();
+      // chmod is now in flight behind the gate; swap the dialog to B
+      props.closeProps();
+      await t.renderOnce();
+      props.openProperties(b);
+      await t.renderOnce();
+      expect(text("tfm-props-perm-owner-words")).toBe("read, write");
+      // settle A's chmod for real, then let its continuation run
+      doRelease();
+      await settle(() => (lstatSync(a).mode & 0o777) === 0o044);
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      await t.renderOnce();
+      expect(text("tfm-props-perm-owner-words")).toBe("read, write");
+      expect(text("tfm-props-perm-group-words")).toBe("read");
+      expect(text("tfm-props-perm-others-words")).toBe("read");
+    } finally {
+      doRelease();
+      chmodImpl = null;
+      chmodSync(a, 0o644);
       props.closeProps();
       await t.renderOnce();
     }

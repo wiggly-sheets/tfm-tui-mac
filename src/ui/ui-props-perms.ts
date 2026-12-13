@@ -1,6 +1,6 @@
 import { Box, type MouseEvent, Text } from "@opentui/core";
 import { statSync, openSync, readSync, closeSync, type Stats } from "node:fs";
-import { chmod } from "node:fs/promises";
+import { chmod as fsChmod } from "node:fs/promises";
 import path from "node:path";
 import { isRunnableHead } from "../fs/executable";
 import { applySurface, rowSurface, slotBg, type UiStyle } from "./style";
@@ -48,10 +48,15 @@ type PermsDeps = {
   isDirTarget: boolean;
   // the dialog's shared one-row builder (label/value/id), for the owner row
   row(label: string, value: string, id?: string): SlotElement;
+  // generation guard: false once this dialog closed or was replaced by a new
+  // one — a chmod settling late must never repaint into the new dialog
+  isCurrent: () => boolean;
+  // chmod seam (tests gate it to hold a settle open; default is the real fs)
+  chmodFn?: (path: string, mode: number) => Promise<void>;
 };
 
 export const mountPermsEditor = (ctx: PermsCtx, deps: PermsDeps): void => {
-  const { panel, targetPath, st, isDirTarget, row } = deps;
+  const { panel, targetPath, st, isDirTarget, row, isCurrent, chmodFn } = deps;
   const colors = ctx.colors();
   // --- nautilus-style permissions editor: click a class to pick access,
   // checkbox toggles the execute bit ---
@@ -68,13 +73,16 @@ export const mountPermsEditor = (ctx: PermsCtx, deps: PermsDeps): void => {
   };
   const applyMode = async (nm: number): Promise<void> => {
     try {
-      await chmod(targetPath, nm);
+      await (chmodFn ?? fsChmod)(targetPath, nm);
     } catch (err) {
       // one toast, not a status write: toasts are non-modal chrome above the
       // dialog (same stack as the progress toast), so nothing fights
       ctx.notify(`Chmod failed (${fsErrText(err)})`, "permissions", "error");
       return;
     }
+    // dialog closed/replaced during the chmod: the -words ids are static,
+    // so painting now would put this file's words in the new dialog
+    if (!isCurrent()) return;
     try {
       st.mode = statSync(targetPath).mode;
     } catch {

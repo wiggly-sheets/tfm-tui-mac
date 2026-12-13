@@ -85,6 +85,9 @@ type PropsCtx = {
   // multi-selection that contains folders). It resolves ASYNCHRONOUSLY, so
   // it is also the seam the generation guard is tested through.
   dirStats?(root: string): Promise<DirStats | null>;
+  // the chmod seam for the permissions editor (tests gate it to hold a
+  // chmod settle open past a dialog close/reopen); real fs chmod by default
+  chmodFn?(path: string, mode: number): Promise<void>;
   // tty mode (linux console): hero falls back to the icon slot, the thumb
   // raster could never land. force-glyph does the same for buggy kitty impls.
   isTtyMode(): boolean;
@@ -378,6 +381,7 @@ export const makeProps = (ctx: PropsCtx) => {
 
     // --- nautilus-style permissions editor: widget + state live in
     // ./ui-props-perms (perm-class menu, exec checkbox, chmod plumbing) ---
+    const permsGen = currentGen();
     mountPermsEditor(
       {
         byId: ctx.byId,
@@ -391,7 +395,16 @@ export const makeProps = (ctx: PropsCtx) => {
         makeIconSlot: ctx.makeIconSlot,
         setPointer: ctx.setPointer,
       },
-      { panel, targetPath, st, isDirTarget, row },
+      {
+        panel,
+        targetPath,
+        st,
+        isDirTarget,
+        row,
+        // generation guard for the chmod settle (same pattern as the walks)
+        isCurrent: () => isCurrent(permsGen),
+        chmodFn: ctx.chmodFn,
+      },
     );
     // Finder tags (macOS only — the helper no-ops elsewhere)
     mountTagsSection(
