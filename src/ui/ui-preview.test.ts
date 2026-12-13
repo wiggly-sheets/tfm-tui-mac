@@ -9,7 +9,7 @@ import {
 } from "@opentui/core";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 import type { MaybeNode } from "../lib/node-like";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
@@ -163,6 +163,8 @@ type MkLiveOpts = {
   batPreset?: () => string | null;
   isTtyMode?: () => boolean;
   quicklookSession?: ReturnType<typeof makeQuicklookSession>;
+  pluginPreview?: (path: string) => Promise<string | null>;
+  termH?: () => number;
 };
 const mkLivePreview = (
   file: string,
@@ -170,7 +172,7 @@ const mkLivePreview = (
   batPreview?: (path: string, width: number, wrap: WrapMode, batTheme?: string | null) => Promise<string | null>,
   opts: MkLiveOpts = {},
 ) => {
-  const { batEnabled, batPreset, isTtyMode, quicklookSession } = opts;
+  const { batEnabled, batPreset, isTtyMode, quicklookSession, pluginPreview, termH } = opts;
   const live: Theme = { ...defaultConfig.theme };
   const clock = mkClock();
   const id = `tfm-preview-${paneSeq++}`;
@@ -183,7 +185,7 @@ const mkLivePreview = (
     uiStyle: () => "solid",
     previewEnabled: () => true,
     previewWidth: () => 40,
-    termH: () => 24,
+    termH: termH ?? (() => 24),
     focusKey: () => file,
     tileRefs: new Map(),
     pushThumbJob: () => {},
@@ -197,7 +199,7 @@ const mkLivePreview = (
     visible: () => true,
     isTtyMode: isTtyMode ?? (() => false),
     forceGlyph: () => false,
-    pluginPreview: async () => null,
+    pluginPreview: pluginPreview ?? (async () => null),
     sudoCat: async () => null,
     batPreview,
     batEnabled,
@@ -974,5 +976,92 @@ describe("preview FIFO gate", () => {
     expect(Date.now() - started).toBeLessThan(2000);
     expect(fileReads).toBe(0);
     expect(codeNodes()).toHaveLength(0);
+  });
+});
+
+describe("round-27 preview findings", () => {
+  test("plugin preview is never called for a non-file (plugin-ext symlink to /dev/null)", async () => {
+    const link = path.join(tmpDir, "dev.log");
+    symlinkSync("/dev/null", link);
+    let calls = 0;
+    const { clock, p, realPane } = mkLivePreview(link, "none", undefined, {
+      pluginPreview: async () => {
+        calls++;
+        return "PLUGIN TEXT\n";
+      },
+    });
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => (realPane() as any).getChildrenCount() >= 2)).toBe(true);
+    const deadline = Date.now() + 500;
+    while (Date.now() < deadline) {
+      await t.renderOnce();
+      await Bun.sleep(10);
+    }
+    expect(calls).toBe(0);
+    const allText = walkKids(realPane())
+      .filter((c: any) => c instanceof TextRenderable)
+      .map((c: any) =>
+        c.content?.chunks ? c.content.chunks.map((ch: any) => ch.text).join("") : String(c.content ?? ""),
+      )
+      .join("\n");
+    expect(allText).not.toContain("PLUGIN TEXT");
+  });
+
+  test("height-only resize rebuilds the cached node (cache height discriminator)", async () => {
+    const file = path.join(tmpDir, "hresize.js");
+    writeFileSync(file, "const h = 1;\n");
+    let termH = 24;
+    const { clock, p, paneId } = mkLivePreview(file, "none", undefined, { termH: () => termH });
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => gutterNodes(paneId).length === 1)).toBe(true);
+    const first = gutterNodes(paneId)[0];
+    termH = 12;
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => gutterNodes(paneId).length === 1 && gutterNodes(paneId)[0] !== first)).toBe(true);
+  });
+
+  test("bat output is not cached when the file changes during the bat await", async () => {
+    const file = path.join(tmpDir, "batchange.ts");
+    writeFileSync(file, "const v = 1;\n");
+    const when = new Date();
+    utimesSync(file, when, when);
+    expect(statSync(file).size).toBe(13);
+    let calls = 0;
+    let resolveFirst: (v: string | null) => void = () => {};
+    const firstPromise = new Promise<string | null>((res) => {
+      resolveFirst = res;
+    });
+    const { clock, p, realPane } = mkLivePreview(file, "none", async () => {
+      calls++;
+      if (calls === 1) return firstPromise;
+      return "\x1b[38;5;111mconst\x1b[0m v = 2;\n";
+    });
+    const texts = () => walkKids(realPane()).filter((c: any) => c instanceof TextRenderable) as any[];
+    const batBody = (needle: string) =>
+      texts().some((c: any) =>
+        c.content.chunks
+          .map((ch: any) => ch.text)
+          .join("")
+          .includes(needle),
+      );
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => calls >= 1)).toBe(true);
+    // mutate (different size) while bat is in flight, then resolve with the
+    // old text: it still paints, but must not be cached under the old sig
+    writeFileSync(file, "const v = 22;\n");
+    resolveFirst("\x1b[38;5;111mconst\x1b[0m v = 1;\n");
+    expect(await settleUntil(t, () => batBody("v = 1;"))).toBe(true);
+    // restore the original sig (same size + pinned mtime): a poisoned cache
+    // entry would hit here and never respawn bat
+    writeFileSync(file, "const v = 1;\n");
+    utimesSync(file, when, when);
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => calls >= 2)).toBe(true);
+    expect(await settleUntil(t, () => batBody("v = 2;"))).toBe(true);
   });
 });

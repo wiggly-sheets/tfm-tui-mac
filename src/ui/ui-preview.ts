@@ -123,6 +123,7 @@ type SurfaceState = {
     // the stale wrap from the cache (key/mtime/size don't change on toggle)
     wrap: string;
     width: number;
+    height: number;
     // the bat decision the node was built under. A node built after bat
     // was tried and fell through records bat: true (wanted) so a broken
     // bat is not respawned on every render; flipping the toggle mismatches
@@ -335,18 +336,22 @@ export const makePreview = (ctx: PreviewCtx) => {
 
     // plugin previews win over core (csv viewers, log colorizers…) — first
     // matching ext in load order. Empty/throwing falls through to core.
-    try {
-      const text = await ctx.pluginPreview(key);
-      if (gen !== s.gen) return;
-      if (typeof text === "string" && text.length) {
-        const maxLines = Math.max(4, geo.h - 8);
-        for (const line of text.split("\n").slice(0, maxLines)) {
-          target.add(Text({ content: ` ${line}`.slice(0, Math.max(0, geo.w - 1)), fg: colors.white }));
+    // Files only, mirroring the text gate below: a FIFO/device/socket with a
+    // plugin extension must never reach the synchronous plugin read.
+    if (st.isFile()) {
+      try {
+        const text = await ctx.pluginPreview(key);
+        if (gen !== s.gen) return;
+        if (typeof text === "string" && text.length) {
+          const maxLines = Math.max(4, geo.h - 8);
+          for (const line of text.split("\n").slice(0, maxLines)) {
+            target.add(Text({ content: ` ${line}`.slice(0, Math.max(0, geo.w - 1)), fg: colors.white }));
+          }
+          return;
         }
-        return;
-      }
-    } catch {}
-    if (gen !== s.gen) return;
+      } catch {}
+      if (gen !== s.gen) return;
+    }
 
     // archives: a READ-ONLY listing (name + size rows) — nothing is extracted
     // and nothing is entered (browsing inside an archive is its own feature).
@@ -498,6 +503,7 @@ export const makePreview = (ctx: PreviewCtx) => {
         cache.size === size &&
         cache.wrap === wrap &&
         cache.width === bodyW &&
+        cache.height === bodyH &&
         // markdown never uses bat, so its cache entry ignores the toggle
         // and the bat theme (its node carries neither decision)
         (cache.bat === useBat || isMd) &&
@@ -534,7 +540,17 @@ export const makePreview = (ctx: PreviewCtx) => {
           scrollbarOptions: { trackOptions: scrollbarTrackColors(colors) },
         });
         scroller.add(mdNode);
-        s.code = { key, mtimeMs, size, wrap, width: bodyW, bat: useBat, theme: batTheme, node: scroller };
+        s.code = {
+          key,
+          mtimeMs,
+          size,
+          wrap,
+          width: bodyW,
+          height: bodyH,
+          bat: useBat,
+          theme: batTheme,
+          node: scroller,
+        };
         target.add(scroller);
         void ctx.drainIconQueue();
         return;
@@ -551,6 +567,15 @@ export const makePreview = (ctx: PreviewCtx) => {
         const ansi = await ctx.batPreview(key, bodyW, wrap, batTheme).catch(() => null);
         if (gen !== s.gen) return;
         if (ansi) {
+          // Re-stat with the same source that produced this render's sig:
+          // if the file changed while bat ran, paint this text but do not
+          // cache it under the stale sig — the next render respawns bat.
+          let unchanged = false;
+          try {
+            const now = await stat(key);
+            unchanged = (now.mtimeMs ?? 0) === mtimeMs && (now.size ?? 0) === size;
+          } catch {}
+          if (gen !== s.gen) return;
           const scroller = new ScrollBoxRenderable(ctx.renderer, {
             width: bodyW,
             height: bodyH,
@@ -566,7 +591,19 @@ export const makePreview = (ctx: PreviewCtx) => {
               wrapMode: "none",
             }),
           );
-          s.code = { key, mtimeMs, size, wrap, width: bodyW, bat: useBat, theme: batTheme, node: scroller };
+          if (unchanged) {
+            s.code = {
+              key,
+              mtimeMs,
+              size,
+              wrap,
+              width: bodyW,
+              height: bodyH,
+              bat: useBat,
+              theme: batTheme,
+              node: scroller,
+            };
+          }
           target.add(scroller);
           void ctx.drainIconQueue();
           return;
@@ -614,7 +651,7 @@ export const makePreview = (ctx: PreviewCtx) => {
       // constraints): in a scrollbox it scrolls in sync with the body
       // instead of running past short content — its designed use.
       scroller.add(gutter);
-      s.code = { key, mtimeMs, size, wrap, width: bodyW, bat: useBat, theme: batTheme, node: scroller };
+      s.code = { key, mtimeMs, size, wrap, width: bodyW, height: bodyH, bat: useBat, theme: batTheme, node: scroller };
       target.add(scroller);
       void ctx.drainIconQueue();
     } catch {}
