@@ -1,5 +1,5 @@
 import { beforeAll, afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -154,6 +154,32 @@ describe("starred registry", () => {
     await writeStarredList([...readStarredList(), "/b", "/c"]);
     expect(readStarredList()).toEqual(["/a", "/b", "/c"]);
   });
+
+  // chmod-based unwritable setups never deny writes to root, so skip there
+  test.skipIf(process.getuid?.() === 0)(
+    "writeStarredList resolves true on success, false (never throws) when unwritable",
+    async () => {
+      expect(await writeStarredList(["/seed"])).toBe(true);
+      const base = path.join(os.tmpdir(), `tfm-recent-unwritable-${process.pid}`);
+      const prev = process.env.XDG_STATE_HOME;
+      mkdirSync(path.join(base, "tfm"), { recursive: true });
+      rmSync(path.join(base, "tfm", "starred.list"), { force: true });
+      chmodSync(path.join(base, "tfm"), 0o500);
+      process.env.XDG_STATE_HOME = base;
+      try {
+        expect(await writeStarredList(["/x"])).toBe(false);
+        expect(await starredRegistryAdd("/x")).toBe(false);
+        expect(await starredRegistryRemove("/x")).toBe(false);
+        await awaitStarredWrites();
+        void prev;
+      } finally {
+        chmodSync(path.join(base, "tfm"), 0o700);
+        if (prev === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prev;
+        rmSync(base, { recursive: true, force: true });
+      }
+    },
+  );
 
   test("same-tick adds all survive (serialized read-modify-write)", async () => {
     await awaitStarredWrites();

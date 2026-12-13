@@ -67,35 +67,45 @@ export const isPathStarred = (targetPath: string): boolean => readStarredList().
 // Star toggle write sequence (registry first, then the platform surface):
 // Finder tags via the `tag` CLI only on macOS (syncStarTag no-ops without
 // it, leaving the registry as the source of truth — that case reports
-// success); gio metadata on Linux. A platform failure rolls the registry
-// back to its pre-toggle state and reports false, so the registry and the
-// platform surface never silently diverge. No swallow on this lane: a
-// rejected exec reaches the caller as false.
+// success); gio metadata on Linux. Both writes are awaited and either
+// failure reports false: a platform failure rolls the registry back
+// (awaited), a registry failure after the platform write landed rolls
+// the platform back best-effort (opposite syncStarTag/gio write), so the
+// registry and the platform surface never silently diverge.
 export const setStarred = async (deps: StarDeps, targetPath: string, starred: boolean): Promise<boolean> => {
-  if (starred) starredRegistryAdd(targetPath);
-  else starredRegistryRemove(targetPath);
-  const landed = isDarwin(deps.platform)
-    ? await syncStarTag(
-        {
-          which: deps.which ?? ((bin) => Bun.which(bin)),
-          exec: (bin, args) => deps.exec(bin, args, { timeout: 10_000 }),
-        },
-        starred,
-        targetPath,
-      )
-    : await writeGioStarred(deps.exec, targetPath, starred);
-  if (landed) return true;
-  if (starred) starredRegistryRemove(targetPath);
-  else starredRegistryAdd(targetPath);
-  return false;
+  const writePlatform = (want: boolean): Promise<boolean> =>
+    isDarwin(deps.platform)
+      ? syncStarTag(
+          {
+            which: deps.which ?? ((bin) => Bun.which(bin)),
+            exec: (bin, args) => deps.exec(bin, args, { timeout: 10_000 }),
+          },
+          want,
+          targetPath,
+        )
+      : writeGioStarred(deps.exec, targetPath, want);
+  const registryLanded = starred ? await starredRegistryAdd(targetPath) : await starredRegistryRemove(targetPath);
+  const landed = await writePlatform(starred);
+  if (!landed) {
+    if (starred) await starredRegistryRemove(targetPath);
+    else await starredRegistryAdd(targetPath);
+    return false;
+  }
+  if (!registryLanded) {
+    try {
+      await writePlatform(!starred);
+    } catch {}
+    return false;
+  }
+  return true;
 };
 
 // Adopt-on-read: a star made outside tfm (Finder tag / gio metadata) joins
 // the registry. `currentStarred` is read at RESOLVE time (not call time):
 // the platform read snapshots state at spawn, so a toggle landing while the
 // read is in flight must not be clobbered by the captured value. Returns
-// the resulting starred state; never throws (the platform reads already
-// degrade to false on any failure).
+// the resulting starred state (false when the registry write failed);
+// never throws (the platform reads already degrade to false on any failure).
 export const adoptExternalStar = async (
   deps: StarDeps,
   targetPath: string,
@@ -105,8 +115,7 @@ export const adoptExternalStar = async (
     ? await readMdlsStarred(deps.exec, targetPath)
     : await readGioStarred(deps.exec, targetPath);
   if (found && !currentStarred()) {
-    starredRegistryAdd(targetPath);
-    return true;
+    return starredRegistryAdd(targetPath);
   }
   return currentStarred();
 };

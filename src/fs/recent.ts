@@ -239,13 +239,15 @@ export const readStarredList = (): string[] => {
   }
 };
 
-export const writeStarredList = async (paths: string[]): Promise<void> => {
+export const writeStarredList = async (paths: string[]): Promise<boolean> => {
   try {
     await mkdir(path.dirname(starredListPath()), { recursive: true });
     await writeFile(starredListPath(), `${[...new Set(paths)].join("\n")}\n`, "utf8");
     recentListGen++;
+    return true;
   } catch (err) {
     swallow("starred list write", err);
+    return false;
   }
 };
 
@@ -256,16 +258,16 @@ export const writeStarredList = async (paths: string[]): Promise<void> => {
 // and the last writer would win — all but one star lost, deterministically.
 let starredLane: Promise<void> = Promise.resolve();
 
-const enqueueStarredWrite = (op: () => Promise<void>): void => {
-  starredLane = starredLane.then(op).catch(() => {});
+const enqueueStarredWrite = (op: () => Promise<boolean>): Promise<boolean> => {
+  const settled = starredLane.then(op).catch(() => false);
+  starredLane = settled.then(() => undefined);
+  return settled;
 };
 
 // drain the lane (tests; shutdown) — resolves once every enqueued write settled
 export const awaitStarredWrites = (): Promise<void> => starredLane;
 
-export const starredRegistryAdd = (p: string): void => {
+export const starredRegistryAdd = (p: string): Promise<boolean> =>
   enqueueStarredWrite(() => writeStarredList([...readStarredList(), p]));
-};
-export const starredRegistryRemove = (p: string): void => {
+export const starredRegistryRemove = (p: string): Promise<boolean> =>
   enqueueStarredWrite(() => writeStarredList(readStarredList().filter((x) => x !== p)));
-};
