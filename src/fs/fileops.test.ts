@@ -169,6 +169,51 @@ describe("runTransfer: same-fs move", () => {
     expect(h.calls.some((c) => c.startsWith("undo:move after cancel:"))).toBe(true);
   });
 
+  test("cancel during pause stops a same-device move before any collision prompt", async () => {
+    // pauseGate only loops while paused && !cancelled and never throws, so
+    // a cancel landing during the pause left prog.cancelled set with no
+    // checkpoint before the same-device rename (unlike copy/cross-device,
+    // whose sink checkpoints throw). The loop must recheck after the gate:
+    // no prompt, no stash, no rename for that item.
+    let prompted = false;
+    let stashed = false;
+    const h = makeHarness({
+      conflict: {
+        resetPolicy: () => {},
+        policy: () => null,
+        promptConflict: async () => {
+          prompted = true;
+          return "replace" as const;
+        },
+      },
+      stashVictim: async (victimDest, units) => {
+        stashed = true;
+        rmSync(victimDest, { force: true });
+        units.push(async () => {});
+        return true;
+      },
+      pauseGate: async () => {
+        // the ✕ lands while paused: the real gate wakes with cancelled set
+        h.prog.paused = true;
+        h.prog.cancelled = true;
+      },
+    });
+    const src = path.join(ROOT, "pause-cancel-src.txt");
+    const destDir = path.join(ROOT, "pause-cancel-dest");
+    const target = path.join(destDir, "pause-cancel-src.txt");
+    W(src, "SOURCE");
+    W(target, "VICTIM");
+
+    await h.ops.runTransfer("move", destDir, [src], "move after pause cancel");
+
+    expect(prompted).toBe(false);
+    expect(stashed).toBe(false);
+    expect(readFileSync(src, "utf8")).toBe("SOURCE");
+    expect(readFileSync(target, "utf8")).toBe("VICTIM");
+    expect(h.calls.some((c) => c.startsWith("notify:move cancelled:info:"))).toBe(true);
+    expect(h.calls.some((c) => c.startsWith("undo:"))).toBe(false);
+  });
+
   test("sweeps crashed .tfm-extract-* staging before a transfer", async () => {
     const h = makeHarness();
     const destDir = path.join(ROOT, "sweep-dest");

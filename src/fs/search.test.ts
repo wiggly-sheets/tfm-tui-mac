@@ -107,6 +107,18 @@ describe("searchTree", () => {
     expect(hit?.size).toBe(lstatSync(link).size);
   });
 
+  test("walk fallback keeps a dangling symlink (lstat fallback, isDir false)", async () => {
+    const link = path.join(dir, "bar-dangling");
+    symlinkSync(path.join(dir, "no-such-target"), link);
+    const entries = await searchTree(dir, "bar", { fdBin: null });
+    const hit = entries.find((e) => e.name === "bar-dangling");
+    expect(hit).toBeDefined();
+    expect(hit!.isDir).toBe(false);
+    expect(hit!.isLink).toBe(true);
+    expect(hit!.size).toBe(lstatSync(link).size);
+    expect(hit!.mtimeMs).toBe(lstatSync(link).mtimeMs);
+  });
+
   test("walk fallback honors the hidden flag", async () => {
     W(path.join(dir, ".hidden-bar.txt"));
     expect(await searchTree(dir, "bar", { fdBin: null })).toEqual([]);

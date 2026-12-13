@@ -332,6 +332,10 @@ export const makeTrashOps = (sink: TrashOpsSink, platform: string = process.plat
   // one password gate per batch, sudo rm -rf with the same trashinfo
   // accounting. Irreversible by design — no undo batch either way.
   const scanTotals = async (items: string[], dp: NonNullable<TrashOpsSink["deleteProgress"]>): Promise<void> => {
+    // a cancel already set at entry is stale (left by a previous op) and
+    // start() below clears it; only a cancel raised DURING this scan must
+    // abort the delete, because start() would clear that one too
+    const cancelledAtEntry = dp.cancelled();
     let files = 0;
     let bytes = 0;
     for (const p of items) {
@@ -349,6 +353,9 @@ export const makeTrashOps = (sink: TrashOpsSink, platform: string = process.plat
         if (dp.cancelled()) break;
       }
     }
+    // cancelled mid-scan: skip start() (it resets the flag) so rmMany's
+    // loop-top check reports the cancel and deletes nothing
+    if (!cancelledAtEntry && dp.cancelled()) return;
     dp.start(files || Math.max(1, items.length), bytes);
   };
   const rmMany = async (

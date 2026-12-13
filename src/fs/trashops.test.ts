@@ -730,12 +730,24 @@ describe("delete progress driver", () => {
         clearStream: () => {},
         repaint: () => {},
       },
-      start: (files, bytes) => calls.push(`start:${files}:${bytes}`),
+      // mimic the wiring start (src/wiring/fileops.ts): resets cancelled,
+      // which is what clears a stale cancel from a previous operation
+      start: (files, bytes) => {
+        calls.push(`start:${files}:${bytes}`);
+        cancelled = false;
+      },
       cancelled: () => cancelled,
       finish: (msg) => calls.push(`finish:${msg}`),
       stop: () => calls.push("stop"),
     };
-    return { driver, calls, files: () => done };
+    return {
+      driver,
+      calls,
+      files: () => done,
+      setCancelled: (v: boolean) => {
+        cancelled = v;
+      },
+    };
   };
 
   test("deleteForever pre-scans totals, streams the engine, finishes the toast", async () => {
@@ -808,6 +820,69 @@ describe("delete progress driver", () => {
       expect(counting.length).toBeGreaterThan(0);
       expect(order[0]).toMatch(/^counting:/);
       expect(order).toContain("start:250");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("cancel during the pre-scan aborts deleteForever before any deletion", async () => {
+    const root = sandbox();
+    try {
+      const tree = path.join(root, "tree");
+      // 250 files: scanTree ticks counting every 100 files, first tick cancels
+      for (let i = 0; i < 250; i++) W(path.join(tree, `f${i}.txt`), "x");
+      const sink = recordingSink();
+      const p = fakeDriver();
+      (p.driver as { counting?: (n: number) => void }).counting = () => p.setCancelled(true);
+      sink.deleteProgress = p.driver;
+      makeTrashOps(sink, "linux").deleteForever([tree]);
+      await settleUntil(() => p.calls.includes("stop"));
+      expect(existsSync(tree)).toBe(true);
+      expect(p.files()).toBe(0);
+      // start never ran, so its cancelled-reset could not resurrect the delete
+      expect(p.calls.some((c) => c.startsWith("start:"))).toBe(false);
+      expect(p.calls).toContain("finish:✗ Delete cancelled");
+      expect(sink.notes.some((n) => n === "notify:delete cancelled:info:Delete cancelled · 0 of 1 removed")).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("cancel during the pre-scan aborts emptyTrash before any deletion", async () => {
+    const root = sandbox();
+    try {
+      const homeFiles = path.join(trashDir(process.platform), "files");
+      const tree = path.join(homeFiles, "tree");
+      for (let i = 0; i < 250; i++) W(path.join(tree, `f${i}.txt`), "x");
+      const sink = recordingSink();
+      const p = fakeDriver();
+      (p.driver as { counting?: (n: number) => void }).counting = () => p.setCancelled(true);
+      sink.deleteProgress = p.driver;
+      await makeTrashOps(sink, "linux").emptyTrash();
+      expect(existsSync(tree)).toBe(true);
+      expect(p.files()).toBe(0);
+      expect(p.calls.some((c) => c.startsWith("start:"))).toBe(false);
+      expect(p.calls).toContain("finish:✗ Delete cancelled");
+      expect(sink.notes.some((n) => n === "notify:empty cancelled:info:Empty cancelled · 0 of 1 removed")).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("stale cancel set before the scan is cleared by start and does not abort", async () => {
+    const root = sandbox();
+    try {
+      const tree = path.join(root, "tree");
+      W(path.join(tree, "a.txt"), "A");
+      const sink = recordingSink();
+      const p = fakeDriver();
+      p.setCancelled(true); // left over from a previous operation
+      sink.deleteProgress = p.driver;
+      makeTrashOps(sink, "linux").deleteForever([tree]);
+      await settleUntil(() => p.calls.includes("stop"));
+      expect(existsSync(tree)).toBe(false);
+      expect(p.calls.some((c) => c.startsWith("start:"))).toBe(true);
+      expect(sink.notes.some((n) => n === "notify:delete:success:Deleted 1 item · cannot be undone")).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

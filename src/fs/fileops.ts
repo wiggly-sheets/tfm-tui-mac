@@ -466,6 +466,10 @@ export const makeFileOps = (ctx: FileOpsCtx) => {
           break;
         }
         await ctx.pauseGate();
+        if (prog.cancelled) {
+          cancelled = true;
+          break;
+        }
         // preflight is inherently racy (TOCTOU: external delete/replace can
         // land between check and act) — so this is only a fast-path hint for
         // a clear message; every op below still catches ENOENT and reports

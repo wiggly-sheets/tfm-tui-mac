@@ -166,7 +166,22 @@ export const searchTree = async (root: string, query: string, opts: SearchOpts =
           isLink,
         };
       } catch {
-        return null;
+        // stat follows links, so a dangling symlink throws here — listing
+        // keeps that row (isDir false), so fall back to the link's own lstat
+        // instead of dropping the entry; only a double failure drops it
+        try {
+          const lst = await lstat(p);
+          return {
+            name: path.relative(root, p) || path.basename(p),
+            isDir: false,
+            size: lst.size,
+            mtimeMs: lst.mtimeMs ?? 0,
+            abs: p,
+            isLink: lst.isSymbolicLink(),
+          };
+        } catch {
+          return null;
+        }
       }
     }),
   );
