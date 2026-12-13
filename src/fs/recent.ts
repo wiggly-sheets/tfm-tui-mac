@@ -166,8 +166,18 @@ const writeRecentXbel = async (paths: string[]): Promise<void> => {
     for (const blk of xml.match(bmRe) ?? []) {
       const uri = blk.match(/href="([^"]+)"/)?.[1];
       if (!uri) continue;
-      if (paths.some((p) => pathToUri(p) === uri)) {
-        counts.set(uri, parseInt(blk.match(/count="(\d+)"/)?.[1] ?? "0", 10) + 1);
+      // match by DECODED path, not raw token (mirrors places.ts): a co-writer
+      // may store the same file with a literal "+" where pathToUri writes
+      // "%2B"; the canonical string equality short-circuits the common case,
+      // non-file/undecodable hrefs keep their block unchanged
+      const matched =
+        paths.find((p) => pathToUri(p) === uri) ??
+        (() => {
+          const decoded = fileUriToPath(uri);
+          return decoded === null ? undefined : paths.find((p) => path.resolve(decoded) === path.resolve(p));
+        })();
+      if (matched !== undefined) {
+        counts.set(path.resolve(matched), parseInt(blk.match(/count="(\d+)"/)?.[1] ?? "0", 10) + 1);
         continue;
       }
       kept.push({ uri, block: blk.trim() });
@@ -175,7 +185,7 @@ const writeRecentXbel = async (paths: string[]): Promise<void> => {
     for (const p of paths) {
       const uri = pathToUri(p);
       const mime = mimeForExt(path.extname(p).slice(1)) ?? "application/octet-stream";
-      const count = counts.get(uri) ?? 1;
+      const count = counts.get(path.resolve(p)) ?? 1;
       kept.push({
         uri,
         block: `  <bookmark href="${uri}" added="${now}" modified="${now}" visited="${now}">

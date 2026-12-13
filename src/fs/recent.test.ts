@@ -90,6 +90,19 @@ describe("upsertRecentXbel", () => {
     expect(xml).toContain('href="file:///kept.txt" added=');
   });
 
+  test("re-adding matches a literal-+ href by decoded path (count carries over)", async () => {
+    writeXbel(`  <bookmark href="file:///tmp/a+b.txt" added="2026-01-01T00:00:00Z" modified="2026-01-01T00:00:00Z" visited="2026-01-01T00:00:00Z">
+    <info><metadata owner="http://freedesktop.org"><bookmark:applications><bookmark:application name="tfm" exec="&apos;tfm&apos;" modified="2026-01-01T00:00:00Z" count="7"/></bookmark:applications></metadata></info>
+  </bookmark>`);
+    await upsertRecentXbel(["/tmp/a+b.txt"]);
+    const xml = readFileSync(XBEL, "utf8");
+    expect((xml.match(/<bookmark /g) ?? []).length).toBe(1);
+    expect(xml).toContain('count="8"');
+    expect(xml).not.toContain('count="7"');
+    expect(xml).toContain('href="file:///tmp/a%2Bb.txt"');
+    expect(xml).not.toContain('href="file:///tmp/a+b.txt"');
+  });
+
   test("overlapping upserts both survive (serialized read-modify-write)", async () => {
     writeXbel(`  <bookmark href="file:///kept.txt" added="2026-01-01T00:00:00Z" modified="2026-01-01T00:00:00Z" visited="2026-01-01T00:00:00Z">
     <info><metadata owner="http://freedesktop.org"><bookmark:applications><bookmark:application name="tfm" exec="&apos;tfm&apos;" modified="2026-01-01T00:00:00Z" count="1"/></bookmark:applications></metadata></info>
