@@ -3,11 +3,10 @@
 // renameEdit state lives HERE behind getters so the keyboard router and
 // renderGrid read it without a module-level import from index. ---
 import { type CliRenderer, InputRenderable, type KeyEvent } from "@opentui/core";
-import { existsSync } from "node:fs";
 import { link, mkdir, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { stepToUnit, type UndoJournalData, type UndoStep, type UndoUnit } from "../app/undo";
-import { errCode, fsErrText, splitStemExt, uniqueTarget } from "../fs/fsutil";
+import { errCode, fsErrText, pathOccupied, splitStemExt, uniqueTarget } from "../fs/fsutil";
 import type { NotifyLevel } from "../lib/notify-level";
 import type { Theme } from "../config/config";
 import type { MaybeNode } from "../lib/node-like";
@@ -47,7 +46,7 @@ export const uniqueUntitledName = (dir: string, base: string): string => {
   const { stem, ext } = splitStemExt(base);
   let n = base;
   let i = 2;
-  while (existsSync(path.join(dir, n))) n = `${stem} ${i++}${ext}`;
+  while (pathOccupied(path.join(dir, n))) n = `${stem} ${i++}${ext}`;
   return n;
 };
 
@@ -190,7 +189,7 @@ export const makeRename = (ctx: RenameCtx) => {
     }
     const tile = ctx.byId(refs.tileId);
     const label = ctx.byId(refs.labelId);
-    if (!tile || !label || !existsSync(key)) {
+    if (!tile || !label || !pathOccupied(key)) {
       ctx.notify("Can't rename here (source gone)", "rename", "error");
       return;
     }

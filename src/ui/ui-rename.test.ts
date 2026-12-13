@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Box, Text } from "@opentui/core";
@@ -31,6 +31,18 @@ describe("uniqueUntitledName", () => {
     expect(uniqueUntitledName(dir, "Untitled.txt")).toBe("Untitled 2.txt");
     writeFileSync(path.join(dir, "Untitled 2.txt"), "");
     expect(uniqueUntitledName(dir, "Untitled.txt")).toBe("Untitled 3.txt");
+  });
+
+  test("dangling symlink counts as occupied, not free", () => {
+    const d = mktmp("tfm-rename-dangling-");
+    try {
+      const outside = path.join(d, "no-such-target");
+      symlinkSync(outside, path.join(d, "Untitled.txt"));
+      expect(uniqueUntitledName(d, "Untitled.txt")).toBe("Untitled 2.txt");
+      expect(existsSync(outside)).toBe(false);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
   });
 
   test("dotfile names never split the leading dot", () => {
@@ -68,10 +80,11 @@ describe("makeRename (renderer)", () => {
   let rename: ReturnType<typeof makeRename>;
   let rowSeq = 0;
 
-  const mountRow = async (key: string, opts?: { renameWidth?: number }): Promise<void> => {
+  const mountRow = async (key: string, opts?: { renameWidth?: number; dangling?: boolean }): Promise<void> => {
     const id = `tfm-tile-${rowSeq++}`;
     const labelId = `${id}-label`;
-    writeFileSync(key, "");
+    if (opts?.dangling) symlinkSync(path.join(dir, `missing-target-for-${path.basename(key)}`), key);
+    else writeFileSync(key, "");
     const row = Box({
       id,
       width: 70,
@@ -202,6 +215,17 @@ describe("makeRename (renderer)", () => {
     await t.renderOnce();
     const input = t.renderer.root.findDescendantById("tfm-rename-input") as any;
     expect(input.width).toBe(40);
+    rename.finishInlineRename(false);
+  });
+
+  test("dangling symlink opens rename editor (no source-gone)", async () => {
+    calls.length = 0;
+    const key = path.join(dir, "lonely-link.txt");
+    await mountRow(key, { dangling: true });
+    rename.startInlineRename(key);
+    await t.renderOnce();
+    expect(t.renderer.root.findDescendantById("tfm-rename-input")).toBeTruthy();
+    expect(calls.some((c) => c.includes("source gone"))).toBe(false);
     rename.finishInlineRename(false);
   });
 
