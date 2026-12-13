@@ -61,12 +61,15 @@ export const thumbStatsChanged = (prev: Entry[] | null, next: Entry[]): boolean 
 
 // Per-entry signature parts for the grid repaint gate (ui-grid entryParts):
 // name + link-own size/mtime first, then — for links only (rare, so the
-// extra syscalls stay bounded) — the readlink target, and for
-// thumb-eligible links the FOLLOW stat's size/mtime. Entry stats are
-// lstat link-own, so a retarget or a target edit changes neither: without
-// these suffixes the sig early-out in ui-grid fires before the
-// thumbStatsChanged gate below ever runs, and the stale label/thumbnail
-// survive. try/catch keeps a vanished link at the plain format.
+// extra syscalls stay bounded) — the readlink target, the FOLLOW stat's
+// isDirectory bit, and for thumb-eligible links also its size/mtime.
+// Entry stats are lstat link-own, so a retarget or a target edit changes
+// neither: without these suffixes the sig early-out in ui-grid fires
+// before the thumbStatsChanged gate below ever runs, and the stale
+// label/thumbnail survive. The dir bit catches a target flipping
+// file<->dir at the SAME path string (same readlink, same lstat stats),
+// which entryStructParts would see via isDir but never gets to compare.
+// try/catch keeps a vanished link at the plain format.
 export const entrySigParts = (list: Entry[], keyFor: (e: Entry) => string): string[] =>
   list.map((e) => {
     let part = `${e.name}\u0000${e.size ?? ""}\u0000${e.mtimeMs ?? ""}`;
@@ -77,14 +80,16 @@ export const entrySigParts = (list: Entry[], keyFor: (e: Entry) => string): stri
         target = readlinkSync(key);
       } catch {}
       part += `\u0000${target}`;
-      if (thumbEligible(e)) {
-        let follow = "";
-        try {
-          const st = statSync(key);
-          follow = `${st.size}\u0000${st.mtimeMs}`;
-        } catch {}
-        part += `\u0000${follow}`;
-      }
+      const eligible = thumbEligible(e);
+      let follow = "";
+      let followDir = "";
+      try {
+        const st = statSync(key);
+        followDir = st.isDirectory() ? "1" : "0";
+        if (eligible) follow = `${st.size}\u0000${st.mtimeMs}`;
+      } catch {}
+      if (eligible) part += `\u0000${follow}`;
+      part += `\u0000${followDir}`;
     }
     return part;
   });

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { Entry } from "../fs/listing";
 import { entrySigParts, entryStructParts, thumbStatsChanged } from "./ui-grid-rows";
-import { mkdtempSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -100,6 +100,27 @@ describe("entrySigParts link blindness", () => {
     const later = new Date(Date.now() + 120_000);
     utimesSync(a, later, later);
     expect(entrySigParts([txtEntry], keyFor)).toEqual(before);
+  });
+
+  test("link target flipping file->dir at the same path changes sig parts (non-thumb-eligible)", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-sig-flip-"));
+    const target = path.join(dir, "flip-target");
+    writeFileSync(target, "aaaa");
+    const linkPath = path.join(dir, "note.txt");
+    symlinkSync(target, linkPath);
+    const keyFor = (e: Entry): string => e.abs ?? path.join(dir, e.name);
+    // entry object intentionally unchanged (isDir stays false): the sig must
+    // follow-stat the target itself, not trust a possibly stale Entry.isDir
+    const entry: Entry = { name: "note.txt", isDir: false, size: 4, mtimeMs: 42, isLink: true, abs: linkPath };
+    const before = entrySigParts([entry], keyFor);
+    expect(entrySigParts([entry], keyFor)).toEqual(before);
+    rmSync(target);
+    mkdirSync(target);
+    expect(entrySigParts([entry], keyFor)).not.toEqual(before);
+    // flipping back to a file restores the exact parts (bit, not mtime noise)
+    rmSync(target, { recursive: true });
+    writeFileSync(target, "aaaa");
+    expect(entrySigParts([entry], keyFor)).toEqual(before);
   });
 
   test("non-link parts keep the plain name/size/mtime format", () => {
