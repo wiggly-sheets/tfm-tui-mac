@@ -87,16 +87,6 @@ export type MenuEntriesCtx = {
 export const pasteLabel = (n: number, into = ""): string =>
   n > 0 ? `Paste ${n} item${n === 1 ? "" : "s"}${into}` : `Paste${into}`;
 
-// Bookmark writes are read-modify-write on ONE gtk file: serialize them
-// on one promise tail (a rejected write runs the next on either settle)
-// so back-to-back removals cannot interleave their reads and writes.
-let bookmarkTail: Promise<void> = Promise.resolve();
-const enqueueBookmarkWrite = (write: () => Promise<void>): Promise<void> => {
-  const next = bookmarkTail.then(write, write);
-  bookmarkTail = next;
-  return next;
-};
-
 export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
   const trashFiles = (): string => trashFilesDir();
 
@@ -211,7 +201,7 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
           label: "Remove bookmark",
           action: () =>
             act(() => {
-              void enqueueBookmarkWrite(() => setBookmarked(target, false))
+              void setBookmarked(target, false)
                 .then(() => loadSystemPlaces())
                 .then((sys) => ctx.renderAll(sys))
                 .catch((err) => {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -8,6 +8,7 @@ import {
   loadedSystemPlaces,
   loadSystemPlaces,
   parseLsblk,
+  setBookmarked,
   type SystemPlaces,
 } from "./places";
 import { trashFilesDir } from "./fsutil";
@@ -320,6 +321,49 @@ describe("explicit snapshot threading", () => {
       expect(isBookmarked(tmp.bookmarkDir, snap)).toBe(true);
     } finally {
       rmSync(tmp.root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("setBookmarked write lane", () => {
+  test("concurrent additions both land (serialized read-modify-write)", async () => {
+    const root = path.join(os.tmpdir(), `tfm-bm-lane-${process.pid}-${Math.random().toString(36).slice(2)}`);
+    const configHome = path.join(root, "config");
+    const dirA = path.join(root, "a");
+    const dirB = path.join(root, "b");
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+    process.env.XDG_CONFIG_HOME = configHome;
+    try {
+      // fired together, no await between: without a lane both reads see the
+      // pre-write file and the last writer silently drops the first edit
+      await Promise.all([setBookmarked(dirA, true), setBookmarked(dirB, true)]);
+      const text = readFileSync(path.join(configHome, "gtk-3.0", "bookmarks"), "utf8");
+      expect(text).toContain(`file://${dirA}`);
+      expect(text).toContain(`file://${dirB}`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a rejected write rejects (not swallowed) and does not wedge the lane", async () => {
+    const root = path.join(os.tmpdir(), `tfm-bm-lane-${process.pid}-${Math.random().toString(36).slice(2)}`);
+    const configHome = path.join(root, "config");
+    const dirA = path.join(root, "a");
+    mkdirSync(path.join(root, "config"), { recursive: true });
+    mkdirSync(dirA, { recursive: true });
+    // a regular file where the gtk-3.0 directory must be: the write fails
+    writeFileSync(path.join(configHome, "gtk-3.0"), "blocker");
+    process.env.XDG_CONFIG_HOME = configHome;
+    try {
+      await expect(setBookmarked(dirA, true)).rejects.toThrow();
+      rmSync(path.join(configHome, "gtk-3.0"));
+      // the next write still runs (lane settles on either outcome)
+      await setBookmarked(dirA, true);
+      const text = readFileSync(path.join(configHome, "gtk-3.0", "bookmarks"), "utf8");
+      expect(text).toContain(`file://${dirA}`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

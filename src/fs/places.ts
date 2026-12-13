@@ -206,10 +206,23 @@ const gtkBookmarksFile = (): string =>
 export const isBookmarked = (dir: string, sys?: SystemPlaces): boolean =>
   (sys ? sys.bookmarks : sysBookmarks).some((b) => !b.remote && b.p && path.resolve(b.p) === path.resolve(dir));
 
+// Bookmark writes are read-modify-write on ONE gtk file: serialize them
+// on one promise lane (a rejected write runs the next on either settle)
+// so back-to-back toggles from different UI surfaces cannot interleave
+// their reads and writes and lose an edit. Unlike recent.ts's starred
+// lane, this one must NOT swallow errors — callers' .catch notify/revert
+// depends on the rejection.
+let bookmarkLane: Promise<void> = Promise.resolve();
+const enqueueBookmarkWrite = (write: () => Promise<void>): Promise<void> => {
+  const next = bookmarkLane.then(write, write);
+  bookmarkLane = next;
+  return next;
+};
+
 // rewrite preserving order + custom labels; additions go last (nautilus does too).
 // Reads/writes the gtk file directly, never sysBookmarks — callers re-run
 // loadSystemPlaces() after toggling so the sidebar snapshot follows.
-export const setBookmarked = async (dir: string, on: boolean): Promise<void> => {
+const writeBookmarked = async (dir: string, on: boolean): Promise<void> => {
   const file = gtkBookmarksFile();
   let lines: string[] = [];
   try {
@@ -221,6 +234,9 @@ export const setBookmarked = async (dir: string, on: boolean): Promise<void> => 
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, kept.join("\n") + (kept.length ? "\n" : ""), "utf8");
 };
+
+export const setBookmarked = (dir: string, on: boolean): Promise<void> =>
+  enqueueBookmarkWrite(() => writeBookmarked(dir, on));
 
 const PSEUDO_FSTYPES = new Set([
   "squashfs",

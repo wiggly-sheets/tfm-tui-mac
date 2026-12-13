@@ -99,17 +99,6 @@ type PropsCtx = {
   setPointer(style: PointerStyle): void;
 };
 
-// Bookmark writes are read-modify-write on ONE gtk file: rapid toggles
-// must not interleave (a later read must see the earlier write). One
-// promise tail serializes every write from this module; a rejected write
-// must not wedge the tail, so the next write runs on either settle.
-let bookmarkTail: Promise<void> = Promise.resolve();
-const enqueueBookmarkWrite = (write: () => Promise<void>): Promise<void> => {
-  const next = bookmarkTail.then(write, write);
-  bookmarkTail = next;
-  return next;
-};
-
 export const makeProps = (ctx: PropsCtx) => {
   // --- Properties dialog (floating, right-click -> Properties…) ---
   const PROPS_W = 46;
@@ -234,7 +223,7 @@ export const makeProps = (ctx: PropsCtx) => {
       bookmarked = attempted;
       propsTogglePaint("tfm-props-bm", bmSlot.spec, bookmarked, bmHover);
       let written = false;
-      void enqueueBookmarkWrite(() => setBookmarked(targetPath, attempted))
+      void setBookmarked(targetPath, attempted)
         .then(() => {
           written = true;
           return loadSystemPlaces();
