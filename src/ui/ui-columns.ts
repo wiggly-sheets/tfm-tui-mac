@@ -65,6 +65,11 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
   let activeCol = 0;
   let previewText: string | null = null;
   let previewFile: string | null = null;
+  // follow-stat signature (mtimeMs:size) of the previewed file captured when
+  // its text loaded. A watcher reload compares against it and re-reads only
+  // when the file actually changed; null = never captured (seam stat failed,
+  // load errored), which always counts as changed.
+  let previewSig: string | null = null;
   // Operation generation: bumped at the start of every user-intent operation.
   // An async completion whose captured generation is no longer current is
   // stale and must not mutate columns/preview or emit a selection, so a slow
@@ -80,6 +85,8 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
   });
 
   const entryPath = (col: ColumnData, entry: Entry): string => entry.abs ?? path.join(col.dir, entry.name);
+
+  const sigOf = (st: { mtimeMs: number; size: number }): string => `${st.mtimeMs}:${st.size}`;
 
   // the active column's entry IS the columns view's cursor
   const emitSelection = (): void => {
@@ -105,11 +112,21 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
   const loadPreview = async (filePath: string, gen: number): Promise<void> => {
     previewFile = filePath;
     previewText = null;
+    previewSig = null;
     // Superseded by a newer intent (or a different file): late text must
     // never be written under the current previewFile.
     const superseded = (): boolean => isStale(gen) || previewFile !== filePath;
     if (opts.readFile) {
+      // best-effort signature, statted concurrently with the seam read and
+      // kept local until both land (a superseded load must not stamp its key
+      // under a newer file); seam paths may be fake, so a stat failure
+      // leaves the key null
+      const sigP: Promise<string | null> = stat(filePath)
+        .then(sigOf)
+        .catch(() => null);
       const text = await opts.readFile(filePath);
+      if (superseded()) return;
+      previewSig = await sigP;
       if (superseded()) return;
       previewText = text;
       return;
@@ -117,6 +134,7 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
     try {
       const st = await stat(filePath);
       if (superseded()) return;
+      previewSig = sigOf(st);
       if (!st.isFile()) {
         // FIFOs hang a read forever and /dev/zero-style devices never end:
         // only a regular file may reach the unbounded read below.
@@ -149,6 +167,7 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
     activeCol = 0;
     previewText = null;
     previewFile = null;
+    previewSig = null;
     emitSelection();
   };
 
@@ -161,6 +180,7 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
       columns = columns.slice(0, colIdx + 1);
       previewFile = null;
       previewText = null;
+      previewSig = null;
       activeCol = Math.min(activeCol, columns.length - 1);
       return;
     }
@@ -175,6 +195,7 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
       activeCol = columns.length - 1;
       previewFile = null;
       previewText = null;
+      previewSig = null;
     } else {
       // file selected: collapse everything past colIdx, rightmost shows preview
       columns = columns.slice(0, colIdx + 1);
@@ -253,6 +274,23 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
     if (previewFile !== null && previewFile !== itemPath) {
       previewFile = null;
       previewText = null;
+      previewSig = null;
+    }
+    // An already-loaded preview goes stale when the file is edited on
+    // disk: compare its follow-stat signature and drop the text on any
+    // mismatch (stat failure or a capture that never landed included) so
+    // the refill below re-reads under this reload's generation. An
+    // unchanged signature keeps the cached text — unrelated watcher ticks
+    // must not re-read.
+    if (itemPath !== null && previewFile === itemPath && previewText !== null) {
+      try {
+        const st = await stat(itemPath);
+        if (isStale(gen)) return;
+        if (previewSig === null || sigOf(st) !== previewSig) previewText = null;
+      } catch {
+        if (isStale(gen)) return;
+        previewText = null;
+      }
     }
     // This reload superseded a preview load still in flight for the same
     // file (its late text will bail as stale): refill it under this
@@ -296,6 +334,7 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
       activeCol = Math.max(0, Math.min(activeCol, columns.length - 1));
       previewFile = null;
       previewText = null;
+      previewSig = null;
       emitSelection();
       return true;
     }

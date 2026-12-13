@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Box } from "@opentui/core";
@@ -543,6 +543,67 @@ describe("columns preview of special files", () => {
       await m.init();
       await m.select(0, 0);
       expect(m.getPreview()).toEqual({ path: link, text: "[Not a regular file]" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("columns preview follows external edits (watcher reload)", () => {
+  test("reload re-reads an edited previewed file and leaves an unchanged one cached", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-columns-preview-"));
+    try {
+      const file = path.join(dir, "a.txt");
+      writeFileSync(file, "old content");
+      let reads = 0;
+      const m = makeColumnsModel({
+        cwd: dir,
+        showHidden: false,
+        sortBy: "name",
+        sortAsc: true,
+        listDir: async () => [{ name: "a.txt", isDir: false, abs: file }],
+        readFile: async (p) => {
+          reads++;
+          return readFileSync(p, "utf8");
+        },
+      });
+      await m.init();
+      await m.select(0, 0);
+      expect(m.getPreview()).toEqual({ path: file, text: "old content" });
+      expect(reads).toBe(1);
+      // unchanged file: a watcher-tick reload must not re-read from disk
+      await m.reload();
+      expect(m.getPreview().text).toBe("old content");
+      expect(reads).toBe(1);
+      // external edit (different size, so the follow-stat signature differs
+      // even inside one mtime tick): reload shows the new body
+      writeFileSync(file, "new content, longer");
+      await m.reload();
+      expect(m.getPreview()).toEqual({ path: file, text: "new content, longer" });
+      expect(reads).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the prod stat/read path also refreshes an edited preview on reload", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-columns-preview-prod-"));
+    try {
+      const file = path.join(dir, "a.txt");
+      writeFileSync(file, "v1");
+      const m = makeColumnsModel({
+        cwd: dir,
+        showHidden: false,
+        sortBy: "name",
+        sortAsc: true,
+        listDir: async () => [{ name: "a.txt", isDir: false, abs: file }],
+      });
+      await m.init();
+      await m.select(0, 0);
+      expect(m.getPreview()).toEqual({ path: file, text: "v1" });
+      writeFileSync(file, "v2 changed");
+      await m.reload();
+      expect(m.getPreview()).toEqual({ path: file, text: "v2 changed" });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
