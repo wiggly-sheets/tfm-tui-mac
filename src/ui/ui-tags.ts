@@ -48,8 +48,8 @@ export type TagsDeps = {
   exec?: (bin: string, args: string[]) => Promise<unknown>;
   run?: (bin: string, args: string[]) => Promise<{ stdout?: unknown }>;
   platform?: string;
-  starredAdd?: (p: string) => void;
-  starredRemove?: (p: string) => void;
+  starredAdd?: (p: string) => Promise<boolean>;
+  starredRemove?: (p: string) => Promise<boolean>;
   // per-path write seam: one landed flag per argv, aligned with paths.
   // Absent = writeFinderTagsPerPath over which/exec above.
   write?: (argvs: string[][]) => Promise<boolean[]>;
@@ -81,6 +81,22 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[],
   const read = (p: string): Promise<string[] | null> => readFinderTags({ run, platform: deps.platform }, p);
   const write = (argvs: string[][]): Promise<boolean[]> =>
     deps.write ? deps.write(argvs) : writeFinderTagsPerPath({ which, exec, platform: deps.platform }, argvs);
+
+  // Awaited registry moves: false when any move reports failure (or
+  // rejects), so a landed Finder tag never silently diverges from the
+  // Starred list. An empty target set is vacuously fine.
+  const moveStarred = async (fn: (p: string) => Promise<boolean>, targets: string[]): Promise<boolean> => {
+    const results = await Promise.all(
+      targets.map(async (p) => {
+        try {
+          return (await fn(p)) !== false;
+        } catch {
+          return false;
+        }
+      }),
+    );
+    return results.every(Boolean);
+  };
 
   // union across the selection; a single file is just its own tags
   let tags: string[] = [];
@@ -213,26 +229,33 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[],
     // mount reads disk for itself
     if (!isLive()) return;
     if (!results.every(Boolean)) {
-      setError(` tag write failed \u2014 see refreshed list`);
       // Registry moves ONLY from per-path landed results: mdls lags the
       // index after a tag write, so a re-read can miss a landed Starred
       // change and must never unregister/re-add from it. Failed paths
-      // keep their registry entry untouched.
-      if (tag === "Starred")
-        results.forEach((landed, i) => {
-          const p = paths[i];
-          if (landed && p) void starredRemove(p);
-        });
+      // keep their registry entry untouched. Awaited so a failed registry
+      // move surfaces alongside the write error instead of silently
+      // diverging; a superseded mount touches nothing after the await.
+      const landedPaths = tag === "Starred" ? paths.filter((_, i) => results[i]) : [];
+      const registryOk = await moveStarred(starredRemove, landedPaths);
+      if (!isLive()) return;
+      setError(
+        registryOk
+          ? ` tag write failed \u2014 see refreshed list`
+          : ` tag write failed \u2014 see refreshed list; Starred list write failed`,
+      );
       syncAfterWrite();
       return;
     }
-    setError("");
+    // the starred registry IS the Starred Finder tag on macOS (see
+    // syncStarTag): removing the tag must also leave the Starred view.
+    // Awaited before the paint is final: the Finder tag landed either
+    // way, so a registry failure keeps the removal but says so plainly.
+    const registryOk = tag === "Starred" ? await moveStarred(starredRemove, paths) : true;
+    if (!isLive()) return;
+    setError(registryOk ? "" : ` tag removed \u2014 Starred list write failed`);
     intended.push({ op: "remove", tag });
     tags = tags.filter((t) => t !== tag);
     renderList();
-    // the starred registry IS the Starred Finder tag on macOS (see
-    // syncStarTag): removing the tag must also leave the Starred view
-    if (tag === "Starred") for (const p of paths) void starredRemove(p);
     syncAfterWrite();
   };
 
@@ -247,20 +270,27 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[],
     if (!isLive()) return;
     if (!results.every(Boolean)) {
       // partial landing possible (see removeTag): refresh from disk truth,
-      // never claim the tag is unchanged
-      setError(` tag write failed \u2014 see refreshed list`);
-      if (tag === "Starred")
-        results.forEach((landed, i) => {
-          const p = paths[i];
-          if (landed && p) void starredAdd(p);
-        });
+      // never claim the tag is unchanged; awaited registry moves for the
+      // landed paths only, with a failed move added to the same error
+      const landedPaths = tag === "Starred" ? paths.filter((_, i) => results[i]) : [];
+      const registryOk = await moveStarred(starredAdd, landedPaths);
+      if (!isLive()) return;
+      setError(
+        registryOk
+          ? ` tag write failed \u2014 see refreshed list`
+          : ` tag write failed \u2014 see refreshed list; Starred list write failed`,
+      );
       syncAfterWrite();
       return;
     }
-    setError("");
+    // Awaited before the success paint is final: the Finder tag landed
+    // either way, so a registry failure keeps the tag but says so plainly
+    // instead of painting a silent success over a diverged Starred list.
+    const registryOk = tag === "Starred" ? await moveStarred(starredAdd, paths) : true;
+    if (!isLive()) return;
+    setError(registryOk ? "" : ` tag saved \u2014 Starred list write failed`);
     intended.push({ op: "add", tag });
     if (!tags.includes(tag)) tags = [...tags, tag].sort((a, b) => a.localeCompare(b));
-    if (tag === "Starred") for (const p of paths) void starredAdd(p);
     try {
       const input = ctx.byId(TAG_INPUT_ID);
       // clear only the submitted text: a draft typed while the tag CLI write

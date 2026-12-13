@@ -68,11 +68,13 @@ const mkDeps = (opts: MkOpts = {}) => {
       await new Promise((r) => setTimeout(r, 5));
       return { stdout: opts.mdls ?? "(Red)" };
     },
-    starredAdd: (p) => {
+    starredAdd: async (p) => {
       starredAdded.push(p);
+      return true;
     },
-    starredRemove: (p) => {
+    starredRemove: async (p) => {
       starredRemoved.push(p);
+      return true;
     },
   };
   return { deps, starredAdded, starredRemoved, execCalls };
@@ -384,6 +386,88 @@ describe("mountTagsSection write honesty", () => {
       expect(starredAdded).toEqual([]);
       expect(listTags(byId)).toEqual(["Red"]);
       expect(errorText(byId).trim()).toBe("");
+    } finally {
+      t.renderer.destroy();
+    }
+  });
+
+  test("Starred add lands but registry write fails: error surfaces, tag list keeps the landed tag", async () => {
+    const t = await createTestRenderer({ width: 60, height: 20 });
+    try {
+      const { deps, starredAdded, starredRemoved } = mkDeps({ mdls: "(Red)" });
+      const fake = makeStatefulDisk(deps, { "/x/a.txt": ["Red"] }, "/never-fails");
+      const attempted: string[] = [];
+      deps.starredAdd = async (p) => {
+        attempted.push(p);
+        return false;
+      };
+      const { byId } = await mountEnv(t, deps);
+      await settle(t, () => listTags(byId).join(",") === "Red");
+      const readsBefore = fake.reads();
+      addViaButton(byId, "Starred");
+      await settle(t, () => errorText(byId).includes("Starred list write failed"));
+      await settle(t, () => fake.reads() > readsBefore && listTags(byId).join(",") === "Red,Starred");
+      await flush(t);
+      expect(attempted).toEqual(["/x/a.txt"]);
+      expect(starredAdded).toEqual([]);
+      expect(starredRemoved).toEqual([]);
+      expect(listTags(byId)).toEqual(["Red", "Starred"]);
+      expect(errorText(byId)).toContain("Starred list write failed");
+      // the Finder tag DID land, so clearing the submitted input is honest
+      expect(byId(TAG_INPUT_ID).value).toBe("");
+    } finally {
+      t.renderer.destroy();
+    }
+  });
+
+  test("Starred remove lands but registry write fails: error surfaces, tag list keeps the landed removal", async () => {
+    const t = await createTestRenderer({ width: 60, height: 20 });
+    try {
+      const { deps, starredAdded } = mkDeps({ mdls: "(Red, Starred)" });
+      const attempted: string[] = [];
+      deps.starredRemove = async (p) => {
+        attempted.push(p);
+        return false;
+      };
+      const { byId } = await mountEnv(t, deps);
+      await settle(t, () => listTags(byId).join(",") === "Red,Starred");
+      removeRow(byId, "Starred");
+      await settle(t, () => errorText(byId).includes("Starred list write failed"));
+      await flush(t);
+      expect(attempted).toEqual(["/x/a.txt"]);
+      expect(starredAdded).toEqual([]);
+      expect(listTags(byId)).toEqual(["Red"]);
+      expect(errorText(byId)).toContain("Starred list write failed");
+    } finally {
+      t.renderer.destroy();
+    }
+  });
+
+  test("partial Starred add with registry failure on the landed path surfaces both errors", async () => {
+    const t = await createTestRenderer({ width: 60, height: 20 });
+    try {
+      const { deps, starredRemoved } = mkDeps({ mdls: "(Red)" });
+      const fake = makeStatefulDisk(deps, { "/x/a.txt": ["Red"], "/x/b.txt": ["Red"] }, "/x/b.txt");
+      const attempted: string[] = [];
+      deps.starredAdd = async (p) => {
+        attempted.push(p);
+        return false;
+      };
+      const { byId } = await mountEnv(t, deps, ["/x/a.txt", "/x/b.txt"]);
+      await settle(t, () => listTags(byId).join(",") === "Red");
+      const readsBefore = fake.reads();
+      addViaButton(byId, "Starred");
+      await settle(t, () => errorText(byId).includes("tag write failed"));
+      await settle(t, () => errorText(byId).includes("Starred list write failed"));
+      await settle(t, () => fake.reads() > readsBefore && listTags(byId).join(",") === "Red,Starred");
+      await flush(t);
+      // registry move attempted only for the landed path, never the failed one
+      expect(attempted).toEqual(["/x/a.txt"]);
+      expect(starredRemoved).toEqual([]);
+      expect(listTags(byId)).toEqual(["Red", "Starred"]);
+      expect(errorText(byId)).toContain("tag write failed \u2014 see refreshed list");
+      expect(errorText(byId)).toContain("Starred list write failed");
+      expect(byId(TAG_INPUT_ID).value).toBe("Starred"); // clear-on-success only
     } finally {
       t.renderer.destroy();
     }
