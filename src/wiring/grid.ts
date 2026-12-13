@@ -646,6 +646,7 @@ export const wireGrid = (deps: {
   });
   const menuEntries = makeMenuEntries({
     closeFileMenu: chrome.menu.closeFileMenu,
+    notify: (m, t, l) => chrome.notify(m, t, l),
     navigate: nav.navigate,
     newTab: nav.newTab,
     openInOtherPane,
