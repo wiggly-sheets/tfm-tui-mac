@@ -151,6 +151,7 @@ export type UiConfig = {
   previewEnabled: boolean;
   infoSidebar: boolean;
   previewWidth: number;
+  batPreview: boolean;
   terminalHeight: number;
   dualPane: boolean;
   vim: boolean;

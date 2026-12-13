@@ -391,6 +391,18 @@ const UI_ROWS = [
   {
     kind: "bool",
     section: "ui",
+    tomlKey: "bat-preview",
+    prop: "batPreview",
+    def: true,
+    doc: "true = highlight text previews (pane + quicklook) with the system bat/batcat binary when present, following the app theme preset where bat ships an equivalent theme; false = built-in tree-sitter highlighting. $TFM_BAT pins a specific bat binary",
+    label: "bat highlighting",
+    blurb: "Use system bat for preview highlighting",
+    group: "layout",
+    subsection: "preview",
+  },
+  {
+    kind: "bool",
+    section: "ui",
     tomlKey: "preview-auto-hide",
     prop: "previewAutoHide",
     def: false,
@@ -1911,7 +1923,9 @@ const coerceRow = (row: SchemaRow, raw: unknown): { ok: boolean; value: unknown 
       return { ok: true, value: items.filter((s, i, a) => a.indexOf(s) === i) };
     }
     case "hex":
-      return typeof raw === "string" && HEX_RE.test(raw) ? { ok: true, value: raw } : { ok: false, value: row.def };
+      return typeof raw === "string" && HEX_RE.test(raw)
+        ? { ok: true, value: raw.toLowerCase() }
+        : { ok: false, value: row.def };
     case "key": {
       if (!Array.isArray(raw)) return { ok: false, value: row.def };
       // parse-only: bare letters/symbols are loadable from file/presets (the

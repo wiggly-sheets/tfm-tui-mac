@@ -43,7 +43,7 @@ describe("parseConfigDoc", () => {
         "ui-style": "neon",
         "tile-width": 12,
       },
-      theme: { bg: "red", accent: "#7aa2f7" },
+      theme: { bg: "red", accent: "#7AA2F7" },
     });
     expect(cfg.ui.sidebarWidth).toBe(60);
     expect(cfg.ui.doubleClickMs).toBe(400);
