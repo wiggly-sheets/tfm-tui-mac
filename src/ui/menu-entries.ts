@@ -2,7 +2,7 @@
 // menus contain, as a factory with injected action callbacks (same seam as
 // grid-input.ts). The floating menu widget itself lives in ./ui-menu. ---
 
-import { trashFilesDir } from "../fs/fsutil";
+import { fsErrText, trashFilesDir } from "../fs/fsutil";
 import { setBookmarked, loadSystemPlaces, type Place, type SystemPlaces } from "../fs/places";
 import { isAppBundle, isDarwin } from "../fs/darwin";
 import { RECENT_URI, STARRED_URI, isVirtualUri } from "../fs/uri";
@@ -13,6 +13,7 @@ import type { GridTileRef } from "../input/grid-input";
 import type { LoadedPlugin, PluginFileMenuEntry } from "../plugins/plugin-api";
 import { invokeIsolated } from "../lib/uiutil";
 import type { SortMode } from "../lib/sort";
+import type { NotifyLevel } from "../lib/notify-level";
 
 export type MenuEntriesCtx = {
   closeFileMenu(): void;
@@ -73,6 +74,10 @@ export type MenuEntriesCtx = {
   // installed plugins (loader aggregates them; an empty list = no plugin section).
   // fileMenu builders run with the selection-aware paths at menu-build time.
   plugins(): LoadedPlugin[];
+  // toast sink for failures with no other surface (bookmark removal);
+  // optional so existing wirings still satisfy the type — without it the
+  // catch below still re-renders the sidebar to reality, just silently
+  notify?(msg: string, title?: string, level?: NotifyLevel): void;
   // runtime isolation: a throwing plugin run() must never break the menu's
   // close path — reported once per invocation, menu stays intact.
   onPluginError(pluginName: string, err: unknown): void;
@@ -81,6 +86,16 @@ export type MenuEntriesCtx = {
 // "Paste" / "Paste 3 items" — shared by sidebar, file menu and empty-area menu
 export const pasteLabel = (n: number, into = ""): string =>
   n > 0 ? `Paste ${n} item${n === 1 ? "" : "s"}${into}` : `Paste${into}`;
+
+// Bookmark writes are read-modify-write on ONE gtk file: serialize them
+// on one promise tail (a rejected write runs the next on either settle)
+// so back-to-back removals cannot interleave their reads and writes.
+let bookmarkTail: Promise<void> = Promise.resolve();
+const enqueueBookmarkWrite = (write: () => Promise<void>): Promise<void> => {
+  const next = bookmarkTail.then(write, write);
+  bookmarkTail = next;
+  return next;
+};
 
 export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
   const trashFiles = (): string => trashFilesDir();
@@ -196,9 +211,13 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
           label: "Remove bookmark",
           action: () =>
             act(() => {
-              void setBookmarked(target, false)
+              void enqueueBookmarkWrite(() => setBookmarked(target, false))
                 .then(() => loadSystemPlaces())
-                .then((sys) => ctx.renderAll(sys));
+                .then((sys) => ctx.renderAll(sys))
+                .catch((err) => {
+                  ctx.notify?.(`Remove bookmark failed (${fsErrText(err)})`, "bookmark", "error");
+                  ctx.renderAll();
+                });
             }),
         });
       }

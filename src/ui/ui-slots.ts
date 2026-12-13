@@ -381,6 +381,8 @@ export type SlotsCtx = {
   thumbnailFit(): ThumbnailFitMode;
   // [ui] icon-style — read live (toggle re-rasters via resetIconQueue).
   iconStyle(): IconStyle;
+  // injectable icon raster for tests (absent = the real iconPng)
+  rasterIconPng?: typeof iconPng;
   // default thumb height in cells (the ICON_CELLS_H geometry let)
   iconCells(): number;
   // true while a modal menu/scrim owns the screen (drain re-applies scrim)
@@ -741,7 +743,7 @@ export const makeSlots = (ctx: SlotsCtx) => {
         // tints to the slot fg. bg still flattens in opaque mode either way.
         const bytes = faithful
           ? await brandPng(name, pxW, pxH, transparent ? undefined : dimHex(st.bg, dimFactor))
-          : await iconPng(
+          : await (ctx.rasterIconPng ?? iconPng)(
               name,
               dimHex(st.fg, dimFactor),
               dimHex(st.bg, dimFactor),
@@ -832,7 +834,13 @@ export const makeSlots = (ctx: SlotsCtx) => {
           spec.faithful ?? false,
           slot,
         );
-        if (imgs.length === 0) continue;
+        if (imgs.length === 0) {
+          // no rasters landed: re-apply the live state so the fallback glyph
+          // fg reflects spec.initialState as of NOW (a hover/toggle or a
+          // statesFactory refresh during the raster may have moved it)
+          setIconState(spec, spec.initialState);
+          continue;
+        }
         slot.width = wCells;
         const kids = slot.getChildren();
         // drop previous rasters (e.g. after a resize re-raster at new cell
@@ -857,6 +865,11 @@ export const makeSlots = (ctx: SlotsCtx) => {
         imgs.forEach((im) => {
           slot.add(im);
         });
+        // a hover/toggle that landed during the raster flipped
+        // spec.initialState, but the new images carry visibility from the
+        // state captured at drain start — re-apply the live state now that
+        // they are mounted
+        setIconState(spec, spec.initialState);
       }
     };
     await Promise.all(Array.from({ length: Math.min(ICON_WORKERS, pending.length) }, () => worker()));

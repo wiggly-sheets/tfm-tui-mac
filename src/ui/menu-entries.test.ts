@@ -6,10 +6,21 @@ import type { ClipItem } from "../lib/file-op-types";
 import type { GridTileRef } from "../input/grid-input";
 import type { Place } from "../fs/places";
 import type { LoadedPlugin } from "../plugins/plugin-api";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 // settle the async rejection report without a wall-clock wait
 const flushMicrotasks = async (): Promise<void> => {
   for (let i = 0; i < 5; i++) await Promise.resolve();
+};
+
+// yield until the async bookmark write settles. setImmediate polling is the
+// mechanism; the ceiling only bounds a genuinely stuck promise.
+const settle = async (cond: () => boolean, ms = 5000): Promise<void> => {
+  const deadline = Date.now() + ms;
+  while (!cond() && Date.now() < deadline) await new Promise((r) => setImmediate(r));
+  expect(cond()).toBe(true);
 };
 
 // full-shape fakes (absent builders are null, never undefined — matches what
@@ -97,6 +108,7 @@ const baseCtx = (): MenuEntriesCtx & {
     compressTo: (paths) => calls.push(`compressTo:${paths.join(",")}`),
     plugins: () => [],
     onPluginError: () => {},
+    notify: (msg, title, level) => calls.push(`notify:${title ?? ""}:${level ?? ""}:${msg}`),
   };
 };
 
@@ -374,6 +386,29 @@ describe("sidebarEntriesFor", () => {
 
     const bm = m.sidebarEntriesFor(place({ path: "/home/u/Docs", bookmarked: true }), 0, 0);
     expect(bm.some((e) => e.label === "Remove bookmark")).toBe(true);
+  });
+
+  test("a rejected bookmark removal notifies and re-renders", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-menu-bm-"));
+    const savedXdg = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = dir;
+    // a regular file where the gtk-3.0 directory must be: setBookmarked's
+    // mkdir/write then reject for real
+    writeFileSync(path.join(dir, "gtk-3.0"), "not a directory");
+    const ctx = baseCtx();
+    const m = makeMenuEntries(ctx);
+    try {
+      m.sidebarEntriesFor(place({ path: "/home/u/Docs", bookmarked: true }), 0, 0)
+        .find((e) => e.label === "Remove bookmark")!
+        .action();
+      await settle(() => ctx.calls.some((c) => c.startsWith("notify:bookmark:error:")));
+      expect(ctx.calls).toContain("close");
+      expect(ctx.calls).toContain("renderAll");
+    } finally {
+      if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = savedXdg;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

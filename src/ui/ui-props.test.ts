@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -22,6 +23,7 @@ import { makeDialogs } from "./ui-dialogs";
 import { makeFloats } from "./floats";
 import { defaultConfig } from "../config/config-schema";
 import { dirWalkStats, fmtBytes } from "../fs/propsinfo";
+import { starExec, type StarExec } from "../fs/starred";
 import type { Theme } from "../config/config";
 import type { ListEntry } from "./ui-menu";
 
@@ -65,6 +67,8 @@ let dirStatsImpl: typeof dirWalkStats = dirWalkStats;
 // be HELD OPEN (same reason dirStatsImpl exists — the generation guard is
 // only observable when the settle lands after the dialog moved on)
 let chmodImpl: ((path: string, mode: number) => Promise<void>) | null = null;
+// the star-exec seam: swapped per test so the adopt read can be gated/forced
+let starExecImpl: StarExec | null = null;
 
 const byId = (id: string) => t.renderer.root.findDescendantById(id);
 const text = (id: string): string => {
@@ -215,6 +219,7 @@ beforeAll(async () => {
     cellMetrics: () => ({ aspect: 0.5 }),
     dirStats: (root) => dirStatsImpl(root),
     chmodFn: (p, m) => (chmodImpl ? chmodImpl(p, m) : fsChmod(p, m)),
+    starExecFn: (bin, args, opts) => (starExecImpl ?? starExec)(bin, args, opts),
     setPointer: (s) => void pointers.push(s),
   });
 });
@@ -383,6 +388,49 @@ describe("single-file properties", () => {
     await settle(() => existsSync(bmPath) && readFileSync(bmPath, "utf8").includes(dirD));
     // renderAll fires after setBookmarked -> loadSystemPlaces (spawns lsblk)
     await settle(() => renderAllCount > 0);
+    props.closeProps();
+    await t.renderOnce();
+  });
+
+  test("a rejected bookmark write toasts, reverts the icon, and re-renders", async () => {
+    const gtkDir = path.join(sandbox, "config", "gtk-3.0");
+    const aside = path.join(sandbox, "config", "gtk-3.0-aside");
+    const bmPath = path.join(gtkDir, "bookmarks");
+    const wasOn = existsSync(bmPath) && readFileSync(bmPath, "utf8").includes(dirD);
+    if (existsSync(gtkDir)) renameSync(gtkDir, aside);
+    // a regular file where the gtk-3.0 directory must be: setBookmarked's
+    // mkdir/write then reject for real
+    writeFileSync(gtkDir, "not a directory");
+    statusMsgs.length = 0;
+    const rendersBefore = renderAllCount;
+    try {
+      props.openProperties(dirD);
+      await t.renderOnce();
+      down("slot-bookmark");
+      await settle(() => statusMsgs.some((m) => m.startsWith("bookmark:error:")));
+      await settle(() => iconStates.filter((s) => s.spec?.slotId === "slot-bookmark").at(-1)?.idx === (wasOn ? 1 : 0));
+      expect(renderAllCount).toBeGreaterThan(rendersBefore);
+    } finally {
+      props.closeProps();
+      await t.renderOnce();
+      rmSync(gtkDir, { force: true });
+      if (existsSync(aside)) renameSync(aside, gtkDir);
+    }
+  });
+
+  test("rapid bookmark toggles serialize to the last click", async () => {
+    const bmPath = path.join(sandbox, "config", "gtk-3.0", "bookmarks");
+    const wasOn = existsSync(bmPath) && readFileSync(bmPath, "utf8").includes(dirD);
+    props.openProperties(dirD);
+    await t.renderOnce();
+    const rendersBefore = renderAllCount;
+    down("slot-bookmark");
+    down("slot-bookmark");
+    down("slot-bookmark");
+    await settle(() => renderAllCount >= rendersBefore + 3);
+    const on = existsSync(bmPath) && readFileSync(bmPath, "utf8").includes(dirD);
+    expect(on).toBe(!wasOn);
+    expect(iconStates.filter((s) => s.spec?.slotId === "slot-bookmark").at(-1)?.idx).toBe(wasOn ? 0 : 1);
     props.closeProps();
     await t.renderOnce();
   });
@@ -774,6 +822,80 @@ describe("the properties dialog's generation guard", () => {
       doRelease();
       chmodImpl = null;
       chmodSync(a, 0o644);
+      props.closeProps();
+      await t.renderOnce();
+    }
+  });
+
+  // the star adopt read runs through the ctx.starExecFn seam: the fake exec
+  // reports an external star (mdls tag list / gio metadata) on demand, and
+  // can HOLD the first read open across a dialog generation change
+  const starFoundOut = (bin: string): { stdout: string } =>
+    bin === "mdls" ? { stdout: "(Starred)" } : { stdout: "metadata::starred: true" };
+  const starMissOut = (bin: string): { stdout: string } => (bin === "mdls" ? { stdout: "()" } : { stdout: "" });
+  const starListed = (p: string): boolean => {
+    const starListPath = path.join(sandbox, "state", "tfm", "starred.list");
+    return existsSync(starListPath) && readFileSync(starListPath, "utf8").includes(p);
+  };
+
+  test("a stale star adopt does not repaint or re-add after a generation change", async () => {
+    const target = path.join(sandbox, "star-stale.txt");
+    writeFileSync(target, "x");
+    expect(starListed(target)).toBe(false);
+    let release: (() => void) | null = null;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const doRelease = (): void => release?.();
+    let calls = 0;
+    starExecImpl = async (bin) => {
+      calls++;
+      if (calls === 1) {
+        await gate;
+        return starFoundOut(bin);
+      }
+      return starMissOut(bin);
+    };
+    try {
+      props.openProperties(target);
+      await t.renderOnce();
+      // a hover paint captures this dialog's star spec object
+      fire("tfm-props-star", "move");
+      const staleSpec = iconStates.filter((s) => s.spec?.slotId === "slot-star").at(-1)?.spec;
+      expect(staleSpec).toBeTruthy();
+      const stalePaints = (): number => iconStates.filter((s) => s.spec === staleSpec).length;
+      const before = stalePaints();
+      props.closeProps();
+      await t.renderOnce();
+      props.openProperties(target);
+      await t.renderOnce();
+      // the first dialog's adopt now resolves "found" — stale, must be dropped
+      doRelease();
+      await new Promise((r) => setTimeout(r, 30));
+      await t.renderOnce();
+      expect(stalePaints()).toBe(before);
+      expect(starListed(target)).toBe(false);
+    } finally {
+      doRelease();
+      starExecImpl = null;
+      props.closeProps();
+      await t.renderOnce();
+    }
+  });
+
+  test("the current dialog's external star adopt still paints and registers", async () => {
+    const target = path.join(sandbox, "star-adopt.txt");
+    writeFileSync(target, "x");
+    starExecImpl = async (bin) => starFoundOut(bin);
+    try {
+      props.openProperties(target);
+      await t.renderOnce();
+      await settle(() => starListed(target));
+      await settle(() => iconStates.filter((s) => s.spec?.slotId === "slot-star").at(-1)?.idx === 1);
+      down("slot-star"); // unstar: leave the registry as found
+      await settle(() => !starListed(target));
+    } finally {
+      starExecImpl = null;
       props.closeProps();
       await t.renderOnce();
     }

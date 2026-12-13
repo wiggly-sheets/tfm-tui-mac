@@ -31,7 +31,7 @@ export type FloatPanelOpts<P, T> = {
   id: string;
   /** node that carries the float surface during repaint (defaults to `${id}-panel`) */
   surfaceId?: string;
-  /** build + mount the panel body; runs inside open(), after floats registration */
+  /** build + mount the panel body; runs inside open(), after floats registration — a throw rolls the registration back (rawClose) and rethrows */
   mount(payload: P): T;
   /** extra teardown — settle a pending promise, bump a generation, clear state */
   onClose?(): void;
@@ -95,7 +95,27 @@ export const makeFloatPanel = <P = void, T = unknown>(
     deps.floats.open(opts.kind, rawClose);
     opened = true;
     if (opts.pointer) deps.setPointer(opts.pointer);
-    mounted = opts.mount(payload);
+    try {
+      mounted = opts.mount(payload);
+    } catch (err) {
+      // Mount failed after registration (native allocation is a documented
+      // failure mode): roll the layer back through floats -> rawClose
+      // (scrim removal, pointer restore, onClose settles) so no invisible
+      // modal stays registered, reset local state, then rethrow.
+      try {
+        close();
+      } catch {
+        // a throwing teardown must not mask the mount error; the reset
+        // below (and rawClose's own, which runs before onClose) covers it
+      }
+      opened = false;
+      mounted = undefined;
+      if (focusTimer !== null) {
+        clearTimeout(focusTimer);
+        focusTimer = null;
+      }
+      throw err;
+    }
     const focusId = opts.focusId?.() ?? null;
     if (focusId) {
       // focus after mount: focusing a pre-mount node is a silent no-op, and

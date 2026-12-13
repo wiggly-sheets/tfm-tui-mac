@@ -8,8 +8,9 @@ import { canThumbVideo } from "./icons";
 import type { IconSlotHandle, IconSpec, IconState, SlotElement, ThumbJob } from "./ui-slots";
 import { dirWalkStats, fmtBytes, fmtDate, inodeKey, mimeLabelFor, type DirStats } from "../fs/propsinfo";
 import { isAppBundle, isDarwin } from "../fs/darwin";
+import { fsErrText } from "../fs/fsutil";
 import { isBookmarked, loadedSystemPlaces, loadSystemPlaces, setBookmarked, type SystemPlaces } from "../fs/places";
-import { adoptExternalStar, isPathStarred, lstatPath, setStarred, starExec } from "../fs/starred";
+import { adoptExternalStar, isPathStarred, lstatPath, setStarred, starExec, type StarExec } from "../fs/starred";
 import { tildePath } from "../lib/uiutil";
 import type { ListEntry } from "./ui-menu";
 import { FLOAT_Z, type Floats } from "./floats";
@@ -88,12 +89,25 @@ type PropsCtx = {
   // the chmod seam for the permissions editor (tests gate it to hold a
   // chmod settle open past a dialog close/reopen); real fs chmod by default
   chmodFn?(path: string, mode: number): Promise<void>;
+  // the star platform-exec seam (tests gate the adopt read); real exec by default
+  starExecFn?: StarExec;
   // tty mode (linux console): hero falls back to the icon slot, the thumb
   // raster could never land. force-glyph does the same for buggy kitty impls.
   isTtyMode(): boolean;
   forceGlyph(): boolean;
   // mouse pointer shape (OSC 22 via the wiring's tty-guarded setter).
   setPointer(style: PointerStyle): void;
+};
+
+// Bookmark writes are read-modify-write on ONE gtk file: rapid toggles
+// must not interleave (a later read must see the earlier write). One
+// promise tail serializes every write from this module; a rejected write
+// must not wedge the tail, so the next write runs on either settle.
+let bookmarkTail: Promise<void> = Promise.resolve();
+const enqueueBookmarkWrite = (write: () => Promise<void>): Promise<void> => {
+  const next = bookmarkTail.then(write, write);
+  bookmarkTail = next;
+  return next;
 };
 
 export const makeProps = (ctx: PropsCtx) => {
@@ -105,6 +119,7 @@ export const makeProps = (ctx: PropsCtx) => {
   // the walk seam: the real dirWalkStats by default, the injected one in
   // tests (the walk resolves on its own schedule, which no test can pin)
   const statsFor = (root: string): Promise<DirStats | null> => (ctx.dirStats ? ctx.dirStats(root) : dirWalkStats(root));
+  const starExecFor: StarExec = ctx.starExecFn ?? starExec;
   let propsState: PropsState = { kind: "closed", gen: 0 };
 
   // lifecycle (open flag, scrim removal, pointer restore) lives in the
@@ -184,18 +199,28 @@ export const makeProps = (ctx: PropsCtx) => {
       } catch {}
     };
 
+    let starTouched = false;
     const starSlot = ctx.makeIconSlot("star", propsToggleStates(), 1, 0, () => {
+      starTouched = true;
       starred = !starred;
       propsTogglePaint("tfm-props-star", starSlot.spec, starred, starHover);
-      setStarred({ exec: starExec }, targetPath, starred);
+      setStarred({ exec: starExecFor }, targetPath, starred);
     });
     let starHover = false;
     let starred = isPathStarred(targetPath);
     if (starred) ctx.setIconState(starSlot.spec, IconStateIdx.Active);
     // adopt stars made outside tfm (Finder tags / gio metadata); the read
-    // degrades silently when the platform tooling is missing
-    void adoptExternalStar({ exec: starExec }, targetPath, () => starred)
+    // degrades silently when the platform tooling is missing. The settle is
+    // generation-guarded like every other settle in this dialog, and a
+    // manual toggle during the read wins too: adoptExternalStar re-reads
+    // currentStarred() at resolve time and adds the registry entry itself,
+    // so once the generation moved on (or the user toggled) the callback
+    // reports "already settled" (true) to stop that add, and the guard
+    // below drops the result instead of repainting a dead dialog.
+    const adoptGen = currentGen();
+    void adoptExternalStar({ exec: starExecFor }, targetPath, () => starTouched || !isCurrent(adoptGen) || starred)
       .then((now) => {
+        if (!isCurrent(adoptGen) || starTouched) return;
         starred = now;
         ctx.setIconState(starSlot.spec, toggleIconState(starred, starHover));
       })
@@ -205,11 +230,32 @@ export const makeProps = (ctx: PropsCtx) => {
     let bmHover = false;
     let bookmarked = isBookmarked(targetPath, loadedSystemPlaces());
     const bmSlot = ctx.makeIconSlot("bookmark", propsToggleStates(), 1, toggleIconState(bookmarked, false), () => {
-      bookmarked = !bookmarked;
+      const attempted = !bookmarked;
+      bookmarked = attempted;
       propsTogglePaint("tfm-props-bm", bmSlot.spec, bookmarked, bmHover);
-      void setBookmarked(targetPath, bookmarked)
-        .then(() => loadSystemPlaces())
-        .then((sys) => ctx.renderAll(sys));
+      let written = false;
+      void enqueueBookmarkWrite(() => setBookmarked(targetPath, attempted))
+        .then(() => {
+          written = true;
+          return loadSystemPlaces();
+        })
+        .then((sys) => ctx.renderAll(sys))
+        .catch((err) => {
+          ctx.notify(
+            written
+              ? `Sidebar reload failed (${fsErrText(err)})`
+              : `Bookmark ${attempted ? "add" : "remove"} failed (${fsErrText(err)})`,
+            "bookmark",
+            "error",
+          );
+          // a failed write leaves the file untouched: put the icon back,
+          // unless a later click already moved the toggle on
+          if (!written && bookmarked === attempted) {
+            bookmarked = !attempted;
+            propsTogglePaint("tfm-props-bm", bmSlot.spec, bookmarked, bmHover);
+          }
+          ctx.renderAll();
+        });
     });
     panel.add(
       Box(

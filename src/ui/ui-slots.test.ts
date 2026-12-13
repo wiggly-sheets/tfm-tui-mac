@@ -497,7 +497,11 @@ describe("thumbnail mount", () => {
     rmSync(cacheSandbox, { recursive: true, force: true });
   });
 
-  const mkSlots = (fit: () => ThumbnailFitMode = () => "fit", transparentBg: () => TransparentBgMode = () => "off") =>
+  const mkSlots = (
+    fit: () => ThumbnailFitMode = () => "fit",
+    transparentBg: () => TransparentBgMode = () => "off",
+    rasterIconPng?: SlotsCtx["rasterIconPng"],
+  ) =>
     makeSlots({
       renderer: () => t.renderer,
       byId: (id) => t.renderer.root.findDescendantById(id),
@@ -505,6 +509,7 @@ describe("thumbnail mount", () => {
       uiStyle: () => "solid",
       iconsMode: () => "opaque",
       iconStyle: () => "filled",
+      ...(rasterIconPng ? { rasterIconPng } : {}),
       thumbnailFit: fit,
       transparentForce: () => false,
       transparentBg,
@@ -771,6 +776,105 @@ describe("thumbnail mount", () => {
     await t.renderOnce();
 
     expect(t.renderer.root.findDescendantById(`${slot.slotId}-s0`)).toBeTruthy();
+  });
+
+  // Regression: the drain captures spec.initialState before its raster
+  // awaits, so a hover/toggle landing mid-raster was overwritten when the
+  // fresh images mounted with the stale state's visibility. The gated fake
+  // raster holds the drain open while the test flips the state — the final
+  // mount must paint the LATEST state, not the drain-start snapshot.
+  test("a state flip during the raster survives the mount (latest state wins)", async () => {
+    let releaseRaster: () => void = () => {};
+    const gate = new Promise<void>((resolve) => (releaseRaster = resolve));
+    const gatedIconPng = async () => {
+      await gate;
+      return new Uint8Array(Buffer.from(PNG_6x2, "base64"));
+    };
+    const slots = mkSlots(
+      () => "fit",
+      () => "off",
+      gatedIconPng,
+    );
+    // iconSeq resets per makeSlots instance but the test root persists across
+    // tests, so advance past earlier tests' tfm-icon-N ids — otherwise
+    // ctx.byId finds an earlier slot and the drain paints into that one
+    for (let i = 0; i < 32; i++) slots.nextIconId();
+    const slot = slots.makeIconSlot(
+      "home",
+      [
+        { fg: "#112233", bg: BG },
+        { fg: "#445566", bg: BG },
+      ],
+      1,
+      0,
+    );
+    t.renderer.root.add(Box({ id: `${slot.slotId}-live-host`, width: 8, height: 1 }, slot.el));
+    await t.renderOnce();
+    openResolution();
+    openCaps();
+
+    const drain = slots.drainIconQueue(); // raster captured state 0, now gated
+    slots.setIconState(slot.spec, 1); // hover lands during the raster window
+    releaseRaster();
+    await drain;
+    await t.renderOnce();
+
+    // scoped through the unique host box: iconSeq resets per makeSlots, so
+    // root-wide id lookups would find an earlier test's same-id glyph/imgs
+    const host = t.renderer.root.findDescendantById(`${slot.slotId}-live-host`) as any;
+    const slotNode = Array.from(host.getChildren()).find((k: any) => k.id === slot.slotId) as any;
+    const kid = (suffix: string): any =>
+      Array.from(slotNode.getChildren()).find((k: any) => k.id === `${slot.slotId}-${suffix}`);
+    const s0 = kid("s0");
+    const s1 = kid("s1");
+    const glyph = kid("g");
+    expect(s0?.visible).toBe(false);
+    expect(s1?.visible).toBe(true);
+    expect(glyph.visible).toBe(false);
+    expect([...glyph.fg.toInts()]).toEqual([0x44, 0x55, 0x66, 255]);
+  });
+
+  test("a state flip during a failing raster still repaints the fallback glyph fg", async () => {
+    let releaseRaster: () => void = () => {};
+    const gate = new Promise<void>((resolve) => (releaseRaster = resolve));
+    const failingIconPng = async () => {
+      await gate;
+      throw new Error("gated raster failure");
+    };
+    const slots = mkSlots(
+      () => "fit",
+      () => "off",
+      failingIconPng,
+    );
+    for (let i = 0; i < 64; i++) slots.nextIconId(); // past tfm-icon-32 above too
+    const slot = slots.makeIconSlot(
+      "home",
+      [
+        { fg: "#112233", bg: BG },
+        { fg: "#445566", bg: BG },
+      ],
+      1,
+      0,
+    );
+    t.renderer.root.add(Box({ id: `${slot.slotId}-fail-host`, width: 8, height: 1 }, slot.el));
+    await t.renderOnce();
+    openResolution();
+    openCaps();
+
+    const drain = slots.drainIconQueue();
+    slots.setIconState(slot.spec, 1);
+    releaseRaster();
+    await drain;
+    await t.renderOnce();
+
+    const host = t.renderer.root.findDescendantById(`${slot.slotId}-fail-host`) as any;
+    const slotNode = Array.from(host.getChildren()).find((k: any) => k.id === slot.slotId) as any;
+    const kid = (suffix: string): any =>
+      Array.from(slotNode.getChildren()).find((k: any) => k.id === `${slot.slotId}-${suffix}`);
+    const glyph = kid("g");
+    expect(kid("s0")).toBeUndefined();
+    expect(glyph.visible).not.toBe(false);
+    expect([...glyph.fg.toInts()]).toEqual([0x44, 0x55, 0x66, 255]);
   });
 
   test.skipIf(!hasInproc)("faithful slots drain untinted while plain slots tint", async () => {
