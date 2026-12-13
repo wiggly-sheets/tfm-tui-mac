@@ -3,6 +3,9 @@
 // paths are covered without touching the real fs; the widget is pinned through
 // its public surface (open/setValue/suggestions/handleKey/close).
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Box } from "@opentui/core";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 import {
@@ -200,6 +203,26 @@ describe("go-to-folder widget", () => {
   test("defaultDirLister reads a real dir and never throws on a miss", () => {
     expect(defaultDirLister("/definitely/not/here/xyz").length).toBe(0);
     expect(Array.isArray(defaultDirLister(import.meta.dir))).toBe(true);
+  });
+
+  test("defaultDirLister follows symlinks: dir-link isDir, file-link and dangling are not, and dir-link completes", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "tfm-goto-links-"));
+    try {
+      mkdirSync(path.join(root, "realdir"));
+      writeFileSync(path.join(root, "realfile.txt"), "x");
+      symlinkSync(path.join(root, "realdir"), path.join(root, "dirlink"));
+      symlinkSync(path.join(root, "realfile.txt"), path.join(root, "filelink"));
+      symlinkSync(path.join(root, "missing-target"), path.join(root, "dangling"));
+      const byName = Object.fromEntries(defaultDirLister(root).map((e) => [e.name, e.isDir]));
+      expect(byName.dirlink).toBe(true);
+      expect(byName.filelink).toBe(false);
+      expect(byName.dangling).toBe(false);
+      expect(completeGotoPath(path.join(root, "dir"), HOME, CWD, defaultDirLister).dirs).toEqual([
+        path.join(root, "dirlink"),
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("repaint() refreshes title, input and list after a theme switch; closed repaint is a no-op", async () => {

@@ -7,7 +7,7 @@
 
 import { Box, type CliRenderer, type KeyEvent, Input, Text } from "@opentui/core";
 import path from "node:path";
-import { readdirSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import type { Theme } from "../config/config";
 import { makeFloatPanel } from "./float-panel";
 import { openModalScrim } from "./ui-dialogs";
@@ -26,7 +26,20 @@ export type DirLister = (dir: string) => DirEntry[];
 // real-fs default: one readdir, errors (missing/permission) read as empty
 export const defaultDirLister: DirLister = (dir) => {
   try {
-    return readdirSync(dir, { withFileTypes: true }).map((e) => ({ name: e.name, isDir: e.isDirectory() }));
+    return readdirSync(dir, { withFileTypes: true }).map((e) => {
+      let isDir = e.isDirectory();
+      // Dirent.isDirectory() is false for a symlink-to-dir, but the commit
+      // gate (isNavigableTarget, statSync) follows links — stat the link so
+      // completion offers the same dirs Enter would accept
+      if (!isDir && e.isSymbolicLink()) {
+        try {
+          isDir = statSync(path.join(dir, e.name)).isDirectory();
+        } catch {
+          isDir = false;
+        }
+      }
+      return { name: e.name, isDir };
+    });
   } catch {
     return [];
   }
