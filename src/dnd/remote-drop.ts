@@ -4,10 +4,10 @@
 // reassembly, fetch requests, wire frames — lives in ./remote-fetch; this module only
 // stages what it is handed, so the temp-dir lifecycle is readable on its own.
 
-import { lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { splitStemExt } from "../fs/fsutil";
+import { pathOccupied, uniqueTarget } from "../fs/fsutil";
 
 // disk-staging cap (the /tmp tmpfs is small — a runaway terminal must not fill
 // it); the timeout bounds wall-clock, this bounds bytes
@@ -52,25 +52,13 @@ export const safeEntryName = (raw: string): string | null => {
 
 // same-named entries from different remote dirs (or dup names in one listing)
 // must not share a staged path — the second fetch would overwrite the first's
-// bytes. Nautilus dialect via splitStemExt (base free → base, else " (copy)"),
+// bytes. Nautilus dialect via pathOccupied/uniqueTarget (fsutil) (base free → base, else " (copy)"),
 // but lstat-based: a staged DANGLING symlink (the common case — remote targets)
 // still occupies its name, and existsSync/statSync follow links and would
 // report it free.
 export const dedupeStagedName = (dir: string, base: string): string => {
-  const occupied = (p: string): boolean => {
-    try {
-      lstatSync(p);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  if (!occupied(path.join(dir, base))) return path.join(dir, base);
-  const { stem, ext } = splitStemExt(base);
-  for (let i = 2; ; i++) {
-    const next = path.join(dir, i === 2 ? `${stem} (copy)${ext}` : `${stem} (copy ${i - 1})${ext}`);
-    if (!occupied(next)) return next;
-  }
+  const first = path.join(dir, base);
+  return pathOccupied(first) ? uniqueTarget(dir, base) : first;
 };
 
 // a symlink's target is attacker-controlled bytes — an absolute target or a
