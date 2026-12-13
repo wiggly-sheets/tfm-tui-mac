@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { execSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
   existsSync,
@@ -1969,6 +1970,75 @@ describe("compress landing (raced occupant)", () => {
       // undo bookkeeping and the summary follow the LANDED path
       expect(calls.some((c) => c.startsWith("undo:compress a.txt (copy 2).tar.gz:1:0"))).toBe(true);
       expect(calls.some((c) => c.includes(`summary:compress:${bumped}:`))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// js-lane container gates: a non-regular container (char device size 0, FIFO)
+// passes the size check, then Bun.file(file).bytes() blocks forever (FIFO) or
+// reads a device stream — the gate must refuse on follow-stat isFile BEFORE
+// any read. Pre-gate the FIFO cases hang, so every call races a 2s timeout and
+// a timeout is the red failure (never a wedged runner).
+const settleWithin = async <T>(p: Promise<T>, ms: number): Promise<T | "timeout"> =>
+  Promise.race([p, new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), ms))]);
+const mkFifoFile = (p: string): boolean => {
+  if (!Bun.which("mkfifo")) return false;
+  execSync(`mkfifo ${JSON.stringify(p)}`);
+  return true;
+};
+
+describe("js-lane containers: non-regular files refused before read", () => {
+  const noneTools = (): null => null;
+
+  test("/dev/null (char device, size 0) yields the refused shapes promptly", async () => {
+    // count 0 / read null already hold pre-gate (empty bytes parse to nothing);
+    // the tar LISTING is the red pin: empty bytes list as [] pre-gate, and the
+    // gate must answer null (unreadable shape) instead.
+    expect(await settleWithin(countArchiveEntries("tar", "/dev/null", undefined, noneTools), 2000)).toBe(0);
+    expect(await settleWithin(countArchiveEntries("zip", "/dev/null", undefined, noneTools), 2000)).toBe(0);
+    expect(await settleWithin(listArchiveContents("tar", "/dev/null", undefined, noneTools), 2000)).toBeNull();
+    expect(await settleWithin(listArchiveContents("zip", "/dev/null", undefined, noneTools), 2000)).toBeNull();
+    expect(await settleWithin(readArchiveEntry("tar", "/dev/null", "a.txt", { which: noneTools }), 2000)).toBeNull();
+    expect(await settleWithin(readArchiveEntry("zip", "/dev/null", "a.txt", { which: noneTools }), 2000)).toBeNull();
+  });
+
+  test("a FIFO container refuses promptly instead of blocking on the read", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-fifocontainer-"));
+    try {
+      const fifo = path.join(dir, "a.tar");
+      if (!mkFifoFile(fifo)) return;
+      expect(await settleWithin(countArchiveEntries("tar", fifo, undefined, noneTools), 2000)).toBe(0);
+      expect(await settleWithin(listArchiveContents("tar", fifo, undefined, noneTools), 2000)).toBeNull();
+      expect(await settleWithin(readArchiveEntry("tar", fifo, "a.txt", { which: noneTools }), 2000)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a symlink to a device refuses the same way (follow-stat)", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-devlink-"));
+    try {
+      const link = path.join(dir, "dev.tar");
+      symlinkSync("/dev/null", link);
+      expect(await settleWithin(listArchiveContents("tar", link, undefined, noneTools), 2000)).toBeNull();
+      expect(await settleWithin(countArchiveEntries("tar", link, undefined, noneTools), 2000)).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a symlink to a regular container still lists and counts", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-linkcontainer-"));
+    try {
+      const real = path.join(dir, "real.tar");
+      writeFileSync(real, Buffer.from(tarBytes()));
+      const link = path.join(dir, "link.tar");
+      symlinkSync(real, link);
+      const list = await listArchiveContents("tar", link, undefined, noneTools);
+      expect(list?.map((e) => e.name)).toEqual(["a.txt", "sub", "sub/b.txt"]);
+      expect(await countArchiveEntries("tar", link, undefined, noneTools)).toBe(3);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -100,6 +100,21 @@ const timeoutResult = (opts: ArchiveRunOpts): ArchiveRunResult => ({
 const stopRequested = (opts: ArchiveRunOpts, deadline: ArchiveDeadline): boolean =>
   opts.isCancelled?.() === true || isExpired(deadline);
 
+// follow-stat gate before any Bun.file().bytes() read in the create walks: a
+// FIFO/device/socket node (or a dangling link) would block the read forever
+// and wedge the serial queue, since the stop checks only run between
+// entries. Symlink->regular passes (stat follows); the caller throws into
+// its existing code-2 catch, naming the node.
+const requireRegularFile = (abs: string, tool: string): void => {
+  let fst: Stats | undefined;
+  try {
+    fst = statSync(abs, { throwIfNoEntry: false });
+  } catch {
+    fst = undefined;
+  }
+  if (!fst?.isFile()) throw new Error(`cannot archive ${abs}: not a regular file: install ${tool}`);
+};
+
 // one shared selection walk for both js create lanes (vanished entries skip,
 // cancel/pause checked between entries): the per-node sink is the only
 // caller-specific part. Returns false when the walk stopped early.
@@ -158,6 +173,10 @@ const jsTarCompress = async (
         opts.onLine?.(rel);
         return true;
       }
+      // gate BEFORE the read (and the held accounting after it): a FIFO or
+      // device node would block bytes() forever, dangling links fail loudly
+      // here instead of via a read ENOENT — same code-2 shape either way
+      requireRegularFile(abs, "tar");
       // links land as their target's bytes — Bun.Archive has no link entries.
       // Counted here so fileops can warn via onLoss without a second walk.
       if (st.isSymbolicLink()) links++;
@@ -203,7 +222,7 @@ const jsTarExtract = async (
   try {
     // stat BEFORE the read: the guard must fire before the load it guards
     const st = statSync(file, { throwIfNoEntry: false });
-    if (!st) return { code: 2, stdout: "", stderr: `cannot read ${file}` };
+    if (!st?.isFile()) return { code: 2, stdout: "", stderr: `cannot read ${file}` };
     if (st.size > JS_ARCHIVE_MEMORY_LIMIT)
       return { code: 2, stdout: "", stderr: `archive too large for fallback: install tar` };
     const raw = await Bun.file(file).bytes();
@@ -298,6 +317,9 @@ const jsZipCompress = async (
               zip.add(f);
               f.push(new TextEncoder().encode(target), true);
             } else {
+              // gate before the read: a FIFO/device node here would block
+              // bytes() forever (symlinks took the readlink branch above)
+              requireRegularFile(abs, "zip");
               // eslint-disable-next-line no-bitwise
               f.attrs = (st.mode << 16) >>> 0;
               zip.add(f);
@@ -348,7 +370,7 @@ const jsZipExtract = async (
   try {
     const { unzipSync } = await import("fflate");
     const st = statSync(file, { throwIfNoEntry: false });
-    if (!st) return { code: 2, stdout: "", stderr: `cannot read ${file}` };
+    if (!st?.isFile()) return { code: 2, stdout: "", stderr: `cannot read ${file}` };
     if (st.size > JS_ARCHIVE_MEMORY_LIMIT)
       return { code: 2, stdout: "", stderr: `archive too large for fallback: install unzip` };
     const raw = await Bun.file(file).bytes();

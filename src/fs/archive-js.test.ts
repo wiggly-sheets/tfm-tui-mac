@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { execSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -296,6 +297,144 @@ describe("js zip extract deadline/cancel at the post-pause recheck", () => {
       expect(res).toEqual({ code: 0, stdout: "", stderr: "" });
       expect(existsSync(path.join(stage, "src", "a.txt"))).toBe(true);
       expect(existsSync(path.join(stage, "src", "link"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// Non-regular files (char device size 0, FIFO, dangling link) must never reach
+// Bun.file().bytes(): a FIFO read blocks forever and wedges the serial queue.
+// Every call races a timeout so a pre-gate hang is a red failure, not a stuck
+// runner; post-gate each resolves promptly in the lane's code-2 shape.
+const settleWithin = async <T>(p: Promise<T>, ms: number): Promise<T | "timeout"> =>
+  Promise.race([p, new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), ms))]);
+const mkFifoFile = (p: string): boolean => {
+  if (!Bun.which("mkfifo")) return false;
+  execSync(`mkfifo ${JSON.stringify(p)}`);
+  return true;
+};
+const seedFifoTree = (dir: string): boolean => {
+  mkdirSync(path.join(dir, "src"), { recursive: true });
+  writeFileSync(path.join(dir, "src", "a.txt"), "hello");
+  return mkFifoFile(path.join(dir, "src", "pipe"));
+};
+
+describe("js extract: non-regular container refused before read", () => {
+  test("/dev/null fails code 2 cannot-read for tar, tar.gz and zip (pre-gate: parse errors after a read)", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-jsdevnull-"));
+    try {
+      const stage = path.join(dir, "stage");
+      mkdirSync(stage, { recursive: true });
+      for (const fmt of ["tar", "tar.gz", "zip"] as const) {
+        const res = await settleWithin(
+          runJsArchive({ op: "extract", fmt, file: "/dev/null", destDir: stage }, {}),
+          2000,
+        );
+        expect(res).not.toBe("timeout");
+        if (res === "timeout") continue;
+        expect(res.code).toBe(2);
+        expect(res.stderr).toBe("cannot read /dev/null");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a FIFO container refuses promptly instead of blocking on the read", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-jsfifocont-"));
+    try {
+      const fifo = path.join(dir, "a.tar");
+      if (!mkFifoFile(fifo)) return;
+      const stage = path.join(dir, "stage");
+      mkdirSync(stage, { recursive: true });
+      const res = await settleWithin(runJsArchive({ op: "extract", fmt: "tar", file: fifo, destDir: stage }, {}), 2000);
+      expect(res).not.toBe("timeout");
+      if (res === "timeout") return;
+      expect(res.code).toBe(2);
+      expect(res.stderr).toBe(`cannot read ${fifo}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("js compress: non-regular source nodes fail loudly before read", () => {
+  test("tar lane: a FIFO in the tree fails code 2 fast, naming the node, unwritten", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-jstarfifo-"));
+    try {
+      if (!seedFifoTree(dir)) return;
+      const out = path.join(dir, "out.tar.gz");
+      const res = await settleWithin(
+        runJsArchive({ op: "compress", fmt: "tar.gz", outFile: out, names: ["src"], parent: dir }, {}),
+        3000,
+      );
+      expect(res).not.toBe("timeout");
+      if (res === "timeout") return;
+      expect(res.code).toBe(2);
+      expect(res.stderr).toContain("pipe");
+      expect(existsSync(out)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("zip lane: a FIFO in the tree fails code 2 fast, naming the node, unwritten", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-jszipfifo-"));
+    try {
+      if (!seedFifoTree(dir)) return;
+      const out = path.join(dir, "out.zip");
+      const res = await settleWithin(
+        runJsArchive({ op: "compress", fmt: "zip", outFile: out, names: ["src"], parent: dir }, {}),
+        3000,
+      );
+      expect(res).not.toBe("timeout");
+      if (res === "timeout") return;
+      expect(res.code).toBe(2);
+      expect(res.stderr).toContain("pipe");
+      expect(existsSync(out)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("tar lane: a symlink to a device fails the same way (follow-stat)", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-jstardevlink-"));
+    try {
+      mkdirSync(path.join(dir, "src"), { recursive: true });
+      writeFileSync(path.join(dir, "src", "a.txt"), "hello");
+      symlinkSync("/dev/null", path.join(dir, "src", "devlink"));
+      const out = path.join(dir, "out.tar.gz");
+      const res = await settleWithin(
+        runJsArchive({ op: "compress", fmt: "tar.gz", outFile: out, names: ["src"], parent: dir }, {}),
+        3000,
+      );
+      expect(res).not.toBe("timeout");
+      if (res === "timeout") return;
+      expect(res.code).toBe(2);
+      expect(res.stderr).toContain("devlink");
+      expect(existsSync(out)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("tar lane: a dangling symlink fails loudly (pre-gate it already threw ENOENT into code 2; gate keeps that)", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-jstardangle-"));
+    try {
+      mkdirSync(path.join(dir, "src"), { recursive: true });
+      writeFileSync(path.join(dir, "src", "a.txt"), "hello");
+      symlinkSync("nowhere-target", path.join(dir, "src", "dangle"));
+      const out = path.join(dir, "out.tar.gz");
+      const res = await settleWithin(
+        runJsArchive({ op: "compress", fmt: "tar.gz", outFile: out, names: ["src"], parent: dir }, {}),
+        3000,
+      );
+      expect(res).not.toBe("timeout");
+      if (res === "timeout") return;
+      expect(res.code).toBe(2);
+      expect(res.stderr).toContain("dangle");
+      expect(existsSync(out)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

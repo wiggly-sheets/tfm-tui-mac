@@ -750,7 +750,7 @@ export const countArchiveEntries = async (
   try {
     // stat first: a total must never OOM the renderer to compute itself
     const st = statSync(file, { throwIfNoEntry: false });
-    if (!st || st.size > JS_ARCHIVE_MEMORY_LIMIT) return 0;
+    if (!st?.isFile() || st.size > JS_ARCHIVE_MEMORY_LIMIT) return 0;
     const bytes = await Bun.file(file).bytes();
     if (fmt === "zip") return countZipEntries(bytes);
     const raw = fmt === "tar" ? bytes : Bun.gunzipSync(bytes);
@@ -875,7 +875,7 @@ const listJsContents = async (fmt: ArchiveFormat, file: string): Promise<Archive
   try {
     // same guard as every other js lane: never load a container that could OOM
     const st = statSync(file, { throwIfNoEntry: false });
-    if (!st || st.size > JS_ARCHIVE_MEMORY_LIMIT) return null;
+    if (!st?.isFile() || st.size > JS_ARCHIVE_MEMORY_LIMIT) return null;
     const bytes = await Bun.file(file).bytes();
     if (fmt === "zip") return readZipEntryInfos(bytes);
     return readTarEntries(fmt === "tar" ? bytes : Bun.gunzipSync(bytes));
@@ -956,7 +956,7 @@ const readJsEntry = async (
 ): Promise<Uint8Array | null> => {
   try {
     const st = statSync(file, { throwIfNoEntry: false });
-    if (!st || st.size > JS_ARCHIVE_MEMORY_LIMIT) return null;
+    if (!st?.isFile() || st.size > JS_ARCHIVE_MEMORY_LIMIT) return null;
     const raw = await Bun.file(file).bytes();
     if (fmt === "zip") {
       const { unzipSync } = await import("fflate");
