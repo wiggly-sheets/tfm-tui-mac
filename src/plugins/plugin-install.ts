@@ -153,7 +153,15 @@ export type ExecFn = (cmd: string, args: string[], opts?: { cwd?: string }) => P
 
 // production spawn: array argv (no shell), piped output, 120s kill cap.
 // Never throws — failures arrive as non-zero exit (callers surface output).
-const defaultExec: ExecFn = async (cmd, args, opts) => {
+// timeoutMs/graceMs carry the production 120s/5s defaults; the test seam
+// passes short values to exercise the grandchild-pipe kill path.
+export const defaultExec = async (
+  cmd: string,
+  args: string[],
+  opts?: { cwd?: string },
+  timeoutMs = 120_000,
+  graceMs = 5_000,
+): Promise<ExecResult> => {
   try {
     const proc = Bun.spawn([cmd, ...args], {
       cwd: opts?.cwd,
@@ -161,30 +169,52 @@ const defaultExec: ExecFn = async (cmd, args, opts) => {
       stderr: "pipe",
       stdin: "ignore",
     });
+    // manual reader drains (mirrors src/fs/bat.ts): a Response.text() drain
+    // cannot be cancelled, so a grandchild holding the pipe open strands it
+    const outReader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+    const errReader = (proc.stderr as ReadableStream<Uint8Array>).getReader();
+    const drain = async (reader: typeof outReader): Promise<string> => {
+      const decoder = new TextDecoder();
+      let text = "";
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) text += decoder.decode(value, { stream: true });
+        }
+      } catch {
+        // a cancelled reader settles the loop here: keep what drained so far
+      }
+      return text + decoder.decode(new Uint8Array(0));
+    };
     let escalateTimer: ReturnType<typeof setTimeout> | undefined;
     const timer = setTimeout(() => {
       try {
         proc.kill();
       } catch {}
-      // escalation: a SIGTERM-immune hung git must not hold `exited` (and the
-      // install UI) forever — SIGKILL follows after a grace period
+      // escalation: SIGKILL a SIGTERM-immune hung git rather than hold the install forever;
+      // readers cancelled at this hard deadline — a grandchild holding the pipe past SIGKILL must not strand the drain
       escalateTimer = setTimeout(() => {
         try {
           proc.kill("SIGKILL");
         } catch {}
-      }, 5_000);
-    }, 120_000);
+        void outReader.cancel().catch(() => {});
+        void errReader.cancel().catch(() => {});
+      }, graceMs);
+    }, timeoutMs);
     try {
-      const [out, err, exit] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-        proc.exited,
-      ]);
+      const [out, err, exit] = await Promise.all([drain(outReader), drain(errReader), proc.exited]);
       const output = `${out}\n${err}`.trim();
       return { exit, output };
     } finally {
       clearTimeout(timer);
       if (escalateTimer) clearTimeout(escalateTimer);
+      try {
+        outReader.releaseLock();
+      } catch {}
+      try {
+        errReader.releaseLock();
+      } catch {}
     }
   } catch (err) {
     return { exit: 127, output: errMessage(err) };

@@ -16,6 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   AmbiguousPluginError,
+  defaultExec,
   derivePluginName,
   findPluginMains,
   installPlugin,
@@ -492,6 +493,48 @@ describe("updatePlugin / removePluginDir", () => {
       expect(() => removePluginDir(dir, "p")).toThrow("not installed");
       expect(() => removePluginDir(dir, "../evil")).toThrow();
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("defaultExec (production spawn)", () => {
+  test("drains stdout+stderr and returns the exit code on the normal path", async () => {
+    const res = await defaultExec("sh", ["-c", "printf out; printf err >&2; exit 3"]);
+    expect(res.exit).toBe(3);
+    expect(res.output).toBe("out\nerr");
+  });
+
+  test("settles after the hard deadline when a grandchild holds the pipe open", async () => {
+    const dir = mkDir();
+    const pidFile = path.join(dir, "grandchild.pid");
+    try {
+      // sh waits on a background sleep that inherits stdout: killing sh
+      // (SIGTERM, then SIGKILL) leaves the sleep holding the pipe, so the
+      // drains only settle if the readers are cancelled at the deadline
+      const pending = defaultExec(
+        "sh",
+        ["-c", `printf started; sleep 30 & echo $! > "${pidFile}"; wait`],
+        undefined,
+        300,
+        200,
+      );
+      const settled = await Promise.race([
+        pending.then((res) => ({ kind: "settled" as const, res })),
+        new Promise<{ kind: "timeout" }>((resolve) => setTimeout(() => resolve({ kind: "timeout" }), 3_000)),
+      ]);
+      expect(settled.kind).toBe("settled");
+      if (settled.kind === "settled") {
+        expect(typeof settled.res.exit).toBe("number");
+        expect(settled.res.exit).not.toBe(0);
+        expect(settled.res.output).toContain("started");
+      }
+    } finally {
+      // kill the grandchild sleep so no stray process outlives the test
+      try {
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
+      } catch {}
       rmSync(dir, { recursive: true, force: true });
     }
   });
