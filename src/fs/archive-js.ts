@@ -401,6 +401,8 @@ const jsZipExtract = async (
       if (isExpired(deadline)) return timeoutResult(opts);
       if (opts.isCancelled?.() === true) return { code: 0, stdout: "", stderr: "" };
       await opts.pauseGate?.();
+      if (isExpired(deadline)) return timeoutResult(opts);
+      if (opts.isCancelled?.() === true) return { code: 0, stdout: "", stderr: "" };
       if (!writeOne(e)) skipped++;
       opts.onLine?.(e.name);
     }
@@ -409,6 +411,8 @@ const jsZipExtract = async (
       if (isExpired(deadline)) return timeoutResult(opts);
       if (opts.isCancelled?.() === true) return { code: 0, stdout: "", stderr: "" };
       await opts.pauseGate?.();
+      if (isExpired(deadline)) return timeoutResult(opts);
+      if (opts.isCancelled?.() === true) return { code: 0, stdout: "", stderr: "" };
       const dest = e.name ? path.resolve(base, e.name) : null;
       const data = e.name ? map[e.name] : undefined;
       // unsafe target or undecodable member: refused before touching disk

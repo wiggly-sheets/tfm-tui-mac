@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runJsArchive } from "./archive-js";
@@ -19,6 +19,32 @@ const seedDir = (files: string[]): string => {
   mkdirSync(path.join(dir, "src"), { recursive: true });
   for (const f of files) writeFileSync(path.join(dir, "src", f), "x".repeat(100));
   return dir;
+};
+
+// Zip-extract fixtures: two regular files (a.txt emitted before the held
+// pause, b.txt after it), or one regular file plus a symlink built through
+// the js zip compress lane (fflate's zipSync drops symlink attrs).
+const seedExtractZip = async (dir: string, withLink: boolean): Promise<string> => {
+  const arch = path.join(dir, "in.zip");
+  if (!withLink) {
+    const { zipSync } = await import("fflate");
+    writeFileSync(
+      arch,
+      Buffer.from(
+        zipSync({
+          "a.txt": new TextEncoder().encode("hello"),
+          "b.txt": new TextEncoder().encode("world"),
+        }),
+      ),
+    );
+    return arch;
+  }
+  mkdirSync(path.join(dir, "src"), { recursive: true });
+  writeFileSync(path.join(dir, "src", "a.txt"), "hello");
+  symlinkSync("a.txt", path.join(dir, "src", "link"));
+  const made = await runJsArchive({ op: "compress", fmt: "zip", outFile: arch, names: ["src"], parent: dir }, {});
+  if (made.code !== 0) throw new Error(`fixture zip failed: ${made.stderr}`);
+  return arch;
 };
 
 describe("js compress deadline at the heavy-tail gate", () => {
@@ -79,6 +105,137 @@ describe("js compress deadline at the heavy-tail gate", () => {
       expect(res.code).toBe(2);
       expect(res.stderr).toContain("timed out");
       expect(existsSync(out)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("js zip extract deadline/cancel at the post-pause recheck", () => {
+  test("regular pass: expiry during the pause before b.txt fails unwritten", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-jsdeadline-"));
+    try {
+      const arch = await seedExtractZip(dir, false);
+      const stage = path.join(dir, "stage");
+      mkdirSync(stage, { recursive: true });
+      let lines = 0;
+      let held = false;
+      const res = await runJsArchive(
+        { op: "extract", fmt: "zip", file: arch, destDir: stage },
+        {
+          timeoutMs: TIMEOUT_MS,
+          onLine: () => lines++,
+          // lines===1 (a.txt emitted) means the next pauseGate precedes
+          // b.txt: hold it past the deadline so only the post-pause recheck
+          // can stop b.txt from being written.
+          pauseGate: async () => {
+            if (lines >= 1 && !held) {
+              held = true;
+              await sleep(PAST_DEADLINE_MS);
+            }
+          },
+        },
+      );
+      expect(held).toBe(true);
+      expect(res.code).toBe(2);
+      expect(res.stderr).toContain("timed out");
+      expect(existsSync(path.join(stage, "a.txt"))).toBe(true);
+      expect(existsSync(path.join(stage, "b.txt"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("regular pass: cancel during the pause before b.txt stops unwritten", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-jsdeadline-"));
+    try {
+      const arch = await seedExtractZip(dir, false);
+      const stage = path.join(dir, "stage");
+      mkdirSync(stage, { recursive: true });
+      let lines = 0;
+      let cancelled = false;
+      const res = await runJsArchive(
+        { op: "extract", fmt: "zip", file: arch, destDir: stage },
+        {
+          isCancelled: () => cancelled,
+          onLine: () => lines++,
+          // lines===1 (a.txt emitted) means the next pauseGate precedes
+          // b.txt: cancel lands inside it, so only the post-pause recheck
+          // can stop b.txt from being written.
+          pauseGate: async () => {
+            if (lines >= 1) cancelled = true;
+          },
+        },
+      );
+      expect(cancelled).toBe(true);
+      expect(res).toEqual({ code: 0, stdout: "", stderr: "" });
+      expect(existsSync(path.join(stage, "a.txt"))).toBe(true);
+      expect(existsSync(path.join(stage, "b.txt"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("symlink pass: expiry during the pause before the link fails unwritten", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-jsdeadline-"));
+    try {
+      const arch = await seedExtractZip(dir, true);
+      const stage = path.join(dir, "stage");
+      mkdirSync(stage, { recursive: true });
+      let lines = 0;
+      let held = false;
+      const res = await runJsArchive(
+        { op: "extract", fmt: "zip", file: arch, destDir: stage },
+        {
+          timeoutMs: TIMEOUT_MS,
+          onLine: () => lines++,
+          // The regular pass emits src/ and src/a.txt (lines===2); the next
+          // pauseGate precedes the symlink entry in the second pass. Hold
+          // it past the deadline so only that pass's post-pause recheck can
+          // stop the link from being written.
+          pauseGate: async () => {
+            if (lines >= 2 && !held) {
+              held = true;
+              await sleep(PAST_DEADLINE_MS);
+            }
+          },
+        },
+      );
+      expect(held).toBe(true);
+      expect(res.code).toBe(2);
+      expect(res.stderr).toContain("timed out");
+      expect(existsSync(path.join(stage, "src", "a.txt"))).toBe(true);
+      expect(existsSync(path.join(stage, "src", "link"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("symlink pass: cancel during the pause before the link stops unwritten", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-jsdeadline-"));
+    try {
+      const arch = await seedExtractZip(dir, true);
+      const stage = path.join(dir, "stage");
+      mkdirSync(stage, { recursive: true });
+      let lines = 0;
+      let cancelled = false;
+      const res = await runJsArchive(
+        { op: "extract", fmt: "zip", file: arch, destDir: stage },
+        {
+          isCancelled: () => cancelled,
+          onLine: () => lines++,
+          // Regular pass emitted src/ and src/a.txt (lines===2); the next
+          // pauseGate precedes the symlink entry. Cancel lands inside it,
+          // so only the second pass's post-pause recheck can stop the link.
+          pauseGate: async () => {
+            if (lines >= 2) cancelled = true;
+          },
+        },
+      );
+      expect(cancelled).toBe(true);
+      expect(res).toEqual({ code: 0, stdout: "", stderr: "" });
+      expect(existsSync(path.join(stage, "src", "a.txt"))).toBe(true);
+      expect(existsSync(path.join(stage, "src", "link"))).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
