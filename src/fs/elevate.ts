@@ -216,6 +216,9 @@ export const runSudo = async (
   // the cancel closure is handed out before the child exists, so the proc
   // rides a mutable binding the closure reads once spawn has happened
   let proc: ReturnType<typeof Bun.spawn> | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancelReaders: () => void = () => {};
+  let releaseReaders: () => void = () => {};
   opts?.onCancel?.(() => {
     // close stdin first: `sudo -S` reads the password from it, and EOF makes
     // it exit with a non-zero status instead of hanging on a wedged child.
@@ -231,13 +234,13 @@ export const runSudo = async (
     try {
       proc?.kill("SIGKILL");
     } catch {}
+    cancelReaders();
   });
   try {
     const spawned = Bun.spawn(argv, {
       stdin: opts?.stdin !== undefined ? "pipe" : "ignore",
       stdout: "pipe",
       stderr: "pipe",
-      timeout: opts?.timeoutMs ?? SUDO_TIMEOUT_MS,
     });
     proc = spawned;
     if (opts?.stdin !== undefined && spawned.stdin && typeof spawned.stdin !== "number") {
@@ -246,7 +249,49 @@ export const runSudo = async (
       w.write(opts.stdin.endsWith("\n") ? opts.stdin : `${opts.stdin}\n`);
       w.end();
     }
-    const [out, err] = await Promise.all([new Response(spawned.stdout).text(), new Response(spawned.stderr).text()]);
+    // manual reader drains (mirrors plugin-install defaultExec / bat.ts): a
+    // Response.text() drain cannot be cancelled, so a grandchild holding the
+    // pipe (sudo's tool on a dead NFS/FUSE mount) would strand the await
+    // after sudo itself dies; cancelling the readers settles the drains
+    // with the partial text kept
+    const outReader = (spawned.stdout as ReadableStream<Uint8Array>).getReader();
+    const errReader = (spawned.stderr as ReadableStream<Uint8Array>).getReader();
+    cancelReaders = () => {
+      void outReader.cancel().catch(() => {});
+      void errReader.cancel().catch(() => {});
+    };
+    releaseReaders = () => {
+      try {
+        outReader.releaseLock();
+      } catch {}
+      try {
+        errReader.releaseLock();
+      } catch {}
+    };
+    const drain = async (reader: typeof outReader): Promise<string> => {
+      const decoder = new TextDecoder();
+      let text = "";
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) text += decoder.decode(value, { stream: true });
+        }
+      } catch {
+        // a cancelled reader settles the loop here: keep what drained so far
+      }
+      return text + decoder.decode(new Uint8Array(0));
+    };
+    timer = setTimeout(() => {
+      try {
+        proc?.kill("SIGCONT");
+      } catch {}
+      try {
+        proc?.kill("SIGKILL");
+      } catch {}
+      cancelReaders();
+    }, opts?.timeoutMs ?? SUDO_TIMEOUT_MS);
+    const [out, err] = await Promise.all([drain(outReader), drain(errReader)]);
     await spawned.exited;
     return { status: spawned.exitCode, stdout: out, stderr: err };
   } catch (err) {
@@ -254,5 +299,8 @@ export const runSudo = async (
     // spawn's async error event) — degrade to a null-status result so every
     // caller toasts instead of surfacing an unhandled rejection
     return { status: null, stdout: "", stderr: errMessage(err) };
+  } finally {
+    if (timer) clearTimeout(timer);
+    releaseReaders();
   }
 };

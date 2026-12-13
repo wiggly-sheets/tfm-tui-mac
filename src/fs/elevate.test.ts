@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   ensureSudoAuth,
   isPrivilegeError,
@@ -74,6 +77,56 @@ describe("sudo argv", () => {
     ]);
     expect(outcome).toBe("done");
     expect((await started).status).not.toBe(0);
+  });
+
+  const waitForPidFile = async (pidFile: string): Promise<void> => {
+    for (let i = 0; i < 200 && !existsSync(pidFile); i++) await Bun.sleep(10);
+  };
+  const killGrandchild = (dir: string, pidFile: string): void => {
+    try {
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
+    } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  };
+
+  test.skipIf(!Bun.which("sh"))("cancel settles when a grandchild holds the pipes", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-elev-"));
+    const pidFile = path.join(dir, "grandchild.pid");
+    try {
+      const box: { cancel: (() => void) | null } = { cancel: null };
+      const started = runSudo(["sh", "-c", `sleep 10 & echo $! > "${pidFile}"; wait`], {
+        timeoutMs: 30_000,
+        onCancel: (c) => {
+          box.cancel = c;
+        },
+      });
+      await waitForPidFile(pidFile);
+      expect(existsSync(pidFile)).toBe(true);
+      box.cancel?.();
+      const outcome = await Promise.race([
+        started.then(() => "done" as const),
+        Bun.sleep(3000).then(() => "timeout" as const),
+      ]);
+      expect(outcome).toBe("done");
+    } finally {
+      killGrandchild(dir, pidFile);
+    }
+  });
+
+  test.skipIf(!Bun.which("sh"))("timeout settles when a grandchild holds the pipes", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-elev-"));
+    const pidFile = path.join(dir, "grandchild.pid");
+    try {
+      const started = runSudo(["sh", "-c", `sleep 10 & echo $! > "${pidFile}"; wait`], { timeoutMs: 300 });
+      const outcome = await Promise.race([
+        started.then(() => "done" as const),
+        Bun.sleep(3000).then(() => "timeout" as const),
+      ]);
+      expect(outcome).toBe("done");
+    } finally {
+      killGrandchild(dir, pidFile);
+    }
   });
 });
 
