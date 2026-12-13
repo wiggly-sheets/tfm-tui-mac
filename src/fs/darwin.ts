@@ -358,10 +358,19 @@ export type StarTagDeps = {
 // When the CLI is absent tfm leaves the attribute untouched (its own starred
 // registry is then the source of truth). deps injectable so tests pin the
 // "no xattr" guard headless.
-export const syncStarTag = (deps: StarTagDeps, starred: boolean, targetPath: string): void => {
+// Resolves true when the Finder tag landed — or when the CLI is absent
+// (the designed registry-as-truth case). False only when the CLI ran and
+// failed, so callers can roll the registry back instead of claiming a star
+// that never reached Finder.
+export const syncStarTag = async (deps: StarTagDeps, starred: boolean, targetPath: string): Promise<boolean> => {
   const tagBin = deps.which("tag");
-  if (!tagBin) return;
-  void deps.exec(tagBin, starred ? ["-a", "Starred", targetPath] : ["-r", "Starred", targetPath]);
+  if (!tagBin) return true;
+  try {
+    await deps.exec(tagBin, starred ? ["-a", "Starred", targetPath] : ["-r", "Starred", targetPath]);
+    return true;
+  } catch {
+    return false;
+  }
 };
 
 // --- Finder user tags (kMDItemUserTags) as a read/write surface for the
@@ -383,14 +392,16 @@ export type TagReadDeps = {
   platform?: string;
 };
 
-// all Finder user tags for one path. Empty off darwin or on any failure.
-export const readFinderTags = async (deps: TagReadDeps, p: string): Promise<string[]> => {
+// all Finder user tags for one path. Empty off darwin; null on a failed
+// run — a failed read is NOT an untagged file, and callers must not treat
+// it as empty truth (e.g. unregistering a landed Starred tag).
+export const readFinderTags = async (deps: TagReadDeps, p: string): Promise<string[] | null> => {
   if (!isDarwin(deps.platform ?? process.platform)) return [];
   try {
     const r = await deps.run("mdls", mdlsTagsArgs(p));
     return parseMdlsTags(String(r?.stdout ?? ""));
   } catch {
-    return [];
+    return null;
   }
 };
 

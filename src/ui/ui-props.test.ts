@@ -439,6 +439,42 @@ describe("single-file properties", () => {
     await t.renderOnce();
   });
 
+  test("a rejected star platform write reverts the icon, rolls the registry back, and toasts", async () => {
+    // darwin without the `tag` CLI is the designed registry-as-truth case
+    // (no platform exec runs at all), so there is no failure to paint back
+    if (process.platform === "darwin" && !Bun.which("tag")) return;
+    const target = path.join(sandbox, "star-fail.txt");
+    writeFileSync(target, "x");
+    statusMsgs.length = 0;
+    const listPath = path.join(sandbox, "state", "tfm", "starred.list");
+    const starListed = (): boolean => existsSync(listPath) && readFileSync(listPath, "utf8").includes(target);
+    // reads miss (adopt is a no-op); every platform WRITE rejects
+    starExecImpl = async (bin, args) => {
+      if (bin === "mdls") return { stdout: "()" };
+      if (bin === "gio" && args[0] === "info") return { stdout: "" };
+      throw new Error("platform write failed");
+    };
+    try {
+      props.openProperties(target);
+      await t.renderOnce();
+      await new Promise((r) => setTimeout(r, 30));
+      await t.renderOnce();
+      expect(starListed()).toBe(false);
+      down("slot-star"); // optimistic star: icon flips on immediately
+      await settle(() => statusMsgs.some((m) => m.startsWith("properties:error:star write failed")));
+      // the settle reverts the optimistic paint (idx back to off) ...
+      await settle(() => iconStates.filter((s) => s.spec?.slotId === "slot-star").at(-1)?.idx === 0);
+      // ... and the registry never keeps the star the platform rejected
+      await settle(() => !starListed());
+      props.closeProps();
+      await t.renderOnce();
+    } finally {
+      starExecImpl = null;
+      props.closeProps();
+      await t.renderOnce();
+    }
+  });
+
   test("directories get a bookmark toggle that writes the gtk bookmarks file", async () => {
     props.openProperties(dirD);
     await t.renderOnce();

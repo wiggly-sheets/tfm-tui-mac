@@ -367,26 +367,37 @@ describe("thumbnail argv", () => {
 });
 
 describe("syncStarTag", () => {
-  test("no `tag` CLI: never touches the Finder tags attribute", () => {
+  test("no `tag` CLI: never touches the Finder tags attribute and reports success (registry is truth)", async () => {
     const calls: Array<[string, string[]]> = [];
     const deps = { which: () => null, exec: (bin: string, args: string[]) => void calls.push([bin, args]) };
-    syncStarTag(deps, true, "/x/f.txt");
-    syncStarTag(deps, false, "/x/f.txt");
+    expect(await syncStarTag(deps, true, "/x/f.txt")).toBe(true);
+    expect(await syncStarTag(deps, false, "/x/f.txt")).toBe(true);
     expect(calls).toEqual([]);
   });
 
-  test("`tag` CLI present: add/remove Starred through it only", () => {
+  test("`tag` CLI present: add/remove Starred through it only", async () => {
     const calls: Array<[string, string[]]> = [];
     const deps = {
       which: () => "/opt/homebrew/bin/tag",
       exec: (bin: string, args: string[]) => void calls.push([bin, args]),
     };
-    syncStarTag(deps, true, "/x/f.txt");
-    syncStarTag(deps, false, "/x/f.txt");
+    expect(await syncStarTag(deps, true, "/x/f.txt")).toBe(true);
+    expect(await syncStarTag(deps, false, "/x/f.txt")).toBe(true);
     expect(calls).toEqual([
       ["/opt/homebrew/bin/tag", ["-a", "Starred", "/x/f.txt"]],
       ["/opt/homebrew/bin/tag", ["-r", "Starred", "/x/f.txt"]],
     ]);
+  });
+
+  test("`tag` CLI exec failure reports false instead of swallowing", async () => {
+    const deps = {
+      which: () => "/opt/homebrew/bin/tag",
+      exec: async () => {
+        throw new Error("tag failed");
+      },
+    };
+    expect(await syncStarTag(deps, true, "/x/f.txt")).toBe(false);
+    expect(await syncStarTag(deps, false, "/x/f.txt")).toBe(false);
   });
 });
 
@@ -410,11 +421,13 @@ describe("finder tags (read + write)", () => {
     expect(calls).toEqual([["-raw", "-name", "kMDItemUserTags", "/x"]]);
   });
 
-  test("readFinderTags swallows a spawn failure to empty", async () => {
+  test("readFinderTags reports a spawn failure as null, never as empty truth", async () => {
     const run = async (): Promise<{ stdout: string }> => {
       throw new Error("mdls failed");
     };
-    await expect(readFinderTags({ run, platform: "darwin" }, "/x")).resolves.toEqual([]);
+    await expect(readFinderTags({ run, platform: "darwin" }, "/x")).resolves.toBeNull();
+    // off darwin stays the plain empty list (no read was attempted)
+    await expect(readFinderTags({ run, platform: "linux" }, "/x")).resolves.toEqual([]);
   });
 
   test("writeFinderTags: no CLI or off darwin is a silent no-op", async () => {

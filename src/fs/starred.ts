@@ -22,11 +22,16 @@ const execFileP = promisify(execFile);
 // only pass it through and stay rendering code.
 export const starExec: StarExec = (bin, args, opts) => execFileP(bin, args, opts ?? { timeout: 10_000 });
 
-// Linux (gio) star write.
-export const writeGioStarred = (exec: StarExec, targetPath: string, starred: boolean): void => {
-  void exec("gio", ["set", "-t", "string", targetPath, "metadata::starred", starred ? "true" : ""], {
-    timeout: 10_000,
-  }).catch(() => {});
+// Linux (gio) star write: true only when the gio set landed.
+export const writeGioStarred = async (exec: StarExec, targetPath: string, starred: boolean): Promise<boolean> => {
+  try {
+    await exec("gio", ["set", "-t", "string", targetPath, "metadata::starred", starred ? "true" : ""], {
+      timeout: 10_000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
 };
 
 // Linux (gio) star read → whether the path is starred.
@@ -61,22 +66,28 @@ export const isPathStarred = (targetPath: string): boolean => readStarredList().
 
 // Star toggle write sequence (registry first, then the platform surface):
 // Finder tags via the `tag` CLI only on macOS (syncStarTag no-ops without
-// it, leaving the registry as the source of truth); gio metadata on Linux.
-export const setStarred = (deps: StarDeps, targetPath: string, starred: boolean): void => {
+// it, leaving the registry as the source of truth — that case reports
+// success); gio metadata on Linux. A platform failure rolls the registry
+// back to its pre-toggle state and reports false, so the registry and the
+// platform surface never silently diverge. No swallow on this lane: a
+// rejected exec reaches the caller as false.
+export const setStarred = async (deps: StarDeps, targetPath: string, starred: boolean): Promise<boolean> => {
   if (starred) starredRegistryAdd(targetPath);
   else starredRegistryRemove(targetPath);
-  if (isDarwin(deps.platform)) {
-    syncStarTag(
-      {
-        which: deps.which ?? ((bin) => Bun.which(bin)),
-        exec: (bin, args) => deps.exec(bin, args, { timeout: 10_000 }).catch(() => {}),
-      },
-      starred,
-      targetPath,
-    );
-    return;
-  }
-  writeGioStarred(deps.exec, targetPath, starred);
+  const landed = isDarwin(deps.platform)
+    ? await syncStarTag(
+        {
+          which: deps.which ?? ((bin) => Bun.which(bin)),
+          exec: (bin, args) => deps.exec(bin, args, { timeout: 10_000 }),
+        },
+        starred,
+        targetPath,
+      )
+    : await writeGioStarred(deps.exec, targetPath, starred);
+  if (landed) return true;
+  if (starred) starredRegistryRemove(targetPath);
+  else starredRegistryAdd(targetPath);
+  return false;
 };
 
 // Adopt-on-read: a star made outside tfm (Finder tag / gio metadata) joins

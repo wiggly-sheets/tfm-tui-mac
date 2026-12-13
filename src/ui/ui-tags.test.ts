@@ -467,6 +467,67 @@ describe("mountTagsSection write honesty", () => {
     }
   });
 
+  test("failed re-read after a failed write leaves tags and the starred registry untouched", async () => {
+    const t = await createTestRenderer({ width: 60, height: 20 });
+    try {
+      const { deps, starredAdded, starredRemoved } = mkDeps({ mdls: "(Red)", failFor: "Starred" });
+      let failReads = false;
+      let reads = 0;
+      deps.run = async () => {
+        reads++;
+        await new Promise((r) => setTimeout(r, 5));
+        if (failReads) throw new Error("mdls failed");
+        return { stdout: "(Red)" };
+      };
+      const { byId } = await mountEnv(t, deps);
+      await settle(t, () => listTags(byId).join(",") === "Red");
+      failReads = true;
+      addViaButton(byId, "Starred");
+      await settle(t, () => errorText(byId).includes("tag write failed"));
+      // both failure re-reads (registry resync + list sync) have run and failed
+      await settle(t, () => reads >= 3);
+      await new Promise((r) => setTimeout(r, 50));
+      await flush(t);
+      // a failed read is not empty truth: the registry keeps its state and
+      // the displayed list keeps the last good tags
+      expect(starredAdded).toEqual([]);
+      expect(starredRemoved).toEqual([]);
+      expect(listTags(byId)).toEqual(["Red"]);
+    } finally {
+      t.renderer.destroy();
+    }
+  });
+
+  test("partially failed re-read resyncs only the paths that read, and unions the successes", async () => {
+    const t = await createTestRenderer({ width: 60, height: 20 });
+    try {
+      const { deps, starredAdded, starredRemoved } = mkDeps({ mdls: "(Red)", failFor: "Starred" });
+      let phase2 = false;
+      deps.run = async (_bin, args) => {
+        await new Promise((r) => setTimeout(r, 5));
+        if (!phase2) return { stdout: "(Red)" };
+        const p = args[args.length - 1];
+        if (p === "/x/b.txt") throw new Error("mdls failed");
+        return { stdout: "(Red, Starred)" };
+      };
+      const { byId } = await mountEnv(t, deps, ["/x/a.txt", "/x/b.txt"]);
+      await settle(t, () => listTags(byId).join(",") === "Red");
+      phase2 = true;
+      addViaButton(byId, "Starred");
+      await settle(t, () => errorText(byId).includes("tag write failed"));
+      // a.txt read back Starred (landed despite the failure): re-added.
+      await settle(t, () => starredAdded.length === 1);
+      await new Promise((r) => setTimeout(r, 50));
+      await flush(t);
+      // b.txt's read failed: its registry entry is left alone, never removed
+      expect(starredAdded).toEqual(["/x/a.txt"]);
+      expect(starredRemoved).toEqual([]);
+      expect(listTags(byId)).toEqual(["Red", "Starred"]);
+    } finally {
+      t.renderer.destroy();
+    }
+  });
+
   test("a draft typed during the tag write survives; an unchanged submit still clears", async () => {
     const t = await createTestRenderer({ width: 60, height: 20 });
     try {

@@ -192,8 +192,22 @@ export const makeProps = (ctx: PropsCtx) => {
     const starSlot = ctx.makeIconSlot("star", propsToggleStates(), 1, 0, () => {
       starTouched = true;
       starred = !starred;
+      const attempted = starred;
+      const toggleGen = currentGen();
       propsTogglePaint("tfm-props-star", starSlot.spec, starred, starHover);
-      setStarred({ exec: starExecFor }, targetPath, starred);
+      // optimistic paint, honest settle: setStarred resolves false when the
+      // platform write failed (and has already rolled the registry back), so
+      // revert the icon and say so — guarded like the adopt settle below: a
+      // superseded dialog drops the paint, and a later click that already
+      // moved the toggle on keeps its newer value.
+      void setStarred({ exec: starExecFor }, targetPath, attempted).then((ok) => {
+        if (ok || !isCurrent(toggleGen)) return;
+        if (starred === attempted) {
+          starred = !attempted;
+          propsTogglePaint("tfm-props-star", starSlot.spec, starred, starHover);
+        }
+        ctx.notify("star write failed", "properties", "error");
+      });
     });
     let starHover = false;
     let starred = isPathStarred(targetPath);

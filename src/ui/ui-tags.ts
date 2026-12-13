@@ -68,7 +68,7 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[],
   const isLive = (): boolean => mountGen === activeTagsMount;
   const colors = ctx.colors();
 
-  const read = (p: string): Promise<string[]> => readFinderTags({ run, platform: deps.platform }, p);
+  const read = (p: string): Promise<string[] | null> => readFinderTags({ run, platform: deps.platform }, p);
   const write = (argvs: string[][]): Promise<boolean> =>
     writeFinderTags({ which, exec, platform: deps.platform }, argvs);
 
@@ -166,8 +166,12 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[],
     void Promise.all(paths.map(read)).then((lists) => {
       if (!isLive() || gen < appliedReadGen) return;
       appliedReadGen = gen;
+      // a failed read (null) contributes nothing; when EVERY read failed
+      // the displayed list keeps its last good tags instead of emptying
+      const liveLists = lists.filter((l): l is string[] => l !== null);
+      if (!liveLists.length) return;
       const seen = new Set<string>();
-      for (const l of lists) for (const t of l) seen.add(t);
+      for (const l of liveLists) for (const t of l) seen.add(t);
       // prune intended edits this fresh read already reflects (Spotlight
       // caught up); lagging ones stay pending for the next read
       for (let i = intended.length - 1; i >= 0; i--) {
@@ -193,6 +197,9 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[],
       lists.forEach((l, i) => {
         const p = paths[i];
         if (!p) return;
+        // a failed read says nothing about this path: leave its registry
+        // entry exactly as it was (never unregister a landed Starred)
+        if (l === null) return;
         if (l.includes("Starred")) starredAdd(p);
         else starredRemove(p);
       });
