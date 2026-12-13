@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +12,7 @@ import {
   type SystemPlaces,
 } from "./places";
 import { trashFilesDir } from "./fsutil";
+import * as netmount from "./netmount";
 import { listDir } from "./listing";
 import { isVirtualUri } from "./uri";
 
@@ -161,6 +162,50 @@ describe("snapshot isolation", () => {
     }
   });
 });
+describe("overlapping loads (generation guard)", () => {
+  test("a slow earlier load finishing last does not overwrite fresher globals", async () => {
+    const root = path.join(os.tmpdir(), `tfm-places-race-${process.pid}-${Math.random().toString(36).slice(2)}`);
+    const home1 = path.join(root, "config1");
+    const home2 = path.join(root, "config2");
+    const oldDir = path.join(root, "old");
+    const newDir = path.join(root, "new");
+    for (const d of [path.join(home1, "gtk-3.0"), path.join(home2, "gtk-3.0"), oldDir, newDir]) {
+      mkdirSync(d, { recursive: true });
+    }
+    writeFileSync(path.join(home1, "gtk-3.0", "bookmarks"), `file://${oldDir} old\n`);
+    writeFileSync(path.join(home2, "gtk-3.0", "bookmarks"), `file://${newDir} new\n`);
+    // hold the FIRST load in flight via its slowest source; the second resolves at once.
+    // Each load captures its XDG_CONFIG_HOME-derived paths synchronously at call
+    // start, so swapping the env between starts deterministically makes load A
+    // read the pre-change file and load B the post-change file.
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let calls = 0;
+    const spy = spyOn(netmount, "listNetworkMounts").mockImplementation(async () => {
+      calls++;
+      if (calls === 1) await firstGate;
+      return [];
+    });
+    try {
+      process.env.XDG_CONFIG_HOME = home1;
+      const slowLoad = loadSystemPlaces(); // reads home1, then blocks on the gate
+      process.env.XDG_CONFIG_HOME = home2;
+      const freshSnap = await loadSystemPlaces(); // fresher load finishes FIRST
+      expect(freshSnap.bookmarks.map((b) => b.label)).toEqual(["new"]);
+      releaseFirst();
+      const staleSnap = await slowLoad; // stale load finishes last
+      // neither the globals nor the stale load's snapshot may show pre-change data
+      expect(loadedSystemPlaces().bookmarks.map((b) => b.label)).toEqual(["new"]);
+      expect(staleSnap.bookmarks.map((b) => b.label)).toEqual(["new"]);
+    } finally {
+      spy.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("virtual place uris used by places", () => {
   test("recent/starred are virtual", () => {
     expect(isVirtualUri("recent://")).toBe(true);

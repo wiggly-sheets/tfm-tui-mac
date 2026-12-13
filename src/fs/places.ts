@@ -54,8 +54,12 @@ let sysUserDirs: UserDir[] = [];
 let sysBookmarks: BookmarkEntry[] = [];
 let sysMounts: MountEntry[] = [];
 let sysNetwork: NetworkMount[] = [];
+// generation token: only the latest-started load may assign the globals above;
+// a slow earlier load settling last must not overwrite fresher data with its own
+let loadGen = 0;
 
 export const loadSystemPlaces = async (): Promise<SystemPlaces> => {
+  const gen = ++loadGen;
   // warm the darwin mount-table cache before user actions: isNetworkPath must
   // never spawn synchronously on the watcher/trash hot paths (Linux never
   // reads that cache, so don't pay for the probe there)
@@ -68,6 +72,10 @@ export const loadSystemPlaces = async (): Promise<SystemPlaces> => {
     listMounts(),
     listNetworkMounts(),
   ]);
+  // stale settle: a newer load started while this one was in flight, so the
+  // globals belong to it (or to the previous load if it is still running) —
+  // return a copy of those instead of overwriting them with our older results
+  if (gen !== loadGen) return loadedSystemPlaces();
   sysUserDirs = dirs;
   sysBookmarks = marks;
   // a FAILED mount probe is UNKNOWN, not "no devices": keep the last list so
