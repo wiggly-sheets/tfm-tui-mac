@@ -1,5 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { Box, type CliRenderer, CodeRenderable, LineNumberRenderable, MarkdownRenderable } from "@opentui/core";
+import {
+  Box,
+  type CliRenderer,
+  CodeRenderable,
+  LineNumberRenderable,
+  MarkdownRenderable,
+  TextRenderable,
+} from "@opentui/core";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 import type { MaybeNode } from "../lib/node-like";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -8,7 +15,8 @@ import path from "node:path";
 import { defaultConfig, type Theme } from "../config/config";
 import type { WrapMode } from "../config/config-schema";
 import { makePreview } from "./ui-preview";
-import { makeQuicklookSession } from "./ui-quicklook";
+import { BODY_ID, makeQuicklookSession } from "./ui-quicklook";
+import { makeFloats } from "./floats";
 import type { Scheduler } from "../lib/uiutil";
 
 // Manual clock: debounced clears its pending handle, so a coalescing test can
@@ -149,7 +157,19 @@ const walkKids = (node: any): any[] => {
   }
   return out;
 };
-const mkLivePreview = (file: string, wrap: WrapMode = "none") => {
+type MkLiveOpts = {
+  batEnabled?: () => boolean;
+  batTheme?: () => string | null;
+  isTtyMode?: () => boolean;
+  quicklookSession?: ReturnType<typeof makeQuicklookSession>;
+};
+const mkLivePreview = (
+  file: string,
+  wrap: WrapMode = "none",
+  batPreview?: (path: string, width: number, wrap: WrapMode, themeName?: string | null) => Promise<string | null>,
+  opts: MkLiveOpts = {},
+) => {
+  const { batEnabled, batTheme, isTtyMode, quicklookSession } = opts;
   const live: Theme = { ...defaultConfig.theme };
   const clock = mkClock();
   const id = `tfm-preview-${paneSeq++}`;
@@ -171,13 +191,16 @@ const mkLivePreview = (file: string, wrap: WrapMode = "none") => {
     nextIconId: () => "slot",
     fallbackGlyphFor: () => "?",
     sched: clock.sched,
-    quicklookSession: makeQuicklookSession(),
+    quicklookSession: quicklookSession ?? makeQuicklookSession(),
     wrapMode: () => wrap,
     visible: () => true,
-    isTtyMode: () => false,
+    isTtyMode: isTtyMode ?? (() => false),
     forceGlyph: () => false,
     pluginPreview: async () => null,
     sudoCat: async () => null,
+    batPreview,
+    batEnabled,
+    batTheme,
   });
   const realPane = () => t.renderer.root.findDescendantById(id) as any;
   // bodies nest inside gutter/clip wrappers — walk the whole subtree
@@ -249,6 +272,289 @@ describe("preview theme awareness", () => {
     expect(await settleUntil(t, () => !!bodyOf() && bodyOf() !== body)).toBe(true);
     expect([...(bodyOf() as any).fg.toInts()]).toEqual([0x11, 0x22, 0x33, 0xff]);
     expect(body.isDestroyed).toBe(true);
+  });
+});
+
+describe("bat preview seam", () => {
+  test("bat ANSI renders as styled Text (no Code node), for sidebar and quicklook alike", async () => {
+    const file = path.join(tmpDir, "bat.ts");
+    writeFileSync(file, "const answer = 42;\n");
+    const seen: unknown[][] = [];
+    const { clock, p, codeNodes, realPane } = mkLivePreview(file, "none", async (pth, w, wrap) => {
+      seen.push([pth, w, wrap]);
+      return "\x1b[38;5;111mconst\x1b[0m answer = 42;\n";
+    });
+    p.renderPreview();
+    clock.flush();
+    const texts = () => walkKids(realPane()).filter((c: any) => c instanceof TextRenderable) as any[];
+    const bodyOf = () =>
+      texts().find((c: any) =>
+        c.content.chunks
+          .map((ch: any) => ch.text)
+          .join("")
+          .includes("const answer = 42;"),
+      );
+    expect(await settleUntil(t, () => !!bodyOf())).toBe(true);
+    expect(codeNodes()).toHaveLength(0);
+    const chunks = (bodyOf() as any).content.chunks;
+    expect(chunks[0].text).toBe("const");
+    expect(chunks[0].fg).toBeDefined();
+    expect(seen).toEqual([[file, 38, "none"]]);
+  });
+
+  test("markdown ignores bat (seam not called, rich render wins)", async () => {
+    const file = path.join(tmpDir, "batmd.md");
+    writeFileSync(file, "# Title\n\nbody\n");
+    let calls = 0;
+    const { clock, p, paneId } = mkLivePreview(file, "none", async () => {
+      calls++;
+      return "\x1b[31mx\x1b[0m\n";
+    });
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => mdNodes(paneId).length === 1)).toBe(true);
+    expect(calls).toBe(0);
+  });
+
+  test("bat returning null falls back to the CodeRenderable path", async () => {
+    const file = path.join(tmpDir, "nobat.ts");
+    writeFileSync(file, "let z = 3;\n");
+    const { clock, p, codeNodes } = mkLivePreview(file, "none", async () => null);
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => codeNodes().length === 1)).toBe(true);
+  });
+
+  test("failed bat is not respawned for the same file on re-render", async () => {
+    const file = path.join(tmpDir, "batfail.ts");
+    writeFileSync(file, "let q = 4;\n");
+    let calls = 0;
+    const { clock, p, codeNodes } = mkLivePreview(file, "none", async () => {
+      calls++;
+      return null;
+    });
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => codeNodes().length === 1)).toBe(true);
+    expect(calls).toBe(1);
+    p.renderPreview();
+    clock.flush();
+    // completion marker, not a fixed sleep (round-5 N1): the cache-hit
+    // render re-adds the code node when the decision is made
+    expect(await settleUntil(t, () => codeNodes().length === 1)).toBe(true);
+    expect(calls).toBe(1);
+  });
+
+  test("batEnabled false: seam never called, tree-sitter renders", async () => {
+    const file = path.join(tmpDir, "batoff.ts");
+    writeFileSync(file, "let y = 2;\n");
+    let calls = 0;
+    const { clock, p, codeNodes } = mkLivePreview(
+      file,
+      "none",
+      async () => {
+        calls++;
+        return "\x1b[38;5;111mlet\x1b[0m y = 2;\n";
+      },
+      { batEnabled: () => false },
+    );
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => codeNodes().length === 1)).toBe(true);
+    expect(calls).toBe(0);
+  });
+
+  test("toggling bat off evicts the cached bat node for the focused file", async () => {
+    const file = path.join(tmpDir, "batflip.ts");
+    writeFileSync(file, "let w = 1;\n");
+    let on = true;
+    const { clock, p, codeNodes, realPane } = mkLivePreview(
+      file,
+      "none",
+      async () => "\x1b[38;5;111mlet\x1b[0m w = 1;\n",
+      { batEnabled: () => on },
+    );
+    const texts = () => walkKids(realPane()).filter((c: any) => c instanceof TextRenderable) as any[];
+    const batBody = () =>
+      texts().find((c: any) =>
+        c.content.chunks
+          .map((ch: any) => ch.text)
+          .join("")
+          .includes("let w = 1;"),
+      );
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => !!batBody())).toBe(true);
+    expect(codeNodes()).toHaveLength(0);
+    on = false;
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => codeNodes().length === 1)).toBe(true);
+  });
+
+  test("toggling bat on evicts the cached tree-sitter node", async () => {
+    const file = path.join(tmpDir, "baton.ts");
+    writeFileSync(file, "let v = 5;\n");
+    let on = false;
+    const { clock, p, codeNodes, realPane } = mkLivePreview(
+      file,
+      "none",
+      async () => "\x1b[38;5;111mlet\x1b[0m v = 5;\n",
+      { batEnabled: () => on },
+    );
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => codeNodes().length === 1)).toBe(true);
+    on = true;
+    p.renderPreview();
+    clock.flush();
+    const texts = () => walkKids(realPane()).filter((c: any) => c instanceof TextRenderable) as any[];
+    const batBody = () =>
+      texts().some((c: any) =>
+        c.content.chunks
+          .map((ch: any) => ch.text)
+          .join("")
+          .includes("let v = 5;"),
+      );
+    expect(await settleUntil(t, () => codeNodes().length === 0 && batBody())).toBe(true);
+  });
+
+  test("tty mode: seam never called, tree-sitter renders", async () => {
+    const file = path.join(tmpDir, "battty.ts");
+    writeFileSync(file, "let tt = 9;\n");
+    let calls = 0;
+    const { clock, p, codeNodes } = mkLivePreview(
+      file,
+      "none",
+      async () => {
+        calls++;
+        return "x\n";
+      },
+      { isTtyMode: () => true },
+    );
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => codeNodes().length === 1)).toBe(true);
+    expect(calls).toBe(0);
+  });
+
+  test("bat theme flip forces a rebuild (cache records the mapped bat theme)", async () => {
+    const file = path.join(tmpDir, "battheme.ts");
+    writeFileSync(file, "let th = 1;\n");
+    let theme: string | null = "Aura";
+    const seenThemes: (string | null | undefined)[] = [];
+    const { clock, p, realPane } = mkLivePreview(
+      file,
+      "none",
+      async (_p, _w, _wrap, themeName) => {
+        seenThemes.push(themeName);
+        return "\x1b[38;5;111mlet\x1b[0m th = 1;\n";
+      },
+      { batTheme: () => theme },
+    );
+    const texts = () => walkKids(realPane()).filter((c: any) => c instanceof TextRenderable) as any[];
+    const batBody = () =>
+      texts().some((c: any) =>
+        c.content.chunks
+          .map((ch: any) => ch.text)
+          .join("")
+          .includes("let th = 1;"),
+      );
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => batBody())).toBe(true);
+    expect(seenThemes).toEqual(["Aura"]);
+    // Aura -> GitHub: both unmapped (mapped theme null), identical bat
+    // argv — no rebuild, no respawn (round-4 N5)
+    const scrollerBefore = walkKids(realPane()).find((c: any) => c.constructor.name === "ScrollBoxRenderable");
+    theme = "GitHub";
+    p.renderPreview();
+    clock.flush();
+    // completion marker, not a fixed sleep (round-5 N1): the cache-hit
+    // render finishes by re-adding the SAME scroller it detached
+    expect(await settleUntil(t, () => walkKids(realPane()).includes(scrollerBefore))).toBe(true);
+    expect(seenThemes).toEqual(["Aura"]);
+    // -> Dracula: mapped theme changes, node rebuilds with the new theme
+    // forwarded through the seam's 4th arg (round-4 N3)
+    theme = "Dracula";
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => seenThemes.length === 2)).toBe(true);
+    expect(seenThemes).toEqual(["Aura", "Dracula"]);
+  });
+
+  test("markdown cache survives a bat toggle flip (node identity kept)", async () => {
+    const file = path.join(tmpDir, "batmdflip.md");
+    writeFileSync(file, "# Title\n\nbody\n");
+    let on = true;
+    let calls = 0;
+    const { clock, p, paneId } = mkLivePreview(
+      file,
+      "none",
+      async () => {
+        calls++;
+        return "x\n";
+      },
+      { batEnabled: () => on },
+    );
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => mdNodes(paneId).length === 1)).toBe(true);
+    const before = mdNodes(paneId)[0];
+    on = false;
+    p.renderPreview();
+    clock.flush();
+    // completion marker, not a fixed sleep (round-5 N1): cache-hit render
+    // re-adds the same md node it detached at render start
+    expect(await settleUntil(t, () => mdNodes(paneId)[0] === before)).toBe(true);
+    expect(mdNodes(paneId)[0]).toBe(before);
+    expect((before as any).isDestroyed).toBe(false);
+    expect(calls).toBe(0);
+  });
+
+  test("quicklook float renders bat ANSI as styled Text, no Code node", async () => {
+    const file = path.join(tmpDir, "batfloat.ts");
+    writeFileSync(file, "let f = 1;\n");
+    const session = makeQuicklookSession();
+    const { clock, p } = mkLivePreview(file, "none", async () => "\x1b[38;5;111mlet\x1b[0m f = 1;\n", {
+      quicklookSession: session,
+    });
+    const ql = session.makeQuicklook({
+      byId: (id: string) => t.renderer.root.findDescendantById(id) as any,
+      rootAdd: (n: unknown) => t.renderer.root.add(n as any),
+      stripSelectable: () => {},
+      colors: () => ({ ...defaultConfig.theme }),
+      uiStyle: () => "solid",
+      floats: makeFloats(),
+      termW: () => 100,
+      termH: () => 40,
+      previewWidth: () => 40,
+      escHintBtn: (id: string) => Box({ id, width: 3, height: 1 }),
+      drainIconQueue: () => {},
+      setPointer: () => {},
+      schedule: (fn: () => void) => fn(),
+    } as any);
+    ql.open();
+    p.renderPreview();
+    clock.flush();
+    await t.renderOnce();
+    // scope to the float body subtree: the pane renders the same file
+    // through the same renderInto, so a root-wide walk would pass even
+    // with the float renderer broken
+    const floatTexts = () => {
+      const body = t.renderer.root.findDescendantById(BODY_ID);
+      return (body ? walkKids(body) : []).filter((c: any) => c instanceof TextRenderable) as any[];
+    };
+    const floatBody = () =>
+      floatTexts().some((c: any) =>
+        c.content.chunks
+          .map((ch: any) => ch.text)
+          .join("")
+          .includes("let f = 1;"),
+      );
+    expect(await settleUntil(t, () => floatBody())).toBe(true);
+    const styled = floatTexts().find((c: any) => c.content.chunks.some((ch: any) => ch.text === "let" && ch.fg));
+    expect(styled).toBeTruthy();
   });
 });
 

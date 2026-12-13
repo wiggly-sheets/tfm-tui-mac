@@ -33,7 +33,7 @@ export type QuicklookSession = {
 };
 
 const ID = "tfm-quicklook";
-const BODY_ID = "tfm-quicklook-body";
+export const BODY_ID = "tfm-quicklook-body";
 const REFRESH_MS = 60;
 const ROW_OVERHEAD = 6;
 

@@ -18,6 +18,7 @@ import { dividerRow, slotBg, type UiStyle } from "./style";
 import { extOf, fileIconFor, fileIsAudio, fileIsGif, fileIsImage, fileIsVideo, gifFrameCount } from "../fs/filetype";
 import { isPrivilegeError } from "../fs/elevate";
 import { errCode } from "../fs/fsutil";
+import { ansiToStyledText, batThemeFor } from "../fs/bat";
 import { detectArchiveFormat } from "../fs/archive";
 import { type ArchiveListEntry, readArchiveEntries } from "../fs/archive-read";
 import { fmtBytes } from "../fs/propsinfo";
@@ -90,6 +91,20 @@ type PreviewCtx = {
   // keep the blank pane, same as an unreadable file today. Files only:
   // unreadable directories still show "can't list this folder".
   sudoCat: (path: string) => Promise<string | null>;
+  // bat highlight (system bat/batcat via ../fs/bat, wired in grid.ts):
+  // ANSI-styled output at the given body width/wrap, or null to fall back
+  // to the tree-sitter CodeRenderable below. Optional — absent means no
+  // bat, byte-identical to the old pane.
+  batPreview?: (path: string, width: number, wrap: WrapMode, themeName?: string | null) => Promise<string | null>;
+  // [ui] bat-preview, live-read per render. Absent = on (old behavior).
+  // Read BEFORE the cache check so toggling off evicts the bat node for
+  // the focused file on the next render instead of serving it stale.
+  batEnabled?: () => boolean;
+  // live bat theme name for the cache record (null = unmapped, bat keeps
+  // its own theme). A preset->unmapped flip that leaves the tree-sitter
+  // signature untouched must still rebuild the bat node with the new
+  // --theme decision instead of serving the stale node.
+  batTheme?: () => string | null;
 };
 
 // which container the shared render paints into: one gen counter and one
@@ -104,6 +119,15 @@ type SurfaceState = {
     // the wrap mode the node was built with — a toggle must not be served
     // the stale wrap from the cache (key/mtime/size don't change on toggle)
     wrap: string;
+    width: number;
+    // the bat decision the node was built under. A node built after bat
+    // was tried and fell through records bat: true (wanted) so a broken
+    // bat is not respawned on every render; flipping the toggle mismatches
+    // here and forces exactly one rebuild.
+    bat: boolean;
+    // MAPPED bat theme the node was built with (null = unmapped/default;
+    // two unmapped presets share null and must not bust each other)
+    theme: string | null;
     // whichever renderable the last preview mounted — every body (code and
     // markdown) rides in a scrollbox, so the cached node is the scroller and
     // scroll position survives re-previews of one file.
@@ -411,20 +435,22 @@ export const makePreview = (ctx: PreviewCtx) => {
 
     if (!isTextLike(key) || st.size > TEXT_PREVIEW_MAX) return;
 
-    let text: string;
-    try {
-      // only the first 64 KiB is rendered: read exactly that many bytes instead
-      // of buffering (and decoding) the whole file just to slice it
-      text = await Bun.file(key).slice(0, 65536).text();
-    } catch (err) {
-      // privileged file: one quiet non-interactive attempt (never prompts —
-      // focus moves constantly, a password popup per move is unusable)
-      if (!isPrivilegeError(err)) return;
-      const elevated = await ctx.sudoCat(key).catch(() => null);
-      if (gen !== s.gen) return;
-      if (!elevated) return;
-      text = elevated.slice(0, 65536);
-    }
+    // Lazy plain-text read: only the first 64 KiB is rendered, read exactly
+    // that much instead of buffering the whole file just to slice it.
+    // Cache hits and the bat branch (below) never pay it. A privilege error
+    // gets one quiet non-interactive sudo-cat attempt (never prompts —
+    // focus moves constantly, a password popup per move is unusable);
+    // null keeps the blank pane, same as an unreadable file today.
+    const readText = async (): Promise<string | null> => {
+      try {
+        return await Bun.file(key).slice(0, 65536).text();
+      } catch (err) {
+        if (!isPrivilegeError(err)) return null;
+        const elevated = await ctx.sudoCat(key).catch(() => null);
+        if (gen !== s.gen) return null;
+        return elevated ? elevated.slice(0, 65536) : null;
+      }
+    };
     try {
       if (gen !== s.gen) return;
       // Called BEFORE the cache check on purpose: it nulls the cached nodes
@@ -444,8 +470,35 @@ export const makePreview = (ctx: PreviewCtx) => {
       // and follow the mode too (they used to force word wrap as "prose",
       // which char-sliced long key=value config lines).
       const wrap: WrapMode = ctx.wrapMode();
+      const ext = path.extname(key).slice(1).toLowerCase();
+      const isMd = ext === "md" || ext === "markdown" || ext === "mdx";
+      const bodyW = Math.max(8, geo.w - 2);
+      const bodyH = Math.max(1, geo.h - 6);
+      // bat decision, resolved once per render so the cache check, the bat
+      // branch, and the recorded cache entry all agree on it.
+      // st.isFile() excludes size-0 special files (symlink to /dev/zero,
+      // FIFOs) whose stat size slips under the size gate but which bat
+      // would drain until timeout; the tree-sitter path reads a bounded
+      // slice instead.
+      const useBat = !!ctx.batPreview && ctx.batEnabled?.() !== false && !ctx.isTtyMode() && st.isFile();
+      const batTheme = ctx.batTheme?.() ?? null;
+      // cache discriminator is the MAPPED bat theme (or null): two unmapped
+      // presets (Aura -> GitHub) produce identical bat argv, so flipping
+      // between them must not rebuild the node or respawn bat
+      const batThemeKey = batThemeFor(batTheme);
       const cache = s.code;
-      if (cache && cache.key === key && cache.mtimeMs === mtimeMs && cache.size === size && cache.wrap === wrap) {
+      if (
+        cache &&
+        cache.key === key &&
+        cache.mtimeMs === mtimeMs &&
+        cache.size === size &&
+        cache.wrap === wrap &&
+        cache.width === bodyW &&
+        // markdown never uses bat, so its cache entry ignores the toggle
+        // and the bat theme (its node carries neither decision)
+        (cache.bat === useBat || isMd) &&
+        (cache.theme === batThemeKey || isMd)
+      ) {
         target.add(cache.node);
         return;
       }
@@ -453,15 +506,14 @@ export const makePreview = (ctx: PreviewCtx) => {
       // (kept, not destroyed) and is about to be replaced — destroy it now so
       // its native buffer frees here, not at the next GC poke
       destroyCachedNode(surface);
-      const ext = path.extname(key).slice(1).toLowerCase();
-      const bodyW = Math.max(8, geo.w - 2);
-      const bodyH = Math.max(1, geo.h - 6);
       // markdown gets the rich render (headings/lists/links, OSC-8
       // hyperlink chunks included) instead of a monochrome code dump.
       // The whole node — prose and fences — renders in the global mode;
       // tables keep their own word wrap (measured cells). Auto height: the
       // scroller below viewports it, so long docs scroll instead of clip.
-      if (ext === "md" || ext === "markdown" || ext === "mdx") {
+      if (isMd) {
+        const text = await readText();
+        if (gen !== s.gen || text === null) return;
         const mdNode = new MarkdownRenderable(ctx.renderer, {
           id: `tfm-preview-code-${previewCodeSeq++}`,
           content: text,
@@ -478,11 +530,46 @@ export const makePreview = (ctx: PreviewCtx) => {
           scrollbarOptions: { trackOptions: scrollbarTrackColors(colors) },
         });
         scroller.add(mdNode);
-        s.code = { key, mtimeMs, size, wrap, node: scroller };
+        s.code = { key, mtimeMs, size, wrap, width: bodyW, bat: useBat, theme: batThemeKey, node: scroller };
         target.add(scroller);
         void ctx.drainIconQueue();
         return;
       }
+      // bat (system binary, when present) wins over tree-sitter for
+      // non-markdown text: its own theme/syntax with line numbers
+      // (--style=numbers), so no gutter node. bat already wrapped/chopped
+      // at bodyW, hence wrapMode "none" on the Text node. Skipped in tty
+      // mode (16-color console: 256-color ANSI degrades badly) and on any
+      // bat failure — both fall through to the CodeRenderable path below.
+      // Privileged files fail in bat like a plain read; the readText
+      // sudo-cat fallback below still covers them.
+      if (useBat && ctx.batPreview) {
+        const ansi = await ctx.batPreview(key, bodyW, wrap, batTheme).catch(() => null);
+        if (gen !== s.gen) return;
+        if (ansi) {
+          const scroller = new ScrollBoxRenderable(ctx.renderer, {
+            width: bodyW,
+            height: bodyH,
+            scrollY: true,
+            scrollbarOptions: { trackOptions: scrollbarTrackColors(colors) },
+          });
+          scroller.add(
+            Text({
+              content: ansiToStyledText(ansi),
+              width: bodyW,
+              height: "auto",
+              selectable: false,
+              wrapMode: "none",
+            }),
+          );
+          s.code = { key, mtimeMs, size, wrap, width: bodyW, bat: useBat, theme: batThemeKey, node: scroller };
+          target.add(scroller);
+          void ctx.drainIconQueue();
+          return;
+        }
+      }
+      const text = await readText();
+      if (gen !== s.gen || text === null) return;
       // every text body rides inside a line-number gutter (a
       // TextBufferRenderable, i.e. LineInfoProvider — the gutter counts
       // VIRTUAL lines, so it stays aligned in every wrap mode). Gutter is
@@ -523,7 +610,7 @@ export const makePreview = (ctx: PreviewCtx) => {
       // constraints): in a scrollbox it scrolls in sync with the body
       // instead of running past short content — its designed use.
       scroller.add(gutter);
-      s.code = { key, mtimeMs, size, wrap, node: scroller };
+      s.code = { key, mtimeMs, size, wrap, width: bodyW, bat: useBat, theme: batThemeKey, node: scroller };
       target.add(scroller);
       void ctx.drainIconQueue();
     } catch {}
