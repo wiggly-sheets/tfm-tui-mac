@@ -5,17 +5,21 @@ import {
   gvfsRoot,
   isMountableUri,
   isNetworkPath,
+  isNetworkPathAsync,
   parseGvfsName,
   parseMountableServerInput,
   parseServerInput,
+  resetNetworkMountCache,
   takeGioPrompt,
   uriScheme,
+  warmNetworkMountCache,
 } from "./network";
 
 const oldRuntime = process.env.XDG_RUNTIME_DIR;
 afterEach(() => {
   if (oldRuntime === undefined) delete process.env.XDG_RUNTIME_DIR;
   else process.env.XDG_RUNTIME_DIR = oldRuntime;
+  resetNetworkMountCache();
 });
 
 describe("parseServerInput", () => {
@@ -162,4 +166,45 @@ describe("platform-aware server input", () => {
     expect(isMountableUri("sftp://x/", "linux")).toBe(true);
     expect(uriScheme("SMB://nas/pub")).toBe("smb");
   });
+});
+
+describe("darwin mount cache unknown state", () => {
+  const SHARE_TABLE = "//ZEB@nas/share on /Volumes/share (smbfs, nobrowse)";
+  const failRun = async (): Promise<string> => {
+    throw new Error("mount probe failed");
+  };
+
+  test("warm ok with a share table: async check sees the share", async () => {
+    resetNetworkMountCache();
+    await warmNetworkMountCache(async () => SHARE_TABLE);
+    expect(await isNetworkPathAsync("/Volumes/share/file", "darwin")).toBe(true);
+    expect(await isNetworkPathAsync("/Volumes/USB/file", "darwin")).toBe(false);
+  });
+
+  test("warm succeeds with an empty table: genuinely local, not unknown", async () => {
+    resetNetworkMountCache();
+    await warmNetworkMountCache(async () => "");
+    expect(await isNetworkPathAsync("/Volumes/share/file", "darwin")).toBe(false);
+  });
+
+  test("fresh module state, warm fails first: async assumes network, sync seam bypasses", async () => {
+    resetNetworkMountCache();
+    await warmNetworkMountCache(failRun);
+    expect(await isNetworkPathAsync("/Volumes/share/file", "darwin")).toBe(true);
+    expect(await isNetworkPathAsync("/Users/bob/file", "darwin")).toBe(false);
+    // an explicit mountText is supplied truth, never overridden by unknown
+    expect(await isNetworkPathAsync("/Volumes/share/file", "darwin", "")).toBe(false);
+  });
+
+  test("failed re-warm preserves the last-good table", async () => {
+    resetNetworkMountCache();
+    await warmNetworkMountCache(async () => SHARE_TABLE);
+    expect(await isNetworkPathAsync("/Volumes/share/file", "darwin")).toBe(true);
+    // cache window is 2s; wait it out so the failing probe actually runs
+    await new Promise((r) => setTimeout(r, 2100));
+    await warmNetworkMountCache(failRun);
+    expect(await isNetworkPathAsync("/Volumes/share/file", "darwin")).toBe(true);
+    // sync path answers from the preserved snapshot, not an overwritten ""
+    expect(isNetworkPath("/Volumes/share/file", "darwin")).toBe(true);
+  }, 10000);
 });

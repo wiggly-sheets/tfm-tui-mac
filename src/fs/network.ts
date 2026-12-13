@@ -62,22 +62,36 @@ export const isDarwinNetworkPath = (p: string, mounts: DarwinMount[]): boolean =
 const DARWIN_MOUNT_CACHE_MS = 2000;
 let darwinMountCache: { at: number; text: string } | null = null;
 let darwinMountWarm: Promise<void> | null = null;
+// true only after a failed probe: the cached text (possibly the last-good
+// table, possibly "") is NOT known to describe the current mounts. A
+// successful probe — even one returning an empty table — clears it.
+let darwinMountUnknown = false;
 
 export const resetNetworkMountCache = (): void => {
   darwinMountCache = null;
   darwinMountWarm = null;
+  darwinMountUnknown = false;
 };
 
-export const warmNetworkMountCache = (): Promise<void> => {
+const defaultMountText = async (): Promise<string> =>
+  String((await promisify(execFile)("mount", [], { timeout: 5000 })).stdout ?? "");
+
+// `runMount` is the test seam (same injected-runner shape as readDarwinRecent);
+// production callers pass nothing and get the real `mount` probe. A failed
+// probe preserves the last-good table instead of overwriting it with "".
+export const warmNetworkMountCache = (runMount: () => Promise<string> = defaultMountText): Promise<void> => {
   const now = Date.now();
   if (darwinMountCache && now - darwinMountCache.at < DARWIN_MOUNT_CACHE_MS) return Promise.resolve();
   if (darwinMountWarm) return darwinMountWarm;
   darwinMountWarm = (async () => {
-    let text = "";
     try {
-      text = String((await promisify(execFile)("mount", [], { timeout: 5000 })).stdout ?? "");
-    } catch {}
-    darwinMountCache = { at: Date.now(), text };
+      const text = await runMount();
+      darwinMountCache = { at: Date.now(), text };
+      darwinMountUnknown = false;
+    } catch {
+      darwinMountCache = { at: Date.now(), text: darwinMountCache?.text ?? "" };
+      darwinMountUnknown = true;
+    }
   })().finally(() => {
     darwinMountWarm = null;
   });
@@ -104,7 +118,12 @@ export const isNetworkPath = (p: string, platform: string = process.platform, mo
 };
 
 // correctness lane for trash: await the (async) mount-table probe once so a
-// trashed share can never slip through a cold cache
+// trashed share can never slip through a cold cache. When the probe FAILED
+// (darwinMountUnknown) the mount state is unknown, so assume network and
+// let the trash veto refuse — a failed `mount` must never read as "local".
+// The sync isNetworkPath is deliberately unchanged: it runs on the watcher
+// sync path, cannot await or spawn synchronously, and answers from the
+// last snapshot (now preserved across probe failures instead of blanked).
 export const isNetworkPathAsync = async (
   p: string,
   platform: string = process.platform,
@@ -112,7 +131,10 @@ export const isNetworkPathAsync = async (
 ): Promise<boolean> => {
   if (!isDarwin(platform)) return isNetworkPath(p, platform, mountText);
   if (!isWithinOrEqual(p, DARWIN_NETWORK_ROOT)) return false;
-  if (mountText === undefined) await warmNetworkMountCache();
+  if (mountText === undefined) {
+    await warmNetworkMountCache();
+    if (darwinMountUnknown) return true;
+  }
   return isNetworkPath(p, platform, mountText);
 };
 
