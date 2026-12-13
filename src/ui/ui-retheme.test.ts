@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Box } from "@opentui/core";
@@ -818,4 +818,51 @@ describe("scheduleSaveConfig", () => {
     // serializer aligns values into columns — match the padded form
     expect(readFileSync(cfgPath, "utf8")).toMatch(/sidebar-width\s+= 33/);
   });
+
+  test("save failure toasts once per streak and re-warns after a success", async () => {
+    const ctx = mkCtx();
+    const retheme = makeRetheme(ctx as any);
+    // unwritable target: the config dir path is a regular file, so the
+    // save's mkdir/write fails ENOTDIR/EEXIST on every attempt
+    const blocker = path.join(cfgSandbox, "save-blocker");
+    writeFileSync(blocker, "not a directory");
+    const badPath = path.join(blocker, "config.toml");
+    const savedEnv = process.env.TFM_CONFIG;
+    const errors = () => ctx.calls.notify.filter(([, title, level]) => title === "config" && level === "error");
+    const waitFor = async (cond: () => boolean): Promise<void> => {
+      const deadline = Date.now() + 4000;
+      while (!cond() && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    };
+    try {
+      process.env.TFM_CONFIG = badPath;
+      retheme.scheduleSaveConfig();
+      await waitFor(() => errors().length === 1);
+      expect(errors().length).toBe(1);
+      expect(String(errors()[0]![0])).toMatch(/could not write config/i);
+      // second failure in the same streak stays silent (toast once per streak)
+      retheme.scheduleSaveConfig();
+      // past the 500ms debounce + settle; a suppressed failure changes no
+      // observable state, so this wait is the pin
+      await new Promise((r) => setTimeout(r, 900));
+      expect(errors().length).toBe(1);
+      // a successful save clears the streak...
+      process.env.TFM_CONFIG = cfgPath;
+      ctx.config.ui.sidebarWidth = 44;
+      retheme.scheduleSaveConfig();
+      await waitFor(() => loadConfig().ui.sidebarWidth === 44);
+      expect(loadConfig().ui.sidebarWidth).toBe(44);
+      expect(errors().length).toBe(1);
+      // ...so the next failure warns again
+      process.env.TFM_CONFIG = badPath;
+      retheme.scheduleSaveConfig();
+      await waitFor(() => errors().length === 2);
+      expect(errors().length).toBe(2);
+    } finally {
+      if (savedEnv === undefined) delete process.env.TFM_CONFIG;
+      else process.env.TFM_CONFIG = savedEnv;
+      rmSync(blocker, { force: true });
+    }
+  }, 15000);
 });

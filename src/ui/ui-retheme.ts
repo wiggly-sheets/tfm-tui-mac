@@ -419,6 +419,7 @@ export const makeRetheme = (ctx: RethemeCtx) => {
   const scheduleSaveConfig = debounced(500, () => {
     saveConfig(ctx.config)
       .then(async () => {
+        saveWarned = false;
         try {
           lastSavedSig = JSON.stringify(loadConfig());
         } catch {}
@@ -427,6 +428,9 @@ export const makeRetheme = (ctx: RethemeCtx) => {
         if (!saveWarned) {
           saveWarned = true;
           console.error(`[tfm] could not write config to ${configPath()}`);
+          try {
+            ctx.notify("could not write config — changes will not persist", "config", "error");
+          } catch {}
         }
       });
   });
