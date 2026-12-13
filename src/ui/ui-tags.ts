@@ -181,6 +181,24 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[],
 
   const syncAfterWrite = (): void => startRead();
 
+  // Starred registry resync after a FAILED write: writeFinderTags settles
+  // every path, so some paths may have landed the Starred change while
+  // others threw. Re-read each path and assert the registry from disk truth
+  // (Starred present → add, absent → remove) instead of moving every path
+  // from the pre-write state. Suppressed on a superseded mount, like every
+  // other settle here (the new mount reads disk/registry itself).
+  const resyncStarredFromDisk = (): void => {
+    void Promise.all(paths.map(read)).then((lists) => {
+      if (!isLive()) return;
+      lists.forEach((l, i) => {
+        const p = paths[i];
+        if (!p) return;
+        if (l.includes("Starred")) starredAdd(p);
+        else starredRemove(p);
+      });
+    });
+  };
+
   const removeTag = async (tag: string): Promise<void> => {
     // CLI absent: the static text above already says edits are disabled, so
     // neither the optimistic list nor the mdls merge may claim the removal
@@ -188,16 +206,20 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[],
       renderList();
       return;
     }
-    // only a write that actually landed may move the list/registry: on
-    // failure both stay untouched and the panel says the edit did not land
+    // a fully landed write moves the list/registry optimistically below.
+    // A FAILED write may still have partially landed (writeFinderTags
+    // settles every path), so on failure: no intended push, no pre-write
+    // registry move — re-read disk truth (syncAfterWrite, plus the Starred
+    // registry resync) and say the list was refreshed, never "unchanged".
     const ok = await write(paths.map((p) => tagRemoveArgs(tag, p)));
     // a superseded mount must not touch the rebuilt dialog (list, error,
     // starred registry) — its write already landed on disk, but the new
     // mount reads disk for itself
     if (!isLive()) return;
     if (!ok) {
-      setError(` tag write failed \u2014 "${tag}" unchanged`);
-      renderList();
+      setError(` tag write failed \u2014 see refreshed list`);
+      if (tag === "Starred") resyncStarredFromDisk();
+      syncAfterWrite();
       return;
     }
     setError("");
@@ -220,8 +242,11 @@ export const mountTagsSection = (ctx: TagsCtx, panel: NodeLike, paths: string[],
     const ok = await write(paths.map((p) => tagAddArgs(tag, p)));
     if (!isLive()) return;
     if (!ok) {
-      setError(` tag write failed \u2014 "${tag}" unchanged`);
-      renderList();
+      // partial landing possible (see removeTag): refresh from disk truth,
+      // never claim the tag is unchanged
+      setError(` tag write failed \u2014 see refreshed list`);
+      if (tag === "Starred") resyncStarredFromDisk();
+      syncAfterWrite();
       return;
     }
     setError("");

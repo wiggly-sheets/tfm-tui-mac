@@ -78,6 +78,28 @@ const mkDeps = (opts: MkOpts = {}) => {
   return { deps, starredAdded, starredRemoved, execCalls };
 };
 
+// Stateful disk fake: exec applies to a per-path tag map unless it targets
+// failFor (throws BEFORE landing, like a failed tag CLI exec); run re-reads
+// the map, so a failure sync sees exactly what landed where. readCount lets
+// a test prove the failure path re-read instead of serving the stale list.
+const makeStatefulDisk = (deps: TagsDeps, initial: Record<string, string[]>, failFor: string) => {
+  const disk = new Map<string, string[]>(Object.entries(initial).map(([p, ts]) => [p, [...ts]]));
+  let reads = 0;
+  deps.exec = async (_bin, args) => {
+    const [op, tag, p] = args as [string, string, string];
+    if (p === failFor) throw new Error("tag CLI failed");
+    const cur = disk.get(p) ?? [];
+    disk.set(p, op === "-a" ? [...cur, tag] : cur.filter((t) => t !== tag));
+  };
+  deps.run = async (_bin, args) => {
+    reads++;
+    await new Promise((r) => setTimeout(r, 5));
+    const p = args[args.length - 1]!;
+    return { stdout: `(${(disk.get(p) ?? []).join(", ")})` };
+  };
+  return { disk, reads: () => reads };
+};
+
 const mountEnv = async (t: TestRendererSetup, deps: TagsDeps, paths: string[] = ["/x/a.txt"]): Promise<any> => {
   const byId = (id: string): any => t.renderer.root.findDescendantById(id);
   // renderOnce materializes the panel (ui-grid.test pattern): children added
@@ -161,11 +183,17 @@ describe("mountTagsSection write honesty", () => {
       await settle(t, () => listTags(byId).join(",") === "Red");
       addViaButton(byId, "Starred");
       await settle(t, () => errorText(byId).includes("tag write failed"));
+      // failure resyncs the registry from the re-read: disk has no Starred
+      // for this path, so the registry is asserted absent (a no-op remove)
+      await settle(t, () => starredRemoved.length === 1);
       await flush(t);
       expect(execCalls.length).toBe(1);
       expect(listTags(byId)).toEqual(["Red"]);
+      expect(errorText(byId)).not.toContain("unchanged");
       expect(starredAdded).toEqual([]);
-      expect(starredRemoved).toEqual([]);
+      expect(starredRemoved).toEqual(["/x/a.txt"]);
+      // input clears only on success: the failed submit text survives
+      expect(byId(TAG_INPUT_ID).value).toBe("Starred");
     } finally {
       t.renderer.destroy();
     }
@@ -182,9 +210,13 @@ describe("mountTagsSection write honesty", () => {
       await settle(t, () => listTags(byId).join(",") === "Red,Starred");
       removeRow(byId, "Starred");
       await settle(t, () => errorText(byId).includes("tag write failed"));
+      // failure resyncs the registry from the re-read: disk still carries
+      // Starred for this path, so the registry re-asserts it (a no-op add)
+      await settle(t, () => starredAdded.length === 1);
       await flush(t);
       expect(listTags(byId)).toEqual(["Red", "Starred"]);
-      expect(starredAdded).toEqual([]);
+      expect(errorText(byId)).not.toContain("unchanged");
+      expect(starredAdded).toEqual(["/x/a.txt"]);
       expect(starredRemoved).toEqual([]);
     } finally {
       t.renderer.destroy();
@@ -194,15 +226,92 @@ describe("mountTagsSection write honesty", () => {
   test("one failing target of several leaves tags + starred registry unchanged", async () => {
     const t = await createTestRenderer({ width: 60, height: 20 });
     try {
-      const { deps, starredAdded, execCalls } = mkDeps({ mdls: "(Red)", failFor: "/x/b.txt" });
+      const { deps, starredAdded, starredRemoved, execCalls } = mkDeps({ mdls: "(Red)", failFor: "/x/b.txt" });
       const { byId } = await mountEnv(t, deps, ["/x/a.txt", "/x/b.txt"]);
       await settle(t, () => listTags(byId).join(",") === "Red");
       addViaButton(byId, "Starred");
       await settle(t, () => errorText(byId).includes("tag write failed"));
+      // neither path landed Starred on disk (the fake read stays "(Red)"), so
+      // the resync asserts the registry absent for BOTH paths
+      await settle(t, () => starredRemoved.length === 2);
       await flush(t);
       expect(execCalls.length).toBe(2);
       expect(listTags(byId)).toEqual(["Red"]);
+      expect(errorText(byId)).not.toContain("unchanged");
       expect(starredAdded).toEqual([]);
+      expect(starredRemoved).toEqual(["/x/a.txt", "/x/b.txt"]);
+    } finally {
+      t.renderer.destroy();
+    }
+  });
+
+  test("partial multi-path add failure re-reads disk truth (landed path shows, no false 'unchanged')", async () => {
+    const t = await createTestRenderer({ width: 60, height: 20 });
+    try {
+      const { deps, starredAdded, starredRemoved } = mkDeps({ mdls: "(Red)" });
+      const fake = makeStatefulDisk(deps, { "/x/a.txt": ["Red"], "/x/b.txt": ["Red"] }, "/x/b.txt");
+      const { byId } = await mountEnv(t, deps, ["/x/a.txt", "/x/b.txt"]);
+      await settle(t, () => listTags(byId).join(",") === "Red");
+      const readsBefore = fake.reads();
+      addViaButton(byId, "Blue");
+      await settle(t, () => errorText(byId).includes("tag write failed"));
+      // the write settled ALL paths: a.txt landed Blue on disk, b.txt threw.
+      // The failure path must re-read (not serve the stale pre-write list).
+      await settle(t, () => fake.reads() > readsBefore && listTags(byId).join(",") === "Blue,Red");
+      await flush(t);
+      expect(fake.disk.get("/x/a.txt")).toEqual(["Red", "Blue"]);
+      expect(listTags(byId)).toEqual(["Blue", "Red"]);
+      expect(errorText(byId)).not.toContain("unchanged");
+      expect(byId(TAG_INPUT_ID).value).toBe("Blue"); // clear-on-success only
+      expect(starredAdded).toEqual([]);
+      expect(starredRemoved).toEqual([]);
+    } finally {
+      t.renderer.destroy();
+    }
+  });
+
+  test("partial multi-path remove failure re-reads and keeps the still-tagged path's tag", async () => {
+    const t = await createTestRenderer({ width: 60, height: 20 });
+    try {
+      const { deps } = mkDeps({ mdls: "(Red, Blue)" });
+      const fake = makeStatefulDisk(deps, { "/x/a.txt": ["Blue", "Red"], "/x/b.txt": ["Blue", "Red"] }, "/x/b.txt");
+      const { byId } = await mountEnv(t, deps, ["/x/a.txt", "/x/b.txt"]);
+      await settle(t, () => listTags(byId).join(",") === "Blue,Red");
+      const readsBefore = fake.reads();
+      removeRow(byId, "Blue");
+      await settle(t, () => errorText(byId).includes("tag write failed"));
+      // a.txt lost Blue, b.txt kept it: the union re-read still shows Blue —
+      // but the line must not claim "unchanged" (a.txt DID change on disk)
+      await settle(t, () => fake.reads() > readsBefore);
+      await flush(t);
+      expect(fake.disk.get("/x/a.txt")).toEqual(["Red"]);
+      expect(fake.disk.get("/x/b.txt")).toEqual(["Blue", "Red"]);
+      expect(listTags(byId)).toEqual(["Blue", "Red"]);
+      expect(errorText(byId)).not.toContain("unchanged");
+    } finally {
+      t.renderer.destroy();
+    }
+  });
+
+  test("partial Starred add failure resyncs the registry per path from the re-read", async () => {
+    const t = await createTestRenderer({ width: 60, height: 20 });
+    try {
+      const { deps, starredAdded, starredRemoved } = mkDeps({ mdls: "(Red)" });
+      makeStatefulDisk(deps, { "/x/a.txt": ["Red"], "/x/b.txt": ["Red"] }, "/x/b.txt");
+      const { byId } = await mountEnv(t, deps, ["/x/a.txt", "/x/b.txt"]);
+      await settle(t, () => listTags(byId).join(",") === "Red");
+      addViaButton(byId, "Starred");
+      await settle(t, () => errorText(byId).includes("tag write failed"));
+      // a.txt landed Starred (registry add), b.txt threw (registry remove):
+      // the registry must match the partially-landed disk state, not the
+      // pre-write state
+      await settle(t, () => starredAdded.length === 1 && starredRemoved.length === 1);
+      await settle(t, () => listTags(byId).join(",") === "Red,Starred");
+      await flush(t);
+      expect(starredAdded).toEqual(["/x/a.txt"]);
+      expect(starredRemoved).toEqual(["/x/b.txt"]);
+      expect(listTags(byId)).toEqual(["Red", "Starred"]);
+      expect(errorText(byId)).not.toContain("unchanged");
     } finally {
       t.renderer.destroy();
     }
