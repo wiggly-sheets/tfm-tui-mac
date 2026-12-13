@@ -1,9 +1,9 @@
-import { existsSync } from "node:fs";
 import { mkdir, rename as fsRename, rm, writeFile } from "node:fs/promises";
 import {
   errCode,
   failSuffix,
   fsErrText,
+  pathOccupied,
   rmTrashInfo,
   rmTrashInfoForPath,
   safeRestoreMove,
@@ -44,7 +44,7 @@ type OpBatch = { label: string; units: UndoUnit[]; redos: UndoUnit[] };
 
 // --- Serializable undo steps: every undo/redo closure in the app is one of
 // these fs operations (moves, trashes, renames, creates). Conditional (-if-)
-// steps encode redo guards (`if (!existsSync(t)) …`): already at the desired
+// steps encode redo guards (`if (!pathOccupied(t)) …`): already at the desired
 // end-state is a silent no-op, but a real failure throws so runBatch tallies
 // it into the undo/redo summary — never catch-and-log. ---
 export type UndoStep =
@@ -107,7 +107,7 @@ export const stepToUnit = (
       // path already absent = the redo end-state (silent no-op); a real
       // trash failure throws so runBatch tallies it (live redo contract)
       return async () => {
-        if (existsSync(step.path)) await xdgTrashMove(step.path, platform);
+        if (pathOccupied(step.path)) await xdgTrashMove(step.path, platform);
       };
     case "restore-move":
       return () => safeRestoreMove(step.from, step.to).then(() => undefined);
@@ -119,17 +119,17 @@ export const stepToUnit = (
       // source gone / target occupied = intentional no-op; a real rename
       // failure throws so runBatch tallies it (mirrors the live redos)
       return async () => {
-        if (existsSync(step.from) && !existsSync(step.to)) await fsRename(step.from, step.to);
+        if (pathOccupied(step.from) && !pathOccupied(step.to)) await fsRename(step.from, step.to);
       };
     case "copy-tree-if-missing":
       return async () => {
-        if (existsSync(step.dest)) return;
+        if (pathOccupied(step.dest)) return;
         try {
           await copyTreeProgress(step.src, step.dest, nullSink);
         } catch (err) {
           // a raced occupant is the redo end-state (mirrors the live copy
           // redo in fileops); anything else is a real failure — throw
-          if (existsSync(step.dest)) return;
+          if (pathOccupied(step.dest)) return;
           throw err;
         }
       };
@@ -137,7 +137,7 @@ export const stepToUnit = (
       return () => rm(step.path, { recursive: true });
     case "mkdir-if-missing":
       return async () => {
-        if (existsSync(step.path)) return;
+        if (pathOccupied(step.path)) return;
         try {
           await mkdir(step.path, { recursive: true });
         } catch (err) {
@@ -148,8 +148,8 @@ export const stepToUnit = (
     case "write-empty-if-missing":
       return async () => {
         // O_EXCL create, not check-then-write: a raced occupant between
-        // existsSync and writeFile would be silently truncated otherwise
-        if (existsSync(step.path)) return;
+        // pathOccupied and writeFile would be silently truncated otherwise
+        if (pathOccupied(step.path)) return;
         try {
           await writeFile(step.path, "", { flag: "wx" });
         } catch (err) {

@@ -1,8 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+  rmSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { trashDir, trashFilesDir, xdgTrashMove, xdgTrashMoveToRoot } from "./fsutil";
+import { pathOccupied, trashDir, trashFilesDir, xdgTrashMove, xdgTrashMoveToRoot } from "./fsutil";
 import { makeTrashConfirms, makeTrashOps, trashOrigPath, trashOrigPathForFile, type TrashOpsSink } from "./trashops";
 import type { UndoUnit } from "../app/undo";
 
@@ -144,8 +153,20 @@ describe("trashOrigPath", () => {
         path.join(trashDir(process.platform), "info", "b.txt.trashinfo"),
         "[Trash Info]\nPath=file:///tmp/b.txt\n",
       );
+      writeFileSync(
+        path.join(trashDir(process.platform), "info", "c.txt.trashinfo"),
+        "[Trash Info]\nPath=file://localhost/tmp/c%20d.txt\n",
+      );
+      writeFileSync(
+        path.join(trashDir(process.platform), "info", "d.txt.trashinfo"),
+        "[Trash Info]\nPath=file://somehost/tmp/d.txt\n",
+      );
       expect(await trashOrigPath("a.txt")).toBe("/tmp/a b.txt");
       expect(await trashOrigPath("b.txt")).toBe("/tmp/b.txt");
+      // authority hosts are stripped by the one decoder, never resolved
+      // cwd-relative (file://host/path must not become <cwd>/host/path)
+      expect(await trashOrigPath("c.txt")).toBe("/tmp/c d.txt");
+      expect(await trashOrigPath("d.txt")).toBe("/tmp/d.txt");
       expect(await trashOrigPath("nope.txt")).toBeNull();
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -270,6 +291,29 @@ describe("trash/restore redo failures", () => {
     }
   });
 
+  test("trash redo trashes a dangling symlink at orig instead of silently no-oping", async () => {
+    const root = sandbox();
+    try {
+      const file = path.join(root, "link-redo.txt");
+      writeFileSync(file, "bye");
+      const { sink, pushed } = capturingSink();
+      await makeTrashOps(sink, "linux").trashPaths([file]);
+      expect(pushed[0]!.label).toBe("trash 1 item");
+      const redo = pushed[0]!.redos[0]!;
+      // the restored orig is a dangling symlink: existsSync reads it absent,
+      // lstat (pathOccupied) sees the occupant — redo must trash the link
+      symlinkSync(path.join(root, "no-such-target"), file);
+      expect(existsSync(file)).toBe(false);
+      expect(pathOccupied(file)).toBe(true);
+      await redo();
+      expect(pathOccupied(file)).toBe(false);
+      const landed = path.join(trashDir("linux"), "files", "link-redo.txt.2");
+      expect(lstatSync(landed).isSymbolicLink()).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("restore redo throws on a real failure, and is a no-op before undo runs", async () => {
     const root = sandbox();
     try {
@@ -297,6 +341,33 @@ describe("trash/restore redo failures", () => {
       rmSync(origDir, { recursive: true, force: true });
       writeFileSync(origDir, "not a dir");
       await expect(redo()).rejects.toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("restore undo re-trashes a restored dangling symlink instead of skipping it", async () => {
+    const root = sandbox();
+    try {
+      const origDir = path.join(root, "orig-link");
+      mkdirSync(origDir, { recursive: true });
+      mkdirSync(path.join(trashDir(process.platform), "files"), { recursive: true });
+      mkdirSync(path.join(trashDir(process.platform), "info"), { recursive: true });
+      const landed = path.join(trashDir(process.platform), "files", "dead.txt");
+      symlinkSync(path.join(root, "no-such-target"), landed);
+      writeFileSync(
+        path.join(trashDir(process.platform), "info", "dead.txt.trashinfo"),
+        `[Trash Info]\nPath=${origDir}/dead.txt\n`,
+      );
+      const { sink, pushed } = capturingSink();
+      await makeTrashOps(sink, "linux").restoreFromTrash([landed]);
+      expect(pushed[0]!.label).toBe("restore 1 item");
+      const restored = path.join(origDir, "dead.txt");
+      // restore moved the link itself: dangling at its restored home
+      expect(existsSync(restored)).toBe(false);
+      expect(lstatSync(restored).isSymbolicLink()).toBe(true);
+      await pushed[0]!.units[0]!();
+      expect(pathOccupied(restored)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

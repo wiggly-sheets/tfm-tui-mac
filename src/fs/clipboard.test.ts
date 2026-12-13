@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   isCutKeyFor,
   parseCopiedFiles,
@@ -75,6 +78,20 @@ describe("parsePlainPaths", () => {
   test("blank input yields null", () => {
     expect(parsePlainPaths("", exists)).toBeNull();
     expect(parsePlainPaths("\n\n", exists)).toBeNull();
+  });
+
+  test("default exists keeps a dangling symlink (lstat occupancy, not stat)", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-clip-"));
+    try {
+      const real = path.join(dir, "real.txt");
+      writeFileSync(real, "x");
+      const dangling = path.join(dir, "dangling.txt");
+      symlinkSync(path.join(dir, "no-such-target"), dangling);
+      const gone = path.join(dir, "gone.txt");
+      expect(parsePlainPaths(`${dangling}\n${real}\n${gone}`)).toEqual({ op: "copy", paths: [dangling, real] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -190,6 +207,28 @@ describe("darwin clipboard", () => {
     // /tmp exists everywhere incl. CI; the bare dir resolves through realpath
     const got = await readDarwinClipboard(() => {}, run);
     expect(got?.paths).toEqual([await import("node:fs").then((fs) => fs.realpathSync("/tmp"))]);
+  });
+
+  test("Finder POSIX list keeps a dangling symlink in a multi-file copy", async () => {
+    const { readDarwinClipboard } = await import("./clipboard");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-clip-darwin-"));
+    try {
+      const real = path.join(dir, "real.txt");
+      writeFileSync(real, "x");
+      const dangling = path.join(dir, "dangling.txt");
+      symlinkSync(path.join(dir, "no-such-target"), dangling);
+      const run = async (bin: string, args: string[]): Promise<string | null> => {
+        if (bin === "/usr/bin/osascript" && args[1] === "clipboard info") return "«class furl», 30";
+        if (bin === "/usr/bin/osascript") return `${dangling}\n${real}\n`;
+        return null;
+      };
+      const got = await readDarwinClipboard(() => {}, run);
+      // the dangling link keeps its unresolved path (realpath throws, the
+      // fallback keeps p); the real file resolves through realpath
+      expect(got?.paths).toEqual([dangling, realpathSync(real)]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("text clipboard falls back to pbpaste plain paths", async () => {

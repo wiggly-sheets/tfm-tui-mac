@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -9,6 +8,7 @@ import {
   fileIdMatches,
   fsErrText,
   isTrashMetaItem,
+  pathOccupied,
   pruneTrashMeta,
   rmTrashInfoForPath,
   trashDir,
@@ -25,6 +25,7 @@ import { checkPluginVeto, sharedPluginHooks } from "../lib/plugin-hooks";
 import type { NotifyLevel } from "../lib/notify-level";
 import { isNetworkPathAsync } from "./network";
 import { isDarwin } from "./darwin";
+import { fileUriToPath } from "./uri";
 import type { UndoJournalData, UndoStep, UndoUnit } from "../app/undo";
 
 // --- Trash operations: trash / restore / delete-forever / empty. The fs
@@ -120,7 +121,12 @@ const parseTrashOrig = (raw: string): string | null => {
   const m = raw.match(/^Path=(.+)$/m);
   if (!m?.[1]) return null;
   let p = m[1].trim();
-  if (p.startsWith("file://")) p = p.slice(7);
+  // file:// URIs go through the one decoder (uri.ts): it strips an
+  // authority host (file://localhost/…, file://host/…) instead of letting
+  // path.resolve turn "host/path" into a cwd-relative path, and rejects
+  // non-file schemes / ".." escapes. The bare form is the legacy XDG
+  // spelling (percent-encoded absolute path), decoded inline as before.
+  if (p.startsWith("file://")) return fileUriToPath(p);
   try {
     p = decodeURIComponent(p);
   } catch {}
@@ -184,7 +190,7 @@ export const makeTrashOps = (sink: TrashOpsSink, platform: string = process.plat
         // orig already absent = the redo end-state (silent no-op); a real
         // trash failure must throw so runBatch tallies it in the redo summary
         redos.push(async () => {
-          if (existsSync(orig)) await xdgTrashMove(orig, platform);
+          if (pathOccupied(orig)) await xdgTrashMove(orig, platform);
         });
         dRedos.push({ op: "trash-if-exists", path: orig });
       };
@@ -275,7 +281,7 @@ export const makeTrashOps = (sink: TrashOpsSink, platform: string = process.plat
           let loc: string | null = null;
           units.push(async () => {
             try {
-              if (!existsSync(restoredDest)) return;
+              if (!pathOccupied(restoredDest)) return;
               if (rid && !fileIdMatches(rid, restoredDest)) {
                 sink.log?.(`undo restore ${restoredDest}: file replaced since op, skipped`);
                 return;

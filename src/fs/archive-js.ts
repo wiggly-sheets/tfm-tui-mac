@@ -123,6 +123,7 @@ const walkSelection = async (
       for (const kid of await readdir(abs)) {
         if (stopRequested(opts, deadline)) return false;
         await opts.pauseGate?.();
+        if (stopRequested(opts, deadline)) return false;
         if (!(await walk(path.join(rel, kid)))) return false;
       }
     }
@@ -131,6 +132,7 @@ const walkSelection = async (
   for (const n of names) {
     if (stopRequested(opts, deadline)) return false;
     await opts.pauseGate?.();
+    if (stopRequested(opts, deadline)) return false;
     if (!(await walk(n))) return false;
   }
   return true;
@@ -172,12 +174,13 @@ const jsTarCompress = async (
     if (!done) return isExpired(deadline) ? timeoutResult(opts) : { code: 0, stdout: "", stderr: "" };
     // one last gate before the heavy serialize+write tail (a walk of many
     // small files can hand hundreds of MB to this single uninterruptible
-    // stretch — don't start it on an already-cancelled op; the recheck
-    // after the pause catches a pause that spans the deadline)
+    // stretch — don't start it on an already-cancelled op; the rechecks
+    // after the pause catch a pause that spans the deadline or a cancel)
     if (isExpired(deadline)) return timeoutResult(opts);
     if (opts.isCancelled?.() === true) return { code: 0, stdout: "", stderr: "" };
     await opts.pauseGate?.();
     if (isExpired(deadline)) return timeoutResult(opts);
+    if (opts.isCancelled?.() === true) return { code: 0, stdout: "", stderr: "" };
     // NOTE: Bun.write(out, arch) ignores { compress } on 1.4.0 (writes raw
     // tar — probed) and Bun.file refs write 0-byte entries (#28459): bytes
     // in, .bytes() out is the only correct sink until upstream fixes both.
@@ -313,11 +316,16 @@ const jsZipCompress = async (
             done(isExpired(deadline) ? timeoutResult(opts) : { code: 0, stdout: "", stderr: "" });
             return;
           }
-          // expiry during the last entry (or its pre-entry pause) has no
-          // later poll — recheck before the finalizing zip.end() tail, or
-          // the fflate callback would still write the archive as code 0
+          // expiry or a cancel during the last entry (or its pre-entry
+          // pause) has no later poll — recheck before the finalizing
+          // zip.end() tail, or the fflate callback would still write the
+          // archive as code 0
           if (isExpired(deadline)) {
             done(timeoutResult(opts));
+            return;
+          }
+          if (opts.isCancelled?.() === true) {
+            done({ code: 0, stdout: "", stderr: "" });
             return;
           }
           zip.end();

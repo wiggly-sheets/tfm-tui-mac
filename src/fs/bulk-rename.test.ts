@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { bulkRenameNames, planBulkRename } from "./bulk-rename";
 
@@ -69,6 +71,23 @@ describe("planBulkRename", () => {
     const plan = planBulkRename(items(["vacation 2.jpg", "vacation 1.jpg"]), "vacation", "plain", none);
     expect(plan.ok).toBe(false);
     if (!plan.ok) expect(plan.error).toContain("another selected");
+  });
+
+  test("default exists treats a dangling-symlink target as occupied (matches the apply gate)", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-bulk-rename-"));
+    try {
+      writeFileSync(path.join(dir, "a.txt"), "x");
+      // free target passes with the default (no injected exists)
+      expect(planBulkRename(items(["a.txt"], dir), "vacation", "plain").ok).toBe(true);
+      // a dangling link at the generated name is still occupied: rename()
+      // would collide with the link itself, exactly like the apply gate sees
+      symlinkSync(path.join(dir, "no-such-target"), path.join(dir, "vacation 1.txt"));
+      const plan = planBulkRename(items(["a.txt"], dir), "vacation", "plain");
+      expect(plan.ok).toBe(false);
+      if (!plan.ok) expect(plan.error).toContain("Already exists: vacation 1.txt");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("a target that resolves to the source is not a collision (case-only rename)", () => {

@@ -1,10 +1,20 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { makeUndo, MAX_UNDO_BATCHES, stepToUnit, type UndoBatchData, type UndoSink } from "./undo";
 import { sharedOpQueue } from "../lib/op-queue";
-import { fileIdOf } from "../fs/fsutil";
+import { fileIdOf, pathOccupied } from "../fs/fsutil";
 
 const recordingSink = (): UndoSink & { notes: string[] } => {
   const notes: string[] = [];
@@ -602,6 +612,105 @@ describe("journal conditional step failures", () => {
       // ENOTDIR (not EEXIST), so it must throw rather than vanish
       await expect(stepToUnit({ op: "write-empty-if-missing", path: path.join(blocker, "n.txt") })()).rejects.toThrow();
       expect(existsSync(path.join(blocker, "n.txt"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("dangling symlink guards (lstat occupancy, not existsSync)", () => {
+  // existsSync follows links, so a dangling symlink reads absent: every
+  // conditional step must judge occupancy by lstat (pathOccupied) or it
+  // silently skips a live link source, replaces a dangling dest, or
+  // tallies a real failure for a dest that is in fact occupied.
+  test("trash-if-exists trashes a dangling symlink instead of silently no-oping", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-undo-deadtrash-"));
+    const xdg = mkdtempSync(path.join(os.tmpdir(), "tfm-undo-deadtrash-xdg-"));
+    const oldDataHome = process.env.XDG_DATA_HOME;
+    process.env.XDG_DATA_HOME = xdg;
+    try {
+      const link = path.join(dir, "dead-link");
+      symlinkSync(path.join(dir, "no-such-target"), link);
+      expect(existsSync(link)).toBe(false);
+      expect(pathOccupied(link)).toBe(true);
+      await stepToUnit({ op: "trash-if-exists", path: link }, () => {}, "linux")();
+      expect(pathOccupied(link)).toBe(false);
+      const landed = path.join(xdg, "Trash", "files", "dead-link");
+      expect(lstatSync(landed).isSymbolicLink()).toBe(true);
+    } finally {
+      if (oldDataHome === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = oldDataHome;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("rename-if moves a dangling source and never replaces a dangling dest", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-undo-deadrename-"));
+    try {
+      const from = path.join(dir, "dead-src");
+      const to = path.join(dir, "moved");
+      symlinkSync(path.join(dir, "missing-a"), from);
+      await stepToUnit({ op: "rename-if", from, to })();
+      expect(pathOccupied(from)).toBe(false);
+      expect(lstatSync(to).isSymbolicLink()).toBe(true);
+
+      const src = path.join(dir, "real.txt");
+      writeFileSync(src, "data");
+      const dest = path.join(dir, "dead-dest");
+      const target = path.join(dir, "missing-b");
+      symlinkSync(target, dest);
+      await stepToUnit({ op: "rename-if", from: src, to: dest })();
+      expect(readFileSync(src, "utf8")).toBe("data");
+      expect(lstatSync(dest).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(dest)).toBe(target);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("copy-tree-if-missing redo tallies success (not FAILED) for a dangling dest", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-undo-deadcopy-"));
+    try {
+      const src = path.join(dir, "src.txt");
+      writeFileSync(src, "payload");
+      const dest = path.join(dir, "dest");
+      symlinkSync(path.join(dir, "missing-c"), dest);
+      await stepToUnit({ op: "copy-tree-if-missing", src, dest })();
+      expect(lstatSync(dest).isSymbolicLink()).toBe(true);
+      expect(readFileSync(src, "utf8")).toBe("payload");
+
+      const sink = recordingSink();
+      const undo = makeUndo(sink);
+      undo.pushUndoBatch("copy", [() => {}], [stepToUnit({ op: "copy-tree-if-missing", src, dest })]);
+      undo.undoLast();
+      await settleUntil(() => sink.notes.some((n) => n.startsWith("notify:undo:")));
+      undo.redoLast();
+      await settleUntil(() => sink.notes.some((n) => n.startsWith("notify:redo")));
+      expect(sink.notes.some((n) => n.includes("1 FAILED"))).toBe(false);
+      expect(sink.notes).toContain("notify:redo:success:Redid: copy · ctrl+z to undo");
+      expect(lstatSync(dest).isSymbolicLink()).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("mkdir-if-missing and write-empty-if-missing treat a dangling symlink as occupied", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-undo-deadcreate-"));
+    try {
+      const linkM = path.join(dir, "dead-mkdir");
+      const targetM = path.join(dir, "missing-d");
+      symlinkSync(targetM, linkM);
+      await stepToUnit({ op: "mkdir-if-missing", path: linkM })();
+      expect(lstatSync(linkM).isSymbolicLink()).toBe(true);
+      expect(pathOccupied(targetM)).toBe(false);
+
+      const linkW = path.join(dir, "dead-write");
+      const targetW = path.join(dir, "missing-e");
+      symlinkSync(targetW, linkW);
+      await stepToUnit({ op: "write-empty-if-missing", path: linkW })();
+      expect(lstatSync(linkW).isSymbolicLink()).toBe(true);
+      expect(pathOccupied(targetW)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

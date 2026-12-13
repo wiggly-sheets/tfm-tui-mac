@@ -1,4 +1,5 @@
-import { existsSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
+import { pathOccupied } from "./fsutil";
 import { spawnSafe } from "./spawn-safe";
 import { fileUriToPath } from "./uri";
 import { execFile } from "node:child_process";
@@ -95,7 +96,7 @@ export const parseCopiedFiles = (text: string): CopiedFiles | null => {
 // that EXIST are accepted — random copied prose must never turn a paste into
 // a file op, and stale pastes shouldn't spawn error toasts. `exists` is
 // injectable so tests stay fs-free.
-export const parsePlainPaths = (text: string, exists: (p: string) => boolean = existsSync): CopiedFiles | null => {
+export const parsePlainPaths = (text: string, exists: (p: string) => boolean = pathOccupied): CopiedFiles | null => {
   const paths = text
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -210,7 +211,7 @@ export const readDarwinClipboard = async (
         return p;
       }
     });
-    return resolved.every((p) => existsSync(p)) ? resolved : null;
+    return resolved.every((p) => pathOccupied(p)) ? resolved : null;
   };
   // Finder file refs: osascript POSIX paths AND the file-url paste both
   // parse ALL paths — the wider hit wins so a multi-file copy never

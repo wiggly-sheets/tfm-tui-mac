@@ -579,11 +579,13 @@ export const makeArchiveOps = (deps: ArchiveOpsDeps) => {
             attempted.add(landed);
             landed = uniqueArchiveTarget(destDir, base, ext);
             if (attempted.has(landed)) {
-              // uniqueArchiveTarget probes with existsSync, which misses a
-              // dangling symlink: retrying that candidate would spin on
-              // EEXIST forever. Walk the same (copy) numbering past every
-              // name already attempted; each EEXIST grows the set, so the
-              // loop always progresses to a fresh candidate.
+              // uniqueArchiveTarget probes with pathOccupied, but the
+              // probe-to-link race means the candidate can be occupied by
+              // the time link() retries — and the next probe can re-suggest
+              // an already-attempted name. Retrying that candidate would
+              // spin on EEXIST forever. Walk the same (copy) numbering past
+              // every name already attempted; each EEXIST grows the set, so
+              // the loop always progresses to a fresh candidate.
               for (let i = 2; ; i++) {
                 const alt = path.join(destDir, i === 2 ? `${base} (copy)${ext}` : `${base} (copy ${i - 1})${ext}`);
                 if (!attempted.has(alt)) {

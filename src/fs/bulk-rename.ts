@@ -1,15 +1,16 @@
 // --- Bulk rename planner: the type-one-name modal's pure core. The typed
 // stem is applied to every selected item, numbered in selection order, with
-// each file's own extension preserved. Pure + fs-free (exists injected).
+// each file's own extension preserved. Pure core (exists injectable; the
+// default is lstat-based pathOccupied, matching the apply gate, so a
+// dangling-symlink target reads as occupied instead of free).
 //
 // Style picks the number shape: "plain" (1), "pad" (01, width of the count)
 // or "paren" ((1)). Swaps/chains are rejected (a generated name equal to
 // another selected item's current name) so apply and undo stay single-phase
 // and the persisted undo journal replays plain rename/rename-if steps. ---
 
-import { existsSync } from "node:fs";
 import path from "node:path";
-import { sameFile as defaultSameFile, splitStemExt } from "./fsutil";
+import { pathOccupied, sameFile as defaultSameFile, splitStemExt } from "./fsutil";
 
 export type BulkRenameItem = { path: string };
 export type BulkRenamePair = { from: string; to: string };
@@ -36,7 +37,7 @@ export const planBulkRename = (
   items: BulkRenameItem[],
   stem: string,
   style: BulkRenameStyle,
-  exists: (p: string) => boolean = existsSync,
+  exists: (p: string) => boolean = pathOccupied,
   sameFile: (a: string, b: string) => boolean = defaultSameFile,
 ): BulkRenamePlan => {
   const base = stem.trim();
