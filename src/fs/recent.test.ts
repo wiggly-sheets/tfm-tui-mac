@@ -50,6 +50,7 @@ describe("readRecentXbel", () => {
   test("extracts file:// bookmarks newest-first, deduped, dropping foreign schemes", () => {
     writeXbel(`  <bookmark href="file:///a.txt" added="2026-01-01T00:00:00Z" modified="2026-01-03T00:00:00Z" visited="2026-01-01T00:00:00Z"/>
   <bookmark href="http://example.com" added="2026-01-02T00:00:00Z" modified="2026-01-04T00:00:00Z" visited="2026-01-02T00:00:00Z"/>
+  <bookmark href="https://example.com/remote.txt" added="2026-01-02T00:00:00Z" modified="2026-01-05T00:00:00Z" visited="2026-01-02T00:00:00Z"/>
   <bookmark href="file:///b%20c.txt" added="2026-01-02T00:00:00Z" modified="2026-01-02T00:00:00Z" visited="2026-01-02T00:00:00Z"/>
   <bookmark href="file:///a.txt" added="2026-01-01T00:00:00Z" modified="2026-01-01T00:00:00Z" visited="2026-01-01T00:00:00Z"/>`);
     const items = readRecentXbel("linux");

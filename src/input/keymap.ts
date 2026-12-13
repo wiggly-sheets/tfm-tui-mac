@@ -2,7 +2,8 @@
 // chain — capture > terminal > quit/restart > overlay-modals
 // (prompt/go-to-folder/bulk-rename/conflict/yes-no/rename/props, which keep
 // their keys even above an open pick) > pick > esc-menu > path-edit >
-// file menu > search > quicklook > specifics (histBack/showProps/…) >
+// file menu > search > quicklook > columns > toolbar-edit >
+// specifics (histBack/showProps/…) >
 // sidebar > extend > grid > parentDir > type-to-search > actions.
 // ALL dispatchable keys are remappable via config [keys] (see config-schema.ts):
 // the move*/openSelected/extend*/page*/first/last binds drive the grid AND
@@ -364,7 +365,8 @@ export const makeKeyRouter = (ctx: KeyRouterCtx) => {
   // --- Precedence stages below: each returns true when it consumes the event.
   // Order is load-bearing (capture > terminal > quit/restart > prompt >
   // go-to-folder > bulk-rename > conflict > yes/no > rename > props > esc-menu >
-  // path-edit > file menu > search > quicklook > sidebar > grid > actions) —
+  // path-edit > file menu > search > quicklook > columns > toolbar-edit >
+  // specifics (preGrid) > sidebar > grid > actions) —
   // do not reorder; mirrors the module header. ---
 
   // Modal layers swallow everything while open (mostly mouse-driven dialogs).

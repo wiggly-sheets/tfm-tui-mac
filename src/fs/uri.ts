@@ -43,6 +43,7 @@ export const parseIso = (s: string): number => {
 const escapesRoot = (rel: string): boolean => rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
 
 export const fileUriToPath = (uri: string, root?: string): string | null => {
+  if (!uri.startsWith("file://")) return null;
   let u = uri.slice(7);
   // file://host/path → /path (keep the slash: a host-strip that drops it turns
   // an absolute path into a cwd-relative one that ENOENTs or copies wrongly)
@@ -95,7 +96,7 @@ export const fileUriToPath = (uri: string, root?: string): string | null => {
 // deprecated alias: there is ONE decoder. This one delegates to fileUriToPath,
 // so `..` segments are rejected and an optional root bounds the result — the old
 // blind decode let a file:///../../../etc/shadow through. Non-file schemes are
-// still rejected here (fileUriToPath assumes its caller saw the file:// prefix).
+// rejected inside fileUriToPath itself, so this guard is belt-and-braces.
 export const uriToPath = (uri: string, root?: string): string | null =>
   uri.startsWith("file://") ? fileUriToPath(uri, root) : null;
 

@@ -95,6 +95,12 @@ describe("uri <-> path", () => {
 describe("fileUriToPath", () => {
   const home = os.homedir();
 
+  test("rejects non-file schemes and bare paths (caller need not pre-check)", () => {
+    expect(fileUriToPath("https://example.com/remote.txt")).toBeNull();
+    expect(fileUriToPath("smb://host/share")).toBeNull();
+    expect(fileUriToPath("/home/me/a.txt")).toBeNull();
+  });
+
   test("decodes a normal file:// URI (no root: lexical resolve only)", () => {
     expect(fileUriToPath("file:///home/me/a%20b.txt")).toBe("/home/me/a b.txt");
   });
