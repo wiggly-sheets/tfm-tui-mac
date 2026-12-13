@@ -80,17 +80,33 @@ export const wireNetwork = (deps: {
     let escalateTimer: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
     let cancelled = false;
+    // readers are assigned when the drains start (below terminate, which
+    // the drains' own prompt answers can trigger); cancelReaders is the
+    // escalation-time settle for a pipe a descendant still holds open
+    // structural reader type: the narrowed spawn subtype's reader carries
+    // a readMany the lib DOM reader type also demands — only cancel and
+    // releaseLock are used here, so name exactly those
+    let outReader: { cancel(): Promise<void>; releaseLock(): void } | undefined;
+    let errReader: { cancel(): Promise<void>; releaseLock(): void } | undefined;
+    const cancelReaders = (): void => {
+      void outReader?.cancel().catch(() => {});
+      void errReader?.cancel().catch(() => {});
+    };
     const terminate = (): void => {
       try {
         proc.kill("SIGTERM");
       } catch {}
       // a SIGTERM-immune gio (wedged GVFS/FUSE) would hold `await proc.exited`
-      // forever — escalate once to SIGKILL, cleared on exit below
+      // forever — escalate once to SIGKILL, cleared once the drains settle
+      // below. Readers cancel HERE, at SIGKILL time (the bat/plugin-install
+      // mirror), not at SIGTERM: gio gets its grace window to flush the
+      // last prompt output before the partial buf is kept as-is.
       if (escalateTimer === undefined) {
         escalateTimer = setTimeout(() => {
           try {
             proc.kill("SIGKILL");
           } catch {}
+          cancelReaders();
         }, 2000);
       }
     };
@@ -146,32 +162,72 @@ export const wireNetwork = (deps: {
       arm();
     };
 
+    // manual reader drains (mirrors fs/bat.ts, fs/search.ts,
+    // plugins/plugin-install.ts): a for-await drain cannot be cancelled,
+    // so a pipe-inheriting descendant (gvfs helper) holding a stream open
+    // after gio dies would strand the await forever — cancelling the
+    // readers at SIGKILL escalation (cancelReaders above) settles these
+    // loops with the partial text kept
+    const stdoutReader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+    outReader = stdoutReader;
+    const stderrReader = (proc.stderr as ReadableStream<Uint8Array>).getReader();
+    errReader = stderrReader;
     const stdoutDone = (async () => {
       const dec = new TextDecoder();
-      for await (const chunk of proc.stdout) {
-        buf += dec.decode(chunk as Uint8Array, { stream: true });
-        if (!interactive) continue;
+      try {
         for (;;) {
-          const p = takeGioPrompt(buf);
-          if (!p) break;
-          buf = buf.slice(p.consumed);
-          await answerPrompt(p);
-          if (cancelled) return;
+          if (cancelled) break;
+          const { done, value } = await stdoutReader.read();
+          if (done) break;
+          if (value) buf += dec.decode(value, { stream: true });
+          if (!interactive) continue;
+          for (;;) {
+            const p = takeGioPrompt(buf);
+            if (!p) break;
+            buf = buf.slice(p.consumed);
+            await answerPrompt(p);
+            if (cancelled) return;
+          }
         }
+      } catch {
+        // a cancelled reader settles the loop here: keep the partial buf
+        // drained so far instead of rejecting out of runGio
       }
     })();
     const stderrDone = (async () => {
       const dec = new TextDecoder();
-      for await (const chunk of proc.stderr) stderr += dec.decode(chunk as Uint8Array, { stream: true });
+      try {
+        for (;;) {
+          const { done, value } = await stderrReader.read();
+          if (done) break;
+          if (value) stderr += dec.decode(value, { stream: true });
+        }
+      } catch {
+        // cancelled reader: keep the partial stderr drained so far
+      }
     })();
-    const code = await proc.exited;
-    clearTimeout(timer);
-    if (escalateTimer) clearTimeout(escalateTimer);
-    await Promise.all([stdoutDone, stderrDone]);
-    if (cancelled) return { code: 130, stdout: "", stderr: "cancelled" };
-    // buf is what is left after prompt consumption: the output callers can
-    // quote when stderr is empty (netmount's lastLine fallback)
-    return { code, stdout: buf, stderr: timedOut ? stderr || "timed out" : stderr };
+    try {
+      const code = await proc.exited;
+      await Promise.all([stdoutDone, stderrDone]);
+      if (cancelled) return { code: 130, stdout: "", stderr: "cancelled" };
+      // buf is what is left after prompt consumption: the output callers can
+      // quote when stderr is empty (netmount's lastLine fallback)
+      return { code, stdout: buf, stderr: timedOut ? stderr || "timed out" : stderr };
+    } finally {
+      // both timers stay armed until the drains settle: clearing the
+      // escalate timer at proc.exited would disarm the reader cancel for
+      // the exact grandchild-holds-pipe case it exists for (gio dead,
+      // drain still open, escalation 2s out). The main timer likewise
+      // bounds a gio that exits normally while a descendant holds a pipe.
+      if (timer) clearTimeout(timer);
+      if (escalateTimer) clearTimeout(escalateTimer);
+      try {
+        outReader?.releaseLock();
+      } catch {}
+      try {
+        errReader?.releaseLock();
+      } catch {}
+    }
   };
 
   // darwin `open <uri>`: fire-and-wait exit (Finder owns auth UI from here)
