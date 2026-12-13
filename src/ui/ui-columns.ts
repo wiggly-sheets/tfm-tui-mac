@@ -117,6 +117,12 @@ export const makeColumnsModel = (opts: ColumnsModelOpts) => {
     try {
       const st = await stat(filePath);
       if (superseded()) return;
+      if (!st.isFile()) {
+        // FIFOs hang a read forever and /dev/zero-style devices never end:
+        // only a regular file may reach the unbounded read below.
+        previewText = "[Not a regular file]";
+        return;
+      }
       if (st.size > PREVIEW_MAX_BYTES) {
         previewText = `[File too large to preview: ${fmtBytes(st.size)}]`;
         return;

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Box } from "@opentui/core";
@@ -511,5 +511,40 @@ describe("columns stale async completions", () => {
     reads[0]!.resolve("content of a.txt");
     await selecting;
     expect(m.getPreview()).toEqual({ path: "/root/a.txt", text: "content of a.txt" });
+  });
+});
+
+describe("columns preview of special files", () => {
+  test("a character device (/dev/null) shows the not-a-regular-file placeholder, never a read", async () => {
+    const m = makeColumnsModel({
+      cwd: "/root",
+      showHidden: false,
+      sortBy: "name",
+      sortAsc: true,
+      listDir: async () => [{ name: "null", isDir: false, abs: "/dev/null" }],
+    });
+    await m.init();
+    await m.select(0, 0);
+    expect(m.getPreview()).toEqual({ path: "/dev/null", text: "[Not a regular file]" });
+  });
+
+  test("a symlink to a character device shows the placeholder too (stat follows links)", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tfm-columns-link-"));
+    try {
+      const link = path.join(dir, "null-link");
+      symlinkSync("/dev/null", link);
+      const m = makeColumnsModel({
+        cwd: dir,
+        showHidden: false,
+        sortBy: "name",
+        sortAsc: true,
+        listDir: async () => [{ name: "null-link", isDir: false, abs: link }],
+      });
+      await m.init();
+      await m.select(0, 0);
+      expect(m.getPreview()).toEqual({ path: link, text: "[Not a regular file]" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
