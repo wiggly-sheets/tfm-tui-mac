@@ -76,8 +76,12 @@ export const loadSystemPlaces = async (): Promise<SystemPlaces> => {
   // globals belong to it (or to the previous load if it is still running) —
   // return a copy of those instead of overwriting them with our older results
   if (gen !== loadGen) return loadedSystemPlaces();
-  sysUserDirs = dirs;
-  sysBookmarks = marks;
+  // a FAILED user-dirs read is UNKNOWN, not "no folders": keep the last
+  // list so one transient read error does not empty the Folders section
+  sysUserDirs = dirs ?? sysUserDirs;
+  // a FAILED bookmarks read is UNKNOWN, not "none saved": keep the last
+  // group so one transient read error does not blank the Bookmarks section
+  sysBookmarks = marks ?? sysBookmarks;
   // a FAILED mount probe is UNKNOWN, not "no devices": keep the last list so
   // one wedged diskutil/lsblk does not empty the Devices section
   sysMounts = mounts ?? sysMounts;
@@ -119,7 +123,7 @@ const expandXdgValue = (raw: string): string => {
   return v.replace(/^\$HOME/, home).replace(/^~/, home);
 };
 
-async function readUserDirs(): Promise<UserDir[]> {
+async function readUserDirs(): Promise<UserDir[] | null> {
   // stat gate is shared by both the XDG and the darwin fallback lists
   const out: UserDir[] = [];
   const add = (key: string, label: string, p: string): void => {
@@ -144,7 +148,11 @@ async function readUserDirs(): Promise<UserDir[]> {
       add(key, label, expandXdgValue(value));
     }
     return out.sort((a, b) => (a.key < b.key ? -1 : 1));
-  } catch {
+  } catch (err) {
+    // only ENOENT is a legitimate empty: any other read error (EACCES,
+    // EISDIR, ESTALE, EMFILE, EIO, …) is a FAILED probe — null tells the
+    // caller to keep the last-good Folders instead of blanking them
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") return null;
     // darwin has no user-dirs.dirs: fall back to the standard mac folders
     // (Movies, not Videos) so the Folders section isn't empty by default
     if (!isDarwin()) return [];
@@ -188,7 +196,7 @@ export const parseBookmarkLine = (line: string): BookmarkEntry | null => {
   return { p: "", label: label || parsed.label, remote: true, uri: parsed.uri };
 };
 
-async function readBookmarks(): Promise<BookmarkEntry[]> {
+async function readBookmarks(): Promise<BookmarkEntry[] | null> {
   try {
     const file = gtkBookmarksFile();
     const text = await readFile(file, "utf8");
@@ -198,7 +206,11 @@ async function readBookmarks(): Promise<BookmarkEntry[]> {
       if (b) out.push(b);
     }
     return out;
-  } catch {
+  } catch (err) {
+    // only ENOENT is a legitimate empty: any other read error (EACCES,
+    // EISDIR, ESTALE, EMFILE, EIO, …) is a FAILED probe — null tells the
+    // caller to keep the last-good Bookmarks instead of blanking them
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") return null;
     // darwin: Finder favorites live in an opaque sfl store (sfltool exposes
     // no plain URLs — probed), so there is nothing to import; the gtk file
     // above is the only best-effort source and it is usually absent

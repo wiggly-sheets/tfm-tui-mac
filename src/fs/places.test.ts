@@ -236,6 +236,53 @@ describe("network probe failure preservation", () => {
   });
 });
 
+describe("transient read failure preservation", () => {
+  // EISDIR (directory where the file belongs) is the deterministic non-ENOENT
+  // read error: no chmod/root dependence. A failed read is UNKNOWN, not
+  // "empty" — like mounts/network, last-good must survive; ENOENT is a
+  // legitimate empty and must still clear.
+  test("bookmarks: EISDIR keeps last-good, ENOENT clears", async () => {
+    const tmp = mkdtempAndDirs();
+    const bmFile = path.join(tmp.configHome, "gtk-3.0", "bookmarks");
+    try {
+      process.env.XDG_CONFIG_HOME = tmp.configHome;
+      await loadSystemPlaces();
+      expect(loadedSystemPlaces().bookmarks.map((b) => b.label)).toEqual(["mydocs"]);
+      rmSync(bmFile);
+      mkdirSync(bmFile);
+      await loadSystemPlaces();
+      expect(loadedSystemPlaces().bookmarks.map((b) => b.label)).toEqual(["mydocs"]);
+      rmSync(bmFile, { recursive: true, force: true });
+      await loadSystemPlaces();
+      expect(loadedSystemPlaces().bookmarks).toEqual([]);
+    } finally {
+      rmSync(tmp.root, { recursive: true, force: true });
+    }
+  });
+
+  test("user-dirs: EISDIR keeps last-good, ENOENT clears (darwin: standard fallback)", async () => {
+    const tmp = mkdtempAndDirs();
+    const dirsFile = path.join(tmp.configHome, "user-dirs.dirs");
+    try {
+      process.env.XDG_CONFIG_HOME = tmp.configHome;
+      await loadSystemPlaces();
+      expect(loadedSystemPlaces().userDirs.map((d) => d.p)).toContain(tmp.docs);
+      rmSync(dirsFile);
+      mkdirSync(dirsFile);
+      await loadSystemPlaces();
+      expect(loadedSystemPlaces().userDirs.map((d) => d.p)).toContain(tmp.docs);
+      rmSync(dirsFile, { recursive: true, force: true });
+      await loadSystemPlaces();
+      // ENOENT no longer returns the preserved list: linux clears to [],
+      // darwin substitutes its standard-folders fallback (never tmp.docs)
+      expect(loadedSystemPlaces().userDirs.some((d) => d.p === tmp.docs)).toBe(false);
+      if (process.platform !== "darwin") expect(loadedSystemPlaces().userDirs).toEqual([]);
+    } finally {
+      rmSync(tmp.root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("virtual place uris used by places", () => {
   test("recent/starred are virtual", () => {
     expect(isVirtualUri("recent://")).toBe(true);
