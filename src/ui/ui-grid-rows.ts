@@ -50,6 +50,10 @@ export const thumbStatsChanged = (prev: Entry[] | null, next: Entry[]): boolean 
     const nEligible = thumbEligible(n);
     if (nEligible !== thumbEligible(p)) return true;
     if (!nEligible) continue;
+    // a link's listing stats are lstat link-own: retargeting it changes
+    // neither size nor mtime, so an eligible link (either side) always
+    // rebuilds — the drain probe follow-stats the target afresh.
+    if (n.isLink || p.isLink) return true;
     if (p.size !== n.size || p.mtimeMs !== n.mtimeMs) return true;
   }
   return false;
