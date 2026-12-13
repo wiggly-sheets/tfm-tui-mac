@@ -50,6 +50,19 @@ export const uniqueUntitledName = (dir: string, base: string): string => {
   return n;
 };
 
+// next name after `cur` when `cur` is KNOWN occupied (an EEXIST from the
+// atomic claim proved it, whatever a stale occupancy check said): bump the
+// trailing counter past it, then skip any honestly-occupied names
+const nextUntitledName = (dir: string, cur: string): string => {
+  const { stem, ext } = splitStemExt(cur);
+  const m = /^(.*) (\d+)$/.exec(stem);
+  const baseStem = m?.[1] ?? stem;
+  let i = m?.[2] ? Number(m[2]) + 1 : 2;
+  let n = `${baseStem} ${i}${ext}`;
+  while (pathOccupied(path.join(dir, n))) n = `${baseStem} ${++i}${ext}`;
+  return n;
+};
+
 export const tileLabelFor = (name: string, maxW: number): string =>
   name.length > maxW - 2 ? fit(name, maxW - 4) : name;
 
@@ -253,12 +266,28 @@ export const makeRename = (ctx: RenameCtx) => {
       ctx.notify("Can't create here", "create", "error");
       return;
     }
-    const name = uniqueUntitledName(ctx.cwd(), kind === "folder" ? "Untitled folder" : "Untitled.txt");
-    const target = path.join(ctx.cwd(), name);
-    const made = kind === "folder" ? mkdir(target, { recursive: true }) : writeFile(target, "");
-    void made
-      .then(() => ctx.renderGrid())
-      .then(() => {
+    // claim the name atomically, like landCreate below: "wx"/bare mkdir fail
+    // EEXIST on a raced occupant instead of truncating/succeeding silently,
+    // and the retry steps to the next Untitled name (bounded like landCreate)
+    const claim = async (): Promise<string> => {
+      const dir = ctx.cwd();
+      let name = uniqueUntitledName(dir, kind === "folder" ? "Untitled folder" : "Untitled.txt");
+      for (let i = 0; i < 10; i++) {
+        const target = path.join(dir, name);
+        try {
+          if (kind === "folder") await mkdir(target);
+          else await writeFile(target, "", { flag: "wx" });
+          return target;
+        } catch (err) {
+          if (errCode(err) !== "EEXIST") throw err;
+          name = nextUntitledName(dir, name);
+        }
+      }
+      throw new Error(`already exists: ${name}`);
+    };
+    void claim()
+      .then(async (target) => {
+        await ctx.renderGrid();
         const idx = ctx.focusKeys().indexOf(target);
         if (idx >= 0) ctx.selectTileAt(idx);
         startInlineRename(target, kind);

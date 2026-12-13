@@ -1,10 +1,20 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Box, Text } from "@opentui/core";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 import { makeRename, tileLabelFor, uniqueUntitledName, type RenameCtx } from "./ui-rename";
+import * as fsutil from "../fs/fsutil";
 
 // mkdtemp only creates the last segment — the parent must be a dir that
 // exists everywhere (CI runners choke on a hardcoded /tmp/opencode)
@@ -237,6 +247,138 @@ describe("makeRename (renderer)", () => {
     expect(pointers).toEqual(["text"]);
     rename.finishInlineRename(false);
     expect(pointers).toEqual(["text", "default"]);
+  });
+});
+
+describe("makeRename inline-create claim race", () => {
+  let t: TestRendererSetup;
+  let cwdDir: string;
+  let calls: string[];
+  let ctx: RenameCtx;
+  let rename: ReturnType<typeof makeRename>;
+  let rowSeq = 0;
+  const realOccupied = fsutil.pathOccupied;
+
+  const mountRow = async (key: string): Promise<void> => {
+    if (ctx.tileRefs.has(key)) return;
+    const id = `tfm-race-tile-${rowSeq++}`;
+    const labelId = `${id}-label`;
+    const row = Box({
+      id,
+      width: 70,
+      height: 2,
+      flexDirection: "row",
+      alignItems: "center",
+      columnGap: 1,
+      paddingLeft: 1,
+    });
+    row.add(Box({ id: `${id}-icon`, width: 3, height: 1 }));
+    row.add(Text({ id: labelId, content: path.basename(key) }));
+    row.add(Box({ flexGrow: 1 }));
+    t.renderer.root.add(row);
+    ctx.tileRefs.set(key, { tileId: id, labelId, baseFg: "#fff" });
+    await t.renderOnce();
+  };
+
+  const waitFor = async (cond: () => boolean, what: string): Promise<void> => {
+    const deadline = Date.now() + 3000;
+    while (!cond() && Date.now() < deadline) await Bun.sleep(5);
+    if (!cond()) throw new Error(`timeout waiting for ${what}`);
+  };
+
+  beforeAll(async () => {
+    t = await createTestRenderer({ width: 80, height: 12 });
+    cwdDir = mkdtempSync(path.join(os.tmpdir(), "tfm-rename-race-"));
+    calls = [];
+    ctx = {
+      prefix: () => "tfm-",
+      renderer: () => t.renderer,
+      byId: (id) => t.renderer.root.findDescendantById(id),
+      colors: () => defaultTheme,
+      tileW: () => 20,
+      tileRefs: new Map(),
+      stripSelectable: () => {},
+      renderAll: () => calls.push("renderAll"),
+      renderGrid: () => {
+        calls.push("renderGrid");
+        return (async () => {
+          for (const name of readdirSync(cwdDir).sort()) await mountRow(path.join(cwdDir, name));
+        })();
+      },
+      performRename: (p, name) => {
+        calls.push(`rename:${path.basename(p)}->${name}`);
+        return Promise.resolve();
+      },
+      pushUndoBatch: (label) => calls.push(`undo:${label}`),
+      notify: (msg, title, level) => calls.push(`notify:${title}:${level}:${msg}`),
+      isVirtualCwd: () => false,
+      inTrashView: () => false,
+      cwd: () => cwdDir,
+      focusKeys: () =>
+        readdirSync(cwdDir)
+          .sort()
+          .map((n) => path.join(cwdDir, n)),
+      selectTileAt: () => true,
+      setPointer: () => {},
+    };
+    rename = makeRename(ctx);
+  });
+
+  afterAll(() => {
+    rmSync(cwdDir, { recursive: true, force: true });
+    t.renderer.destroy();
+  });
+
+  // stale occupancy check: the first probe of `raced` lies (name looks free),
+  // later probes are honest — the deterministic stand-in for a racer who
+  // claims the name between the check and the write
+  const lieOnce = (raced: string) => {
+    let lied = false;
+    return spyOn(fsutil, "pathOccupied").mockImplementation((p: string) => {
+      if (!lied && p === raced) {
+        lied = true;
+        return false;
+      }
+      return realOccupied(p);
+    });
+  };
+
+  test("file create raced on Untitled.txt keeps the occupant and lands at Untitled 2.txt", async () => {
+    calls.length = 0;
+    const raced = path.join(cwdDir, "Untitled.txt");
+    writeFileSync(raced, "keep-me");
+    const spy = lieOnce(raced);
+    try {
+      rename.startInlineCreate("file");
+      await waitFor(() => rename.isRenaming(), "rename editor opens");
+      const editing = rename.renameEditKey()!;
+      expect(readFileSync(raced, "utf8")).toBe("keep-me");
+      expect(path.basename(editing)).toBe("Untitled 2.txt");
+      expect(existsSync(path.join(cwdDir, "Untitled 2.txt"))).toBe(true);
+    } finally {
+      spy.mockRestore();
+      rename.finishInlineRename(false);
+    }
+  });
+
+  test("folder create raced + cancelled leaves the raced occupant's contents intact", async () => {
+    calls.length = 0;
+    const raced = path.join(cwdDir, "Untitled folder");
+    mkdirSync(raced, { recursive: true });
+    writeFileSync(path.join(raced, "sentinel.txt"), "keep-me");
+    const spy = lieOnce(raced);
+    try {
+      rename.startInlineCreate("folder");
+      await waitFor(() => rename.isRenaming(), "rename editor opens");
+      const editing = rename.renameEditKey()!;
+      rename.finishInlineRename(false);
+      await waitFor(() => !existsSync(editing), "placeholder removed");
+      expect(readFileSync(path.join(raced, "sentinel.txt"), "utf8")).toBe("keep-me");
+      expect(path.basename(editing)).toBe("Untitled folder 2");
+    } finally {
+      spy.mockRestore();
+      rename.finishInlineRename(false);
+    }
   });
 });
 
