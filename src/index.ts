@@ -12,7 +12,7 @@
 
 import pkg from "../package.json";
 import path from "node:path";
-import { statSync, type Stats } from "node:fs";
+import { lstatSync, statSync, type Stats } from "node:fs";
 import { parseArgs, usageText } from "./app/cli";
 // type-only: erased at load, so it does not pull the graph into --version
 import type { MouseResizeWiring } from "./wiring/mouse-resize";
@@ -81,22 +81,32 @@ if (target === "") fail("tfm: empty path");
 if (target) {
   const abs = path.resolve(target);
   let st: Stats | null = null;
+  // statSync follows links, so a dangling symlink fails ENOENT even though
+  // the link itself sits in its parent: lstat rescues it, and the file
+  // branch below opens the parent and selects the link like any launch file.
+  let danglingLink = false;
   try {
     st = statSync(abs);
-  } catch {}
-  if (st === null) {
+  } catch (err) {
+    if ((err as { code?: unknown })?.code === "ENOENT") {
+      try {
+        danglingLink = lstatSync(abs).isSymbolicLink();
+      } catch {}
+    }
+  }
+  if (st === null && !danglingLink) {
     console.error(`tfm: ${target}: no such file or directory`);
     process.exit(1);
   }
   const why = (err: unknown): string => `tfm: ${target}: ${err instanceof Error ? err.message : String(err)}`;
-  if (st.isDirectory()) {
+  if (st?.isDirectory()) {
     try {
       process.chdir(abs);
     } catch (err) {
       fail(why(err));
     }
     explicitPath = true;
-  } else if (st.isFile()) {
+  } else if (st?.isFile() || danglingLink) {
     try {
       process.chdir(path.dirname(abs));
     } catch (err) {

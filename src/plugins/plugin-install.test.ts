@@ -8,6 +8,9 @@ import {
   rmSync,
   writeFileSync,
   chmodSync,
+  lstatSync,
+  readlinkSync,
+  symlinkSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -174,6 +177,27 @@ describe("installPlugin", () => {
       expect(calls[0]!.args).toContain("--branch");
       expect(calls[0]!.args).toContain("dev");
       await expect(installPlugin({ dir, raw: "https://github.com/u/r", exec })).rejects.toThrow("already installed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a dangling symlink at dest refuses as already installed and is left intact", async () => {
+    const dir = mkDir();
+    try {
+      const target = path.join(dir, "no-such-target");
+      const dest = path.join(dir, "cool");
+      symlinkSync(target, dest);
+      const { exec } = fakeCloneWith((cloneDest) => {
+        mkdirSync(cloneDest, { recursive: true });
+        writeFileSync(path.join(cloneDest, "cool.ts"), "export default {};\n");
+      });
+      await expect(installPlugin({ dir, raw: "https://github.com/u/cool", exec })).rejects.toThrow("already installed");
+      // the occupant link survives: the guard fires before the copy/catch
+      // cleanup, so nothing writes through it or rmrf's it away
+      expect(lstatSync(dest).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(dest)).toBe(target);
+      expect(existsSync(target)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

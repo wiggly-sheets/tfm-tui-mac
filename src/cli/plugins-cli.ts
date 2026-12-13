@@ -3,7 +3,8 @@
 // drift. Pure arg dispatch (parsePluginsArgs) is separated from the fs/git
 // side so dispatch is unit-testable without touching the disk. ---
 
-import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { pathOccupied } from "../fs/fsutil";
 import { errMessage } from "../lib/uiutil";
 import path from "node:path";
 import {
@@ -231,7 +232,7 @@ export const runPluginsCli = async (args: string[], deps: PluginsCliDeps = {}): 
         }
         const folder = path.join(dir, name);
         const file = path.join(folder, `${name}.ts`);
-        if (existsSync(file)) {
+        if (pathOccupied(file)) {
           err(`tfm: ${file} already exists`);
           return 1;
         }

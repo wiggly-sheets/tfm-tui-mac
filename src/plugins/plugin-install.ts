@@ -9,6 +9,7 @@
 // leaf with the loader), .tmp staging dirs are dot-prefixed so the rescan
 // skips them. ---
 
+import { pathOccupied } from "../fs/fsutil";
 import { errMessage } from "../lib/uiutil";
 import {
   cpSync,
@@ -257,7 +258,7 @@ export const installPlugin = async (opts: {
     const finalName = main.includes("/") ? path.basename(path.dirname(main)) : path.basename(main, ".ts");
     if (!PLUGIN_NAME_RE.test(finalName)) throw new Error(`unsafe plugin name: ${JSON.stringify(finalName)}`);
     const dest = path.join(dir, finalName);
-    if (existsSync(dest)) throw new Error(`"${finalName}" already installed (remove it first)`);
+    if (pathOccupied(dest)) throw new Error(`"${finalName}" already installed (remove it first)`);
     try {
       cpSync(srcFolder, dest, { recursive: true });
       writeFileSync(

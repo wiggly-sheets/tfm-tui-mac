@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parsePluginsArgs, runPluginsCli } from "./plugins-cli";
@@ -51,6 +51,21 @@ describe("tfm plugins CLI", () => {
       const errs: string[] = [];
       expect(await runPluginsCli(["new", "cool"], { dir, out: () => {}, err: (s) => errs.push(s) })).toBe(1);
       expect(errs.join("")).toContain("already exists");
+    });
+
+    test("new refuses a dangling symlink at the scaffold file without writing through it", async () => {
+      const dir = tmp();
+      const folder = path.join(dir, "cool");
+      mkdirSync(folder, { recursive: true });
+      const victim = path.join(dir, "victim.ts");
+      symlinkSync(victim, path.join(folder, "cool.ts"));
+      const errs: string[] = [];
+      const code = await runPluginsCli(["new", "cool"], { dir, out: () => {}, err: (s) => errs.push(s) });
+      expect(code).toBe(1);
+      expect(errs.join("")).toContain("already exists");
+      // writeFileSync follows links: the guard is what keeps the scaffold
+      // inside the plugin folder, and lstat occupancy sees the dangling link
+      expect(existsSync(victim)).toBe(false);
     });
 
     test("new rejects an unsafe name", async () => {

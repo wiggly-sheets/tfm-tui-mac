@@ -10,7 +10,7 @@
 // AGENTS.md), but here the test bounds the wait itself. ---
 
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -263,6 +263,80 @@ describe("index.ts bad PATH", () => {
       expect(out).not.toContain("\x1b[?1049");
     },
     15000,
+  );
+});
+
+describe("index.ts dangling symlink PATH", () => {
+  test(
+    "a dangling symlink launch arg boots its parent instead of hard-failing",
+    async () => {
+      const launchDir = path.join(TMP, "dangle-launch");
+      mkdirSync(launchDir, { recursive: true });
+      const link = path.join(launchDir, "broken.txt");
+      symlinkSync(path.join(launchDir, "no-such-target"), link);
+      const configPath = path.join(TMP, "config-dangle.toml");
+      writeFileSync(configPath, "# smoke: dangling launch arg\n");
+      const proc = Bun.spawn(["bun", "src/index.ts", link], {
+        cwd: path.resolve(import.meta.dir, ".."),
+        env: {
+          ...process.env,
+          TFM_CONFIG: configPath,
+          XDG_DATA_HOME: path.join(TMP, "dangle-data"),
+          XDG_CACHE_HOME: path.join(TMP, "dangle-cache"),
+          TFM_DEBUG_LOG: path.join(TMP, "debug-dangle.log"),
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      let out = "";
+      let err = "";
+      const decoder = new TextDecoder();
+      const drain = async (stream: ReadableStream<Uint8Array> | null, append: (s: string) => void): Promise<void> => {
+        if (!stream) return;
+        const reader = stream.getReader();
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            append(decoder.decode(value, { stream: true }));
+          }
+        } catch {
+        } finally {
+          reader.releaseLock();
+        }
+      };
+      const outDone = drain(proc.stdout as ReadableStream<Uint8Array> | null, (s) => {
+        out += s;
+      });
+      const errDone = drain(proc.stderr as ReadableStream<Uint8Array> | null, (s) => {
+        err += s;
+      });
+      const ENTER = "\x1b[?1049h";
+      const LEAVE = "\x1b[?1049l";
+      const poll = async (ready: () => boolean, budgetMs: number): Promise<void> => {
+        const start = Date.now();
+        while (!ready() && proc.exitCode === null && Date.now() - start < budgetMs) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+      };
+      // statSync follows the link and fails ENOENT; the lstat rescue must
+      // boot the parent (ENTER frame) instead of the exit-1 hard fail
+      await poll(() => out.includes(ENTER), 30000);
+      expect(err).not.toContain("no such file or directory");
+      expect(out).toContain(ENTER);
+      try {
+        proc.kill("SIGTERM");
+      } catch {}
+      await poll(() => out.includes(LEAVE), 5000);
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+      await proc.exited;
+      await Promise.all([outDone, errDone]);
+      expect(out).toContain(LEAVE);
+      expect(err).not.toContain("[tfm] crash");
+    },
+    BOOT_BUDGET_MS,
   );
 });
 
