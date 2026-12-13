@@ -367,6 +367,65 @@ describe("single-file properties", () => {
     await t.renderOnce();
   });
 
+  test("symlink to file: perms editor shows TARGET mode, chmod lands on target", async () => {
+    const target = path.join(sandbox, "perm-link-target.txt");
+    writeFileSync(target, "x");
+    chmodSync(target, 0o600);
+    const link = path.join(sandbox, "perm-link.txt");
+    try {
+      symlinkSync(target, link);
+    } catch {
+      return;
+    }
+    props.openProperties(link);
+    await t.renderOnce();
+    // the link's own mode is 0777; the editor must show the target's 0600
+    expect(text("tfm-props-perm-owner-words")).toBe("read, write");
+    expect(text("tfm-props-perm-group-words")).toBe("no access");
+    expect(text("tfm-props-perm-others-words")).toBe("no access");
+    expect(byId("tfm-props-exec")).toBeFalsy(); // link exec bits must not trigger it
+    contextMenus.length = 0;
+    down("tfm-props-perm-group");
+    contextMenus[0]!.entries.find((e) => e.label!.includes("read & write"))!.action();
+    await settle(() => (lstatSync(target).mode & 0o777) === 0o660);
+    await settle(() => text("tfm-props-perm-group-words") === "read, write");
+    props.closeProps();
+    await t.renderOnce();
+  });
+
+  test("dangling symlink: properties opens with no perms editor", async () => {
+    const link = path.join(sandbox, "perm-dangling.txt");
+    try {
+      symlinkSync(path.join(sandbox, "no-such-perm-target"), link);
+    } catch {
+      return;
+    }
+    props.openProperties(link);
+    await t.renderOnce();
+    expect(props.isOpen()).toBe(true);
+    expect(byId("tfm-props-perm-owner")).toBeFalsy();
+    expect(byId("tfm-props-exec")).toBeFalsy();
+    props.closeProps();
+    await t.renderOnce();
+  });
+
+  test("symlink to directory: perm words say enter (follow isDir), not run", async () => {
+    const dtarget = path.join(sandbox, "perm-link-dir");
+    mkdirSync(dtarget, { recursive: true });
+    chmodSync(dtarget, 0o755);
+    const link = path.join(sandbox, "perm-link-dir-link");
+    try {
+      symlinkSync(dtarget, link);
+    } catch {
+      return;
+    }
+    props.openProperties(link);
+    await t.renderOnce();
+    expect(text("tfm-props-perm-owner-words")).toBe("read, write, enter");
+    props.closeProps();
+    await t.renderOnce();
+  });
+
   test("starring toggles the registry (sandboxed $XDG_STATE_HOME)", async () => {
     props.openProperties(fileA);
     await t.renderOnce();

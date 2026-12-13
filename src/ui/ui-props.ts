@@ -1,5 +1,5 @@
 import { Box, type MouseEvent, Text } from "@opentui/core";
-import type { Stats } from "node:fs";
+import { statSync, type Stats } from "node:fs";
 import path from "node:path";
 import { applySurface, btnSurface, dividerRow, fit, slotBg, type UiStyle } from "./style";
 import type { Theme } from "../config/config";
@@ -416,31 +416,46 @@ export const makeProps = (ctx: PropsCtx) => {
 
     // --- nautilus-style permissions editor: widget + state live in
     // ./ui-props-perms (perm-class menu, exec checkbox, chmod plumbing) ---
+    // chmod follows symlinks (its refresh statSync does too), so the editor
+    // state must come from the FOLLOW stat for a resolvable link -- a link's
+    // own 0777 mode would paint rw/run for every class and fake an exec bit.
+    // A dangling link has no chmodable target (chmod would ENOENT): no editor.
+    let permSt: Stats | null = st;
+    let permIsDir = isDirTarget;
+    if (st.isSymbolicLink()) {
+      try {
+        permSt = statSync(targetPath);
+        permIsDir = permSt.isDirectory();
+      } catch {
+        permSt = null;
+      }
+    }
     const permsGen = currentGen();
-    mountPermsEditor(
-      {
-        byId: ctx.byId,
-        setTextOnId: ctx.setTextOnId,
-        setOnId: ctx.setOnId,
-        openContextMenu: ctx.openContextMenu,
-        closeFileMenu: ctx.closeFileMenu,
-        notify: ctx.notify,
-        uiStyle: ctx.uiStyle,
-        colors: () => colors,
-        makeIconSlot: ctx.makeIconSlot,
-        setPointer: ctx.setPointer,
-      },
-      {
-        panel,
-        targetPath,
-        st,
-        isDirTarget,
-        row,
-        // generation guard for the chmod settle (same pattern as the walks)
-        isCurrent: () => isCurrent(permsGen),
-        chmodFn: ctx.chmodFn,
-      },
-    );
+    if (permSt)
+      mountPermsEditor(
+        {
+          byId: ctx.byId,
+          setTextOnId: ctx.setTextOnId,
+          setOnId: ctx.setOnId,
+          openContextMenu: ctx.openContextMenu,
+          closeFileMenu: ctx.closeFileMenu,
+          notify: ctx.notify,
+          uiStyle: ctx.uiStyle,
+          colors: () => colors,
+          makeIconSlot: ctx.makeIconSlot,
+          setPointer: ctx.setPointer,
+        },
+        {
+          panel,
+          targetPath,
+          st: permSt,
+          isDirTarget: permIsDir,
+          row,
+          // generation guard for the chmod settle (same pattern as the walks)
+          isCurrent: () => isCurrent(permsGen),
+          chmodFn: ctx.chmodFn,
+        },
+      );
     // Finder tags (macOS only — the helper no-ops elsewhere)
     mountTagsSection(
       {
