@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- Optional `bat` rendering for text previews, toggled by `[ui] bat-preview`.
+
+### Fixed
+
+- Dangling symlinks are treated as occupied across rename, transfer, trash, journal and archive flows.
+- Cancelled or timed-out operations abort their child readers instead of spinning at EOF.
+- Partial writes (tags, config, bookmarks, starred) report failures and roll back cleanly.
+- Preview, permissions and thumbnails re-check disk truth and reject non-regular files.
+- Network mounts and system places preserve their last-good state on failed probes.
+
 ## [1.1.1] - 2026-11-23
 
 ### Changed
