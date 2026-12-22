@@ -8,6 +8,7 @@ import type { Theme } from "../config/config";
 import { idName, permWords } from "../fs/propsinfo";
 import { fsErrText } from "../fs/fsutil";
 import type { ListEntry } from "./ui-menu";
+import type { FloatOpenOpts } from "./floats";
 import type { NotifyLevel } from "../lib/notify-level";
 import type { MaybeNode, NodeLike } from "../lib/node-like";
 import type { PointerStyle } from "../lib/pointer";
@@ -24,7 +25,9 @@ type PermsCtx = {
   byId(id: string): MaybeNode;
   setTextOnId(nodeId: string, s: string): void;
   setOnId(id: string, fn: (n: NodeLike) => void): void;
-  openContextMenu(x: number, y: number, title: string, entries: ListEntry[]): void;
+  // the perm-class popup is a NESTED popup: it lives inside the properties
+  // dialog, so the dialog stays open underneath it (keepModalBelow)
+  openContextMenu(x: number, y: number, title: string, entries: ListEntry[], opts?: FloatOpenOpts): void;
   closeFileMenu(): void;
   notify(msg: string, title?: string, level?: NotifyLevel): void;
   uiStyle(): UiStyle;
@@ -111,7 +114,9 @@ export const mountPermsEditor = (ctx: PermsCtx, deps: PermsDeps): void => {
         flexDirection: "row",
         paddingLeft: 1,
         ...rowSurface(ctx.uiStyle(), colors, "rest"),
-        onMouseDown: (ev: MouseEvent) => ctx.openContextMenu(ev.x, ev.y, "", permClassMenu(shift)),
+        // nested popup: the dialog stays open underneath it
+        onMouseDown: (ev: MouseEvent) =>
+          ctx.openContextMenu(ev.x, ev.y, "", permClassMenu(shift), { keepModalBelow: true }),
         ...hoverEvents(
           (on) =>
             ctx.setOnId(rowId, (n) =>

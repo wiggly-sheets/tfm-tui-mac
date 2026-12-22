@@ -85,6 +85,16 @@ const FORMATS: FormatDef[] = [
     js: false,
   },
   {
+    fmt: "rar",
+    ext: ".rar",
+    suffixes: [".rar"],
+    hint: "7z",
+    kind: "7z",
+    filter: [],
+    need: ["7z", "7za", "7zr", "7zz"],
+    js: false,
+  },
+  {
     fmt: "tar",
     ext: ".tar",
     suffixes: [".tar"],
@@ -357,8 +367,12 @@ export const selectArchiveLane = (
 
 export const availableCompressionFormats = (which: WhichFn = Bun.which): CompressionFormat[] =>
   // tar/tar.gz/zip always show: the js fallback covers a tool-less machine
-  // (7z and exotic tar filters still need their binaries and hide without)
-  FORMATS.filter((d) => selectArchiveLane(d.fmt, "create", which) !== "unavailable").map((d) => d.fmt);
+  // (7z and exotic tar filters still need their binaries and hide without).
+  // rar is read-only (7z cannot create it) so it never appears as a target.
+  FORMATS.filter(
+    (d): d is FormatDef & { fmt: CompressionFormat } =>
+      d.fmt !== "rar" && selectArchiveLane(d.fmt, "create", which) !== "unavailable",
+  ).map((d) => d.fmt);
 
 export const canExtract = (file: string, which: WhichFn = Bun.which, platform: string = process.platform): boolean => {
   const fmt = detectArchiveFormat(file);

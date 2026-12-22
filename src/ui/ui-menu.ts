@@ -2,7 +2,7 @@ import { Box, type MouseEvent, Text } from "@opentui/core";
 import { dividerRow, floatSurface, type UiStyle } from "./style";
 import type { Theme } from "../config/config";
 import { advanceCursor, destroyChildren } from "../lib/uiutil";
-import { FLOAT_Z, type Floats } from "./floats";
+import { FLOAT_Z, type FloatOpenOpts, type Floats } from "./floats";
 import { makeFloatPanel } from "./float-panel";
 import type { MaybeNode } from "../lib/node-like";
 import type { PointerStyle } from "../lib/pointer";
@@ -307,8 +307,8 @@ export const makeMenu = (ctx: MenuCtx) => {
 
   // small unscoped box spawned at the cursor — no scrim. panel.open replaces
   // any open popup (the factory teardown removes the old-node first)
-  const openContextMenu = (x: number, y: number, _title: string, entries: ListEntry[]): void => {
-    panel.open({ x, y, entries });
+  const openContextMenu = (x: number, y: number, _title: string, entries: ListEntry[], opts?: FloatOpenOpts): void => {
+    panel.open({ x, y, entries }, opts);
   };
 
   // fileMenuState() returns the LIVE mutable state object — ./keymap's

@@ -613,12 +613,16 @@ export const makePreview = (ctx: PreviewCtx) => {
       if (gen !== s.gen || text === null) return;
       // every text body rides inside a line-number gutter (a
       // TextBufferRenderable, i.e. LineInfoProvider — the gutter counts
-      // VIRTUAL lines, so it stays aligned in every wrap mode). Gutter is
-      // ~4 cells (minWidth 3 + padding 1), so the body narrows to stay
-      // inside the pane. Files without a tree-sitter filetype get the same
-      // treatment: CodeRenderable renders an unknown/missing filetype as
-      // unstyled theme-colored text — plain code, not prose.
-      const gutterW = 4;
+      // VIRTUAL lines, so it stays aligned in every wrap mode). Files
+      // without a tree-sitter filetype get the same treatment: CodeRenderable
+      // renders an unknown/missing filetype as unstyled theme-colored text —
+      // plain code, not prose.
+      // The gutter's own width measure is max(3, digits + 1 padding + 1 left
+      // pad), so the body narrows by that much. A padded short file numbers
+      // up to bodyH rows, so that is the digit count to reserve; a taller
+      // file numbers its own lines instead.
+      const sourceLines = text.split("\n").length;
+      const gutterW = Math.max(3, String(Math.max(sourceLines, bodyH)).length + 2);
       const filetype = PREVIEW_FT_BY_EXT[ext];
       const scroller = new ScrollBoxRenderable(ctx.renderer, {
         width: bodyW,
@@ -642,6 +646,17 @@ export const makePreview = (ctx: PreviewCtx) => {
         selectable: false,
         wrapMode: wrap,
       });
+      // Blank lines appended AFTER construction so the line-number gutter runs
+      // to the bottom of the viewport instead of stopping at the last real
+      // line. The gutter measures to the target's virtual line count (a fixed
+      // measure func — it cannot stretch to the parent), so the body must own
+      // that many rows. Counted on the MEASURED row count, not the source
+      // lines: wrapped lines already fill rows, and padding by logical lines
+      // would push a wrapping short file past the viewport (a blank scrollable
+      // tail). Each appended "\n" adds exactly one single-row line. Files at
+      // least as tall as the body are left alone; markdown has no gutter.
+      const pad = bodyH - body.virtualLineCount;
+      if (pad > 0) body.content = text + "\n".repeat(pad);
       const gutter = new LineNumberRenderable(ctx.renderer, {
         id: `tfm-preview-code-${previewCodeSeq++}`,
         target: body,

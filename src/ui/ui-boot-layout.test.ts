@@ -134,6 +134,12 @@ describe("sidebar title block", () => {
     expect(node("tfm-title-font").text).toBe("Files");
     expect(node("tfm-title-font").color).toBe(theme.white);
     expect(node("tfm-title-sub").visible).toBe(false);
+    expect(node("tfm-title-box").height).toBe(4);
+  });
+
+  test("tfm mode keeps the 5-row title box", async () => {
+    await mountTitle("tfm");
+    expect(node("tfm-title-box").height).toBe(5);
   });
 
   test("none mode hides the block but keeps it in the layout", async () => {

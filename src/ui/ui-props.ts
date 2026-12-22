@@ -13,7 +13,7 @@ import { isBookmarked, loadedSystemPlaces, loadSystemPlaces, setBookmarked, type
 import { adoptExternalStar, isPathStarred, lstatPath, setStarred, starExec, type StarExec } from "../fs/starred";
 import { tildePath } from "../lib/uiutil";
 import type { ListEntry } from "./ui-menu";
-import { FLOAT_Z, type Floats } from "./floats";
+import { FLOAT_Z, type FloatOpenOpts, type Floats } from "./floats";
 import { makeFloatPanel } from "./float-panel";
 import { hoverEvents, IconStateIdx, toggleIconState } from "./ui-slots";
 import { mountPermsEditor } from "./ui-props-perms";
@@ -60,7 +60,9 @@ type PropsCtx = {
   nextIconId(): string;
   escHintBtn(id: string, onClose: () => void): SlotElement;
   closeFileMenu(): void;
-  openContextMenu(x: number, y: number, title: string, entries: ListEntry[]): void;
+  // the permission-menu popup INSIDE this dialog — the wiring opens it as a
+  // nested popup (the dialog stays open underneath it)
+  openContextMenu(x: number, y: number, title: string, entries: ListEntry[], opts?: FloatOpenOpts): void;
   floats: Floats;
   // Optional snapshot from a just-finished loadSystemPlaces() (see ui-chrome)
   renderAll(sys?: SystemPlaces): void;

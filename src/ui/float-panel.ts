@@ -12,7 +12,7 @@
 import { applySurface, floatSurface } from "./style";
 import type { Theme } from "../config/config";
 import type { UiStyle } from "../config/config-schema";
-import type { Floats, FloatKind } from "./floats";
+import type { Floats, FloatKind, FloatOpenOpts } from "./floats";
 import type { MaybeNode } from "../lib/node-like";
 import type { PointerStyle } from "../lib/pointer";
 
@@ -46,7 +46,7 @@ export type FloatPanelOpts<P, T> = {
 };
 
 export type FloatPanel<P, T> = {
-  open(payload: P): T | undefined;
+  open(payload: P, openOpts?: FloatOpenOpts): T | undefined;
   close(): void;
   isOpen(): boolean;
   /** theme-switch repaint: panel surface first, then the caller's own bits */
@@ -86,13 +86,13 @@ export const makeFloatPanel = <P = void, T = unknown>(
     deps.floats.close(opts.kind);
   };
 
-  const open = (payload: P): T | undefined => {
+  const open = (payload: P, openOpts?: FloatOpenOpts): T | undefined => {
     // a second open must not stack scrims: floats holds ONE entry per kind
     if (opened) {
       if (opts.reopens === "ignore") return mounted;
       close();
     }
-    deps.floats.open(opts.kind, rawClose);
+    deps.floats.open(opts.kind, rawClose, openOpts);
     opened = true;
     if (opts.pointer) deps.setPointer(opts.pointer);
     try {

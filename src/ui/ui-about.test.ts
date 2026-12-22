@@ -76,6 +76,7 @@ describe("about panel rendering", () => {
   const details: string[] = [];
   const logoReqs: Array<{ name: string; heightCells: number; faithful: boolean }> = [];
   let backed = 0;
+  let updateClicks = 0;
   let detail: AboutDeps["detail"] = null;
   let openPanelSeq = 0;
 
@@ -104,6 +105,9 @@ describe("about panel rendering", () => {
         };
       }) as never,
       onOpenUrl: (url: string) => void opened.push(url),
+      updateValue: () => "check for updates",
+      updateActionable: () => true,
+      onCheckUpdates: () => void updateClicks++,
       detail,
       onOpenDetail: (key: string) => void details.push(key),
       onBack: () => void backed++,
@@ -142,6 +146,7 @@ describe("about panel rendering", () => {
     opened.length = 0;
     details.length = 0;
     backed = 0;
+    updateClicks = 0;
     pointers.length = 0;
   };
 
@@ -230,6 +235,15 @@ describe("about panel rendering", () => {
     fire("tfm-about-row-credits", "down");
     expect(details).toEqual(["credits"]);
     expect(opened).toEqual([]);
+    await closePanel(id);
+  });
+
+  test("the Update row clicks through to the update check", async () => {
+    const id = await openMain();
+    reset();
+    expect(t.captureCharFrame()).toContain("Update");
+    fire("tfm-about-row-update", "down");
+    expect(updateClicks).toBe(1);
     await closePanel(id);
   });
 

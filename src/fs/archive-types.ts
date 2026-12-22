@@ -18,9 +18,11 @@ export type ArchiveFormat =
   | "tar.lzo"
   | "tar.Z"
   | "zip"
-  | "7z";
-// every format we can create we can also list/extract
-export type CompressionFormat = ArchiveFormat;
+  | "7z"
+  | "rar";
+// formats we can create (a subset: rar is read-only — 7z can extract it but
+// cannot create it)
+export type CompressionFormat = Exclude<ArchiveFormat, "rar">;
 export type ToolSpec = { tool: string; args: string[] };
 // `bytes` is set only for a raw run (opts.maxBytes): one member's content
 // streamed out of the container for the preview pane (text capture would

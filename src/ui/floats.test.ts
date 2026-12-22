@@ -12,7 +12,7 @@ describe("floats policy", () => {
     const f = makeFloats();
     const { closed, closer } = makeTracked();
     f.open("props", closer("props"));
-    f.open("filemenu", closer("perm-menu")); // popup inside props
+    f.open("filemenu", closer("perm-menu"), { keepModalBelow: true }); // popup inside props
     expect(f.depth()).toBe(2);
     f.open("conflict", closer("conflict"));
     // both dismissed top-down, conflict is the only layer left
@@ -23,12 +23,12 @@ describe("floats policy", () => {
     expect(f.isOpen("filemenu")).toBe(false);
   });
 
-  test("opening the popup keeps the modal below and replaces an existing popup", () => {
+  test("opening a nested popup keeps the modal below and replaces an existing popup", () => {
     const f = makeFloats();
     const { closed, closer } = makeTracked();
     f.open("props", closer("props1"));
-    f.open("filemenu", closer("menu1"));
-    f.open("filemenu", closer("menu2")); // re-right-click: old popup replaced
+    f.open("filemenu", closer("menu1"), { keepModalBelow: true });
+    f.open("filemenu", closer("menu2"), { keepModalBelow: true }); // re-right-click: old popup replaced
     expect(closed).toEqual(["menu1"]);
     expect(f.depth()).toBe(2);
     expect(f.top()).toBe("filemenu");
@@ -38,11 +38,23 @@ describe("floats policy", () => {
     expect(f.top()).toBe("props");
   });
 
+  test("opening a desktop popup clears the whole desktop too", () => {
+    const f = makeFloats();
+    const { closed, closer } = makeTracked();
+    f.open("props", closer("props"));
+    // desktop context menu without keepModalBelow replaces the modal stack
+    f.open("filemenu", closer("menu"));
+    expect(closed).toEqual(["props"]);
+    expect(f.depth()).toBe(1);
+    expect(f.top()).toBe("filemenu");
+    expect(f.isOpen("props")).toBe(false);
+  });
+
   test("closing a layer takes everything opened above it with it", () => {
     const f = makeFloats();
     const { closed, closer } = makeTracked();
     f.open("props", closer("props"));
-    f.open("filemenu", closer("perm-menu"));
+    f.open("filemenu", closer("perm-menu"), { keepModalBelow: true });
     f.close("props");
     // the permission popup must not outlive its dialog (the stuck-menu leak)
     expect(closed).toEqual(["perm-menu", "props"]);
@@ -53,7 +65,7 @@ describe("floats policy", () => {
     const f = makeFloats();
     const { closed, closer } = makeTracked();
     f.open("props", closer("props"));
-    f.open("filemenu", closer("perm-menu"));
+    f.open("filemenu", closer("perm-menu"), { keepModalBelow: true });
     f.close("yesno"); // never open
     f.close("escmenu"); // never open
     expect(closed).toEqual([]);
@@ -78,7 +90,7 @@ describe("floats policy", () => {
     f.closeAll();
     const { closed, closer } = makeTracked();
     f.open("yesno", closer("yesno"));
-    f.open("filemenu", closer("menu"));
+    f.open("filemenu", closer("menu"), { keepModalBelow: true });
     f.closeAll();
     expect(closed).toEqual(["menu", "yesno"]);
     expect(f.depth()).toBe(0);
@@ -100,7 +112,7 @@ describe("floats policy", () => {
     expect(states).toEqual([]);
     f.open("props", noop); // modal up
     expect(states).toEqual([true]);
-    f.open("filemenu", noop); // popup INSIDE the modal — still modal, silent
+    f.open("filemenu", noop, { keepModalBelow: true }); // popup INSIDE the modal — still modal, silent
     expect(states).toEqual([true]);
     f.close("filemenu");
     expect(states).toEqual([true]);

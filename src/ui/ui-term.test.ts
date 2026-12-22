@@ -473,6 +473,19 @@ describe("openTerminalHere", () => {
     fac.closeTerminalPane();
   });
 
+  test("pastePaths pastes quoted paths while open and refuses when closed", () => {
+    const fac = mkTerm();
+    let written = "";
+    child.terminal!.write = (d: Uint8Array) => {
+      written += new TextDecoder().decode(d);
+    };
+    expect(fac.pastePaths(["/tmp/a b"])).toBe(false);
+    fac.openTerminalHere("/tmp");
+    expect(fac.pastePaths(["/tmp/a b"])).toBe(true);
+    expect(written).toBe("'/tmp/a b' ");
+    fac.closeTerminalPane();
+  });
+
   test("forwards PTY bytes through the seam into the VT (probes still answered)", () => {
     const fac = mkTerm();
     fac.openTerminalHere("/tmp");

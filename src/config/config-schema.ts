@@ -1686,7 +1686,7 @@ const UPDATE_ROWS: UpdateRow[] = [
     tomlKey: "check",
     prop: "check",
     def: true,
-    doc: "true = check GitHub once a day and toast when a newer release exists (run tfm --update to install it); false = never check",
+    doc: "true = check GitHub once a day and toast when a newer release exists (open About to install it, or run tfm --update); false = never check the startup path",
     label: "update check",
   },
 ];

@@ -697,6 +697,45 @@ describe("preview rich rendering", () => {
     expect(textOf(body)).toContain("const a = 1;");
   });
 
+  test("a short code file pads the body to the viewport bottom", async () => {
+    const file = path.join(tmpDir, "short.js");
+    writeFileSync(file, "const a = 1;\nconst b = 2;\n");
+    const { clock, p, paneId } = mkLivePreview(file);
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => gutterNodes(paneId).length === 1)).toBe(true);
+    const body = (gutterNodes(paneId)[0] as any).getChildren().find((c: any) => c instanceof CodeRenderable);
+    // termH 24 -> bodyH 18 rows: the gutter numbers every row to the bottom
+    expect((body as any).virtualLineCount).toBe(18);
+  });
+
+  test("a wrapped short file pads to the viewport, not past it", async () => {
+    const file = path.join(tmpDir, "wrapped.js");
+    writeFileSync(file, `${"x".repeat(100)}\n`);
+    const { clock, p, paneId } = mkLivePreview(file, "char", undefined, { termH: () => 12 });
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => gutterNodes(paneId).length === 1)).toBe(true);
+    const body = (gutterNodes(paneId)[0] as any).getChildren().find((c: any) => c instanceof CodeRenderable);
+    // termH 12 -> bodyH 6: measured wrapped rows fill the viewport, never overflow
+    expect((body as any).virtualLineCount).toBe(6);
+  });
+
+  test("the body is reserved against the gutter's widest number column", async () => {
+    const file = path.join(tmpDir, "wide.js");
+    writeFileSync(file, `${Array.from({ length: 120 }, (_, i) => `const v${i} = ${i};`).join("\n")}\n`);
+    const { clock, p, paneId } = mkLivePreview(file);
+    p.renderPreview();
+    clock.flush();
+    expect(await settleUntil(t, () => gutterNodes(paneId).length === 1)).toBe(true);
+    const gutter = gutterNodes(paneId)[0] as any;
+    const body = gutter.getChildren().find((c: any) => c instanceof CodeRenderable);
+    const numbers = gutter.getChildren().find((c: any) => c !== body) as any;
+    // previewWidth 40 -> bodyW 38; gutter 5 (three digits + pad) + body 33
+    expect(numbers.width + body.width).toBeLessThanOrEqual(38);
+    expect(body.width).toBe(33);
+  });
+
   test("a code body carries the linkify onChunks hook (bare URLs become OSC-8)", async () => {
     const file = path.join(tmpDir, "u.js");
     writeFileSync(file, "// see https://example.com/docs\nconst z = 9;\n");
@@ -859,7 +898,8 @@ describe("preview rich rendering", () => {
       typeof body.content === "string"
         ? body.content
         : (body.content?.chunks ?? body.chunks ?? []).map((c: any) => c.text).join("");
-    expect(text.length).toBe(65_536);
+    // trailing blank lines only pad the body to the viewport bottom
+    expect(text.replace(/\n+$/, "").length).toBe(65_536);
   });
 
   test("markdown fences follow the mode, prose and tables stay word", async () => {

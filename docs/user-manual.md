@@ -117,7 +117,21 @@ install directory, or a platform with no prebuilt binary (re-run install.sh to
 build from source).
 
 A background check runs at most once a day and toasts when a newer release
-exists. Turn it off with `[update] check = false` in `config.toml`.
+exists. **escape → About → Update** shows the live update state; click it to
+check GitHub and, after a confirmation, download and install the release in
+the background. Turn the daily check off with `[update] check = false` in
+`config.toml`.
+
+### Uninstalling
+
+```bash
+tfm uninstall
+```
+
+Removes an install.sh install: `tfm`, `terminal-file-manager`, `tfm-ffmpeg`,
+the install marker, the update cache and the PATH entry from your shell
+profile. Settings, plugins, state and cache are kept. Use
+`tfm uninstall --purge` to remove those too, along with the data directory.
 
 ## Navigating
 
@@ -522,8 +536,8 @@ for the full key list. It has three sections:
 - `[theme]` — the individual theme colors (`bg`, `accent`, syntax colors, the
   16 ANSI terminal colors).
 - `[update]` — self-update knobs. `check = false` disables the daily
-  background release check (and the `tfm --update` toast); the app has no
-  other network switch.
+  background release check and its toast; the About Update row and
+  `tfm --update` still work when clicked or run.
 
 Some keys only take effect on the next start; the settings GUI badges those
 rows with **needs restart**. The **edit config.toml…** Settings row opens the

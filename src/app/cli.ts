@@ -59,7 +59,7 @@ export const parseArgs = (argv: string[]): CliOptions => {
 
   // subcommand form short-circuits option parsing: everything after the
   // subcommand belongs to it (so a URL or path with dashes isn't read as a flag)
-  if (args[0] === "plugins" || args[0] === "deps") {
+  if (args[0] === "plugins" || args[0] === "deps" || args[0] === "uninstall") {
     opts.command = { name: args[0], args: args.slice(1) };
     return opts;
   }
@@ -191,4 +191,5 @@ Options:
 Commands:
   plugins [list|search|add|remove|update|new]   manage plugins (see 'tfm plugins help')
   deps [list|check|install]   check or install optional system tools (see 'tfm deps help')
+  uninstall [--purge]         remove tfm (see 'tfm uninstall help')
 `;

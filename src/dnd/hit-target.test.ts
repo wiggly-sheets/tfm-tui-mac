@@ -43,6 +43,11 @@ describe("makeHitTargetAt", () => {
     expect(makeHitTargetAt(ctx)(3, 3, ["/home/a"])).toBeNull();
   });
 
+  test("embedded terminal pane ids resolve to the terminal target", () => {
+    const { ctx } = mkCtx(node("tfm-term", node("tfm-term-host")));
+    expect(makeHitTargetAt(ctx)(3, 3, null)).toEqual({ kind: "terminal", path: "" });
+  });
+
   test("place row resolves to the place path", () => {
     const { ctx } = mkCtx(node("tfm-place-0"));
     expect(makeHitTargetAt(ctx)(3, 3, null)).toEqual({ kind: "place", path: "/media/usb" });

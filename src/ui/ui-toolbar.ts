@@ -11,6 +11,7 @@ import { Box, type CliRenderer, Input, InputRenderable, type KeyEvent, type Mous
 import { applySurface, btnSurface, type UiStyle } from "./style";
 import type { Theme } from "../config/config";
 import { RECENT_URI, STARRED_URI, isVirtualUri } from "../fs/uri";
+import { archiveUri, parseArchiveUri } from "../app/archive-nav";
 import type { IconSlotHandle, IconSpec, IconState, SlotElement } from "./ui-slots";
 import { hoverEvents, iconButton, navIconState, toggleIconState } from "./ui-slots";
 import type { ListEntry } from "./ui-menu";
@@ -85,6 +86,45 @@ export const isNavigableTarget = (target: string): boolean => {
   } catch {
     return false;
   }
+};
+
+// --- Breadcrumb model (pure, so archive and real-path handling are testable
+// without mounting). A crumb is one clickable segment: `target` is what a
+// click navigates to. A real path gets base + segments; a virtual place gets
+// one crumb; an archive cwd shows its real location, a crumb for the archive
+// file, then the inner dirs — never `path.resolve` on a URI (that glued the
+// archive onto process.cwd() and rendered the launch dir in the path bar). ---
+export type Crumb = { label: string; icon?: string; target: string };
+
+const dirChain = (dir: string, home: string, host: string): Crumb[] => {
+  const abs = path.resolve(dir);
+  const inHome = abs === home || abs.startsWith(home + path.sep);
+  const baseLabel = inHome ? "Home" : host;
+  const baseIcon = inHome ? "home" : "desktop-tower";
+  const basePath = inHome ? home : "/";
+  const rest = path.relative(basePath, abs).split(path.sep).filter(Boolean);
+  return [
+    { label: baseLabel, icon: baseIcon, target: basePath },
+    ...rest.map((seg, i) => ({ label: seg, target: path.join(basePath, ...rest.slice(0, i + 1)) })),
+  ];
+};
+
+export const buildCrumbs = (cwd: string, home: string, host: string): Crumb[] => {
+  if (cwd === RECENT_URI) return [{ label: "Recent", icon: "clock", target: cwd }];
+  if (cwd === STARRED_URI) return [{ label: "Starred", icon: "star", target: cwd }];
+  const archive = parseArchiveUri(cwd);
+  if (archive) {
+    const inner = archive.inner ? archive.inner.split("/").filter(Boolean) : [];
+    return [
+      ...dirChain(path.dirname(archive.archive), home, host),
+      { label: path.basename(archive.archive), icon: "zip-box", target: archiveUri(archive.archive) },
+      ...inner.map((seg, i) => ({
+        label: seg,
+        target: archiveUri(archive.archive, inner.slice(0, i + 1).join("/")),
+      })),
+    ];
+  }
+  return dirChain(cwd, home, host);
 };
 
 // animation targets inside one toolbar (ids are prefix-namespaced per pane).
@@ -385,28 +425,7 @@ export const makeToolbar = (ctx: ToolbarCtx) => {
     // rebuild crumbs from scratch — appending would duplicate them every nav
     ctx.destroyChildren(box);
 
-    const cwdAbs = path.resolve(ctx.cwd());
-    const virtCrumb =
-      ctx.cwd() === RECENT_URI
-        ? { label: "Recent", icon: "clock" }
-        : ctx.cwd() === STARRED_URI
-          ? { label: "Starred", icon: "star" }
-          : null;
-    const inHome = !virtCrumb && (cwdAbs === ctx.home || cwdAbs.startsWith(ctx.home + path.sep));
-    const baseLabel = virtCrumb ? virtCrumb.label : inHome ? "Home" : os.hostname();
-    const baseIcon = virtCrumb ? (virtCrumb.icon ?? "file") : inHome ? "home" : "desktop-tower";
-    const basePath = virtCrumb ? ctx.cwd() : inHome ? ctx.home : "/";
-    const rest = virtCrumb
-      ? []
-      : path
-          .relative(inHome ? ctx.home : "/", cwdAbs)
-          .split(path.sep)
-          .filter(Boolean);
-
-    const crumbs: { label: string; icon?: string; target: string }[] = [
-      { label: baseLabel, icon: baseIcon, target: basePath },
-      ...rest.map((seg, i) => ({ label: seg, target: path.join(basePath, ...rest.slice(0, i + 1)) })),
-    ];
+    const crumbs = buildCrumbs(ctx.cwd(), ctx.home, os.hostname());
 
     crumbs.forEach((c, i) => {
       const current = i === crumbs.length - 1;

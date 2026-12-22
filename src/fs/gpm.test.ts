@@ -340,6 +340,24 @@ describe("makeGpmTranslator", () => {
     expect(t({ ...parsedDown(), buttons: GPM_B_RIGHT })).toBe("\x1b[<2;5;3M");
     expect(t({ ...parsedDown(), buttons: 0, type: GPM_UP })).toBe("\x1b[<2;5;3m");
   });
+
+  test("an idle press memory expires instead of turning a later bare UP into a phantom release", () => {
+    let now = 1000;
+    const t = makeGpmTranslator({ now: () => now });
+    expect(t({ ...parsedDown(), buttons: GPM_B_LEFT })).toBe("\x1b[<0;5;3M");
+    now += 10_001;
+    expect(t({ ...parsedDown(), buttons: 0, type: GPM_UP })).toBeNull();
+  });
+
+  test("a held drag keeps its press memory fresh", () => {
+    let now = 1000;
+    const t = makeGpmTranslator({ now: () => now });
+    expect(t({ ...parsedDown(), buttons: GPM_B_LEFT })).toBe("\x1b[<0;5;3M");
+    now += 6000;
+    expect(t({ ...parsedDown(), buttons: GPM_B_LEFT, type: GPM_DRAG })).toBe("\x1b[<32;5;3M");
+    now += 6000;
+    expect(t({ ...parsedDown(), buttons: 0, type: GPM_UP })).toBe("\x1b[<0;5;3m");
+  });
 });
 
 describe("darwin", () => {

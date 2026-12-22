@@ -16,6 +16,7 @@ import { lstatSync, statSync, type Stats } from "node:fs";
 import { parseArgs, usageText } from "./app/cli";
 // type-only: erased at load, so it does not pull the graph into --version
 import type { MouseResizeWiring } from "./wiring/mouse-resize";
+import type { UpdateWiring } from "./wiring/update";
 // gridDrag is a pure shared-state singleton (no renderer imports); static
 // import is side-effect-free and does not pull the app graph into --version
 import { gridDrag } from "./input/grid-input";
@@ -50,6 +51,10 @@ if (cli.command?.name === "plugins") {
 if (cli.command?.name === "deps") {
   const { runDepsCli } = await import("./app/deps-cli");
   process.exit(await runDepsCli(cli.command.args));
+}
+if (cli.command?.name === "uninstall") {
+  const { runUninstallCli } = await import("./cli/uninstall-cli");
+  process.exit(await runUninstallCli(cli.command.args));
 }
 
 // headless self-update (`tfm --update`) — answers before PATH handling and
@@ -326,6 +331,7 @@ const panes = wirePanes({
 // getPrompt closes over `keymap`, which wires LAST — only called from
 // post-boot installer rows, so the TDZ is settled by first use (same seam
 // as wirePlugins' getKeymap/getPick above).
+let updates: UpdateWiring | null = null;
 const settings = wireSettings({
   core,
   nav,
@@ -334,6 +340,7 @@ const settings = wireSettings({
   plugins,
   getRetheme: () => retheme,
   getPrompt: () => keymap.prompt,
+  getUpdates: () => updates,
 });
 
 // --- watcher → boot → retheme: the boot sequence starts between the esc-menu
@@ -447,4 +454,9 @@ settings.systemTheme.followSystemTheme();
 // --- startup update check: LAST, fire-and-forget. Nothing above depends on it,
 // so its presence cannot reorder the load-bearing wiring; it never blocks boot. ---
 const { wireUpdate } = await import("./wiring/update");
-wireUpdate({ core, chrome });
+updates = wireUpdate({
+  check: core.config.update.check,
+  notify: chrome.notify,
+  confirm: fileops.yesNo.confirm,
+  repaint: () => settings.escMenu.renderMenuContent(),
+});

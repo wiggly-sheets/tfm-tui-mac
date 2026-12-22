@@ -138,6 +138,11 @@ describe("parseArgs", () => {
     // flags after the subcommand belong to it, never to tfm
     const r = parseArgs(["tfm", "deps", "install", "--help"]);
     expect(r.command).toEqual({ name: "deps", args: ["install", "--help"] });
+    expect(parseArgs(["tfm", "uninstall"]).command).toEqual({ name: "uninstall", args: [] });
+    expect(parseArgs(["tfm", "uninstall", "--purge"]).command).toEqual({
+      name: "uninstall",
+      args: ["--purge"],
+    });
     expect(r.help).toBe(false);
     expect(r.paths).toEqual([]);
   });

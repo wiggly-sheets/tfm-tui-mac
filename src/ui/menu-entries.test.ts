@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { makeMenuEntries, pasteLabel, type MenuEntriesCtx } from "./menu-entries";
+import { archiveUri } from "../app/archive-nav";
 import type { SortMode } from "../lib/sort";
 import { trashFilesDir } from "../fs/fsutil";
 import type { ClipItem } from "../lib/file-op-types";
@@ -136,6 +137,34 @@ describe("pasteLabel", () => {
 });
 
 describe("fileEntriesFor", () => {
+  test("inside an archive, a file member offers only Open (read-only view)", () => {
+    const ctx = baseCtx();
+    const member = archiveUri("/a/x.zip", "inner/readme.txt");
+    ctx.cwd = () => archiveUri("/a/x.zip", "inner");
+    ctx.tileRefs = new Map<string, GridTileRef>([[member, { selected: false, isDir: false }]]);
+    const m = makeMenuEntries(ctx);
+    const entries = m.fileEntriesFor(member, false, 0, 0);
+    expect(entries.map((e) => e.label)).toEqual(["Open"]);
+    entries[0]!.action();
+    expect(ctx.calls).toContain(`open:${member}`);
+  });
+
+  test("inside an archive, a dir member navigates deeper (tab/pane flyout, no file ops)", () => {
+    const ctx = baseCtx();
+    const dir = archiveUri("/a/x.zip", "inner");
+    ctx.cwd = () => archiveUri("/a/x.zip");
+    ctx.tileRefs = new Map<string, GridTileRef>([[dir, { selected: false, isDir: true }]]);
+    const m = makeMenuEntries(ctx);
+    const entries = m.fileEntriesFor(dir, true, 0, 0);
+    expect(entries.map((e) => e.label)).toEqual(["Open"]);
+    expect(entries[0]!.submenu!.map((e) => e.label)).toEqual(["Open in New Tab", "Open in New Pane"]);
+    entries[0]!.action();
+    expect(ctx.calls).toContain(`navigate:${dir}`);
+    entries[0]!.submenu![0]!.action();
+    expect(ctx.calls).toContain(`newTab:${dir}`);
+    expect(entries.some((e) => /Copy|Cut|Rename|Trash|Properties|Duplicate/.test(e.label))).toBe(false);
+  });
+
   test("executables get a single Run row with a Terminal/Open-With flyout", () => {
     const ctx = baseCtx();
     ctx.isExecutable = () => true;

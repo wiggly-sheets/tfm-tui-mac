@@ -305,6 +305,31 @@ describe("self drop", () => {
     gridDrag.keys = null;
   });
 
+  test("hover/drop over the embedded terminal pastes quoted paths instead of moving", async () => {
+    const { ctx, feed, tx } = baseCtx();
+    const cues: boolean[] = [];
+    const pasted: string[][] = [];
+    ctx.hitTargetAt = () => ({ kind: "terminal", path: "" });
+    ctx.isTerminalOpen = () => true;
+    ctx.hoverTerminal = (hot) => cues.push(hot);
+    ctx.pasteToTerminal = (paths) => {
+      pasted.push(paths);
+      return true;
+    };
+    makeDnd72(ctx);
+    gridDrag.keys = [{ path: "/d/a", isDir: false }];
+    feed("t=o:x=1:y=1");
+    feed("t=m:x=5:y=5"); // self hover
+    expect(cues).toContain(true);
+    expect(tx.some((s) => s === "\x1b]72;t=m:o=2;text/uri-list\x1b\\")).toBe(true);
+    feed("t=M:x=5:y=5"); // drop
+    await settleUntil(() => pasted.length > 0);
+    expect(pasted).toEqual([["/d/a"]]);
+    expect(ctx.moveIns).toEqual([]);
+    expect(tx.some((s) => s === "\x1b]72;t=r:o=2\x1b\\")).toBe(true);
+    gridDrag.keys = null;
+  });
+
   test("drop onto the trash place trashes instead of moving", async () => {
     const { ctx, feed } = baseCtx();
     ctx.hitTargetAt = () => ({ kind: "place", path: trashFilesDir() });

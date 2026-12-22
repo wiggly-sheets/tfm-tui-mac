@@ -13,6 +13,7 @@ import { fmtDateShort, linkRowLabel, loadingNodeId } from "./ui-grid-rows";
 import { tileSurface } from "./style";
 import type { ScrollerLike } from "../lib/node-like";
 import { RECENT_URI, STARRED_URI } from "../fs/uri";
+import { archiveUri } from "../app/archive-nav";
 import { makeSelection } from "../input/selection";
 import type { Entry } from "../fs/listing";
 import type { TileMouseHandlers } from "../input/grid-input";
@@ -2358,6 +2359,10 @@ describe("loadingLabel / loadingLine", () => {
     expect(loadingLabel("/x", "foo", true)).toBe("searching…");
     // an in-dir filter still has the folder to show — not a search
     expect(loadingLabel("/x", "foo", false)).toBe("loading x…");
+  });
+
+  test("names the archive file (not the percent-encoded URI) while it lists", () => {
+    expect(loadingLabel(archiveUri("/home/u/game.tar.gz"), "", false)).toBe("loading game.tar.gz…");
   });
 
   test("clamps the painted line to the pane so it can't overflow into a neighbour", () => {

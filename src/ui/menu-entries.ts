@@ -5,7 +5,7 @@
 import { fsErrText, trashFilesDir } from "../fs/fsutil";
 import { setBookmarked, loadSystemPlaces, type Place, type SystemPlaces } from "../fs/places";
 import { isAppBundle, isDarwin } from "../fs/darwin";
-import { RECENT_URI, STARRED_URI, isVirtualUri } from "../fs/uri";
+import { RECENT_URI, STARRED_URI, isArchiveUri, isVirtualUri } from "../fs/uri";
 import type { CompressionFormat } from "../fs/archive";
 import type { ListEntry } from "./ui-menu";
 import type { ClipItem } from "../lib/file-op-types";
@@ -292,6 +292,43 @@ export const makeMenuEntries = (ctx: MenuEntriesCtx) => {
           action: () => act(() => ctx.confirmDeleteForever(targets.map((t) => t.path))),
         },
       );
+      const paths = targets.map((t) => t.path);
+      return pluginSection(entries, (p) => p.fileMenu?.({ paths }), paths);
+    }
+    // archive members are read-only URIs, not fs paths: only navigation (a dir
+    // member opens deeper) and handing the archive itself to an app elsewhere
+    // make sense. Copy/cut/rename/trash/open-with/properties all need a real
+    // path, so the menu does not offer them here.
+    if (isArchiveUri(ctx.cwd())) {
+      const inSel = !!ctx.tileRefs.get(targetPath)?.selected;
+      const targets: ClipItem[] = inSel && ctx.selPaths().length > 1 ? ctx.selPaths() : [{ path: targetPath, isDir }];
+      if (isDir) {
+        entries.push({
+          icon: "folder",
+          label: "Open",
+          action: () => act(() => ctx.navigate(targetPath)),
+          submenu: [
+            {
+              icon: "plus",
+              label: "Open in New Tab",
+              action: () => act(() => ctx.newTab(targetPath)),
+            },
+            {
+              icon: "border-vertical",
+              label: "Open in New Pane",
+              action: () => act(() => ctx.openInOtherPane(targetPath)),
+            },
+          ],
+        });
+      } else {
+        // a member file can't be opened yet (per-entry extract is deferred):
+        // openFileDefault refuses an archive URI with an honest toast
+        entries.push({
+          icon: "eye",
+          label: "Open",
+          action: () => act(() => ctx.openFileDefault(targetPath)),
+        });
+      }
       const paths = targets.map((t) => t.path);
       return pluginSection(entries, (p) => p.fileMenu?.({ paths }), paths);
     }

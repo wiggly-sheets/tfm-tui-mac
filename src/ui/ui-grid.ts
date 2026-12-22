@@ -61,6 +61,7 @@ export const SPIN_FRAMES_ASCII = ["|", "/", "-", "\\"];
 // search is walking, which has no listing to show until it finishes)
 export const loadingLabel = (cwd: string, q: string, recursive: boolean): string => {
   if (q.length > 0 && recursive) return "searching…";
+  const archive = parseArchiveUri(cwd);
   const name =
     cwd === RECENT_URI
       ? "recent files"
@@ -68,7 +69,9 @@ export const loadingLabel = (cwd: string, q: string, recursive: boolean): string
         ? "starred"
         : isTrashFilesDir(cwd)
           ? "trash"
-          : path.basename(cwd) || cwd;
+          : archive
+            ? path.basename(archive.archive)
+            : path.basename(cwd) || cwd;
   return `loading ${name}…`;
 };
 

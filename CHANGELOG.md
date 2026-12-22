@@ -5,9 +5,18 @@
 ### Added
 
 - Optional `bat` rendering for text previews, toggled by `[ui] bat-preview`.
+- Read-only `.rar` browsing and extraction through `7z`.
+- In-app updates: the About panel shows live update state, checks GitHub on click, confirms, and installs the verified release in the background. The daily startup check points to it.
+- `tfm uninstall [--purge]` removes an install.sh install, its sidecars, marker, update cache and PATH entry, keeping settings and plugins unless `--purge` is given.
+- Plain kitty drags over the embedded terminal paste quoted paths like internal ctrl-drags.
 
 ### Fixed
 
+- Archive locations render real breadcrumbs in the path bar and show archive names in loading labels; archive members get a read-only menu and refuse rename.
+- Preview line numbers run to the bottom of the code viewport, reserve room for the widest number column, and rebuild on a viewport resize.
+- GPM press memory expires after 10 seconds, preventing a lost release from turning a later bare release into a phantom click; an active drag keeps its press fresh.
+- Desktop context menus clear any open modal, while the properties permission menu keeps its dialog below it.
+- The Files sidebar title block drops its extra top row and updates its height on a live title-mode switch.
 - Dangling symlinks are treated as occupied across rename, transfer, trash, journal and archive flows.
 - Cancelled or timed-out operations abort their child readers instead of spinning at EOF.
 - Partial writes (tags, config, bookmarks, starred) report failures and roll back cleanly.

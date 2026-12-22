@@ -544,6 +544,9 @@ describe("rethemeChrome", () => {
     painted.get("tfm-title-font")!(font);
     expect(font.text).toBe("Files");
     expect(font.color).toBe(ctx.colors.white);
+    const box: any = {};
+    painted.get("tfm-title-box")!(box);
+    expect(box.height).toBe(4);
     const sub: any = {};
     painted.get("tfm-title-sub")!(sub);
     expect(sub.visible).toBe(false);
@@ -570,6 +573,9 @@ describe("rethemeChrome", () => {
     back.get("tfm-title-font")!(font3);
     expect(font3.text).toBe("tfm");
     expect(font3.color).toBe(ctx.colors.accent);
+    const box3: any = {};
+    back.get("tfm-title-box")!(box3);
+    expect(box3.height).toBe(5);
     const sub3: any = {};
     back.get("tfm-title-sub")!(sub3);
     expect(sub3.visible).toBe(true);

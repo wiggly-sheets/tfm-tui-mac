@@ -132,3 +132,43 @@ export const compareVersions = (a: string, b: string): number | null => {
 
 // false for equal, older, and any unparseable tag on either side.
 export const isNewer = (candidate: string, current: string): boolean => (compareVersions(candidate, current) ?? 0) > 0;
+
+// --- In-app update status (About row / command palette) ---
+// A small explicit state machine shared by the update controller and the
+// About view. Kept pure so the row copy and actionability are tested without
+// a renderer or network.
+export type UpdateStatus =
+  | { kind: "idle" }
+  | { kind: "checking" }
+  | { kind: "unavailable"; reason: string }
+  | { kind: "current"; current: string }
+  | { kind: "available"; current: string; latest: string }
+  | { kind: "unreachable" }
+  | { kind: "applying"; latest: string }
+  | { kind: "installed"; latest: string };
+
+export const updateRowValue = (status: UpdateStatus): string => {
+  switch (status.kind) {
+    case "idle":
+      return "check for updates";
+    case "checking":
+      return "checking GitHub…";
+    case "unavailable":
+      if (status.reason.includes("package manager")) return "managed by package manager";
+      if (status.reason.includes("compiled")) return "dev build · update with install.sh";
+      return "unavailable · reinstall with install.sh";
+    case "current":
+      return `up to date · v${status.current}`;
+    case "available":
+      return `update to v${status.latest}`;
+    case "unreachable":
+      return "couldn't reach GitHub · retry";
+    case "applying":
+      return `installing v${status.latest}…`;
+    case "installed":
+      return `v${status.latest} installed · restart tfm`;
+  }
+};
+
+export const updateRowActionable = (status: UpdateStatus): boolean =>
+  status.kind === "idle" || status.kind === "current" || status.kind === "available" || status.kind === "unreachable";

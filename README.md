@@ -253,7 +253,21 @@ otherwise:
 - no prebuilt binary for this platform — re-run install.sh to build from source
 
 A background check runs at most once a day and toasts when a newer release
-exists. Turn it off with `[update] check = false` in `config.toml`.
+exists. **escape → About → Update** shows the live update state; click it to
+check GitHub and, after a confirmation, download and install the release in
+the background. Turn the daily check off with `[update] check = false` in
+`config.toml`.
+
+## Uninstalling
+
+```bash
+tfm uninstall
+```
+
+`tfm uninstall` removes an install.sh install: `tfm`,
+`terminal-file-manager`, `tfm-ffmpeg`, the install marker, the update cache
+and the PATH entry from your shell profile. Settings, plugins, state and cache
+are kept. Add `--purge` to remove those too, along with the data directory.
 
 ## Keys
 

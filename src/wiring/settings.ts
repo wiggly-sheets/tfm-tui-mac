@@ -145,8 +145,12 @@ export const wireSettings = (deps: {
   getPrompt: () => {
     open(opts: { title: string; placeholder?: string; okLabel?: string; initial?: string }): Promise<string | null>;
   };
+  // update checking wires AFTER settings (it needs this module's repaint), so
+  // this arrives as a deferred getter. Structural type only, so no
+  // wiring-to-wiring import is introduced.
+  getUpdates: () => { rowValue(): string; actionable(): boolean; activate(): Promise<unknown> } | null;
 }) => {
-  const { core, nav, chrome, grid, plugins, getRetheme, getPrompt } = deps;
+  const { core, nav, chrome, grid, plugins, getRetheme, getPrompt, getUpdates } = deps;
   // a broken theme file is dropped silently by the loader — tell the user on
   // boot instead of leaving them wondering why their port didn't land. Falls
   // back to the built-ins (Tokyo Night first) by construction, never a crash.
@@ -431,6 +435,13 @@ export const wireSettings = (deps: {
     log: (message) => dlog(message),
     quit: nav.quitApp,
     openUrl: (url) => urlOpener.openUrl(url),
+    // About's update row: live value + the check its click runs. The check may
+    // settle into a confirm dialog, so it is fire-and-forget here.
+    updateValue: () => getUpdates()?.rowValue() ?? "check for updates",
+    updateActionable: () => getUpdates()?.actionable() ?? false,
+    onCheckUpdates: () => {
+      void getUpdates()?.activate();
+    },
   });
 
   return { escMenu, systemTheme };

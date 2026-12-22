@@ -8,6 +8,8 @@ import {
   REPO,
   shouldCheck,
   updateAssetName,
+  updateRowActionable,
+  updateRowValue,
   versionOf,
 } from "./update";
 
@@ -114,5 +116,19 @@ describe("installRefusalReason", () => {
     expect(installRefusalReason({ marker: goodMarker, execPath, installDirResolved: "/opt/tfm/bin" })).toContain(
       "install directory",
     );
+  });
+});
+
+describe("updateRowValue / updateRowActionable", () => {
+  test("row copy names the state and only retryable states are clickable", () => {
+    expect(updateRowValue({ kind: "idle" })).toBe("check for updates");
+    expect(updateRowValue({ kind: "available", current: "1.0.0", latest: "1.1.0" })).toBe("update to v1.1.0");
+    expect(updateRowValue({ kind: "current", current: "1.0.0" })).toBe("up to date · v1.0.0");
+    expect(updateRowValue({ kind: "applying", latest: "1.1.0" })).toContain("installing v1.1.0");
+    expect(updateRowValue({ kind: "installed", latest: "1.1.0" })).toContain("restart tfm");
+    expect(updateRowActionable({ kind: "idle" })).toBe(true);
+    expect(updateRowActionable({ kind: "available", current: "1.0.0", latest: "1.1.0" })).toBe(true);
+    expect(updateRowActionable({ kind: "applying", latest: "1.1.0" })).toBe(false);
+    expect(updateRowActionable({ kind: "installed", latest: "1.1.0" })).toBe(false);
   });
 });
