@@ -39,12 +39,12 @@ jobs:
             target: bun-linux-x64
             arch: x86_64-linux
             name: x86_64
-            ffmpeg_asset: ffmpeg-n9.0-latest-linux64-gpl-9.0.tar.xz
+            ffmpeg_asset: ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz
           - runner: ubuntu-24.04-arm
             target: bun-linux-arm64
             arch: aarch64-linux
             name: arm64
-            ffmpeg_asset: ffmpeg-n9.0-latest-linuxarm64-gpl-9.0.tar.xz
+            ffmpeg_asset: ffmpeg-n9.1-latest-linuxarm64-gpl-9.1.tar.xz
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -91,7 +91,7 @@ jobs:
           chmod +x "$tmp/tfm"
           test "$("$tmp/tfm" --version)" = "tfm $(bun -e 'console.log(require("./package.json").version)')"
 
-      # Sidecar source: BtbN versioned static builds, pinned to the n9.0
+      # Sidecar source: BtbN versioned static builds, pinned to the n9.1
       # series below (bumping series = changing these two matrix lines).
       # The `latest` tag rolls monthly rebuilds, but our published .sha256
       # freezes whatever bytes the release actually built — auditable per
