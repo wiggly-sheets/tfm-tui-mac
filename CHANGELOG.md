@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-22
+
 ### Added
 
 - Optional `bat` rendering for text previews, toggled by `[ui] bat-preview`.
